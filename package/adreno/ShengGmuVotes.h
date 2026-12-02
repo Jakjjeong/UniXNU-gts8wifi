@@ -2,6 +2,7 @@
 #ifndef SHENG_GMU_VOTES_H
 #define SHENG_GMU_VOTES_H
 #include "AdrenoHfiVotes.h"
+#include <stddef.h>
 #ifdef __cplusplus
 extern "C" {
 #endif

@@ -34,7 +34,7 @@ sources = sorted(KITS.joinpath('ArmSmmu4K').glob('ArmSmmu4K*.c'))
 sources += [KITS / 'AdrenoFirmware' / (n + '.c') for n in ('AdrenoFirmware', 'AdrenoHfi', 'AdrenoHfiStartup', 'AdrenoHfiVotes')]
 sources += [ADRENO / (n + '.cpp') for n in ('NativeAdrenoGmuContext', 'NativeAdrenoGmuMemory', 'NativeAdrenoMemory', 'NativeAdrenoPool', 'NativeAdrenoCpu',
                                             'NativeAdrenoVm', 'NativeAdrenoSmmuContext', 'NativeAdrenoSmmuMemory')]
-sources += [ADRENO / 'Gts8Gmu.c', BOARD / 'Gts8GpuProbe.cpp', fw_c]
+sources += [ADRENO / 'Gts8Gmu.c', ADRENO / 'ShengGmuCommandDb.c', ADRENO / 'Gts8GmuVotes.c', BOARD / 'Gts8GpuProbe.cpp', fw_c]
 missing = [str(s) for s in sources if not s.is_file()]
 if missing:
     sys.exit('missing sources: ' + ', '.join(missing))

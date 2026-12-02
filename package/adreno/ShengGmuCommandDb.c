@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* gts8wifi: sheng's ShengGmuCommandDb.c (UniXNU-sm8550-common a9f45dc) for the X700's command DB (0x20000 bytes). */
 #include "ShengGmuCommandDb.h"
-#include "ShengGmuCommandDbSource.h"
+#define SHENG_GMU_COMMAND_DB_BYTES 0x20000u   /* gts8wifi: the X700 DT aop_cmd_db_region@80860000 size */
 static uint16_t u16(const uint8_t *p){return (uint16_t)(p[0]|(uint16_t)p[1]<<8);}
 static uint32_t u32(const uint8_t *p){return u16(p)|(uint32_t)u16(p+2)<<16;}
 static int range(size_t at,size_t len,size_t size){return at<=size && len<=size-at;}
