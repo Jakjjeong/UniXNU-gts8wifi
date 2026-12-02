@@ -1,0 +1,106 @@
+diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot.c
+index 7cd7cb4..d1ded87 100644
+--- a/DarwinBootPkg/Driver/DarwinBoot.c
++++ b/DarwinBootPkg/Driver/DarwinBoot.c
+@@ -22,6 +22,10 @@
+ #include "LoaderInputs.h"
+ 
+ #define WINDOW_SIZE  SIZE_256MB
++
++// gts8wifi bring-up diagnostics (entry word in the file buffer and in the window after the copy).
++STATIC UINT64  mDiagEntrySeg = MAX_UINT64, mDiagEntryFileAt, mDiagImage, mDiagImageSize;
++STATIC UINT32  mDiagEntryBuffer, mDiagEntryWindow, mDiagImageCrc;
+ #define BLOCK_SIZE   SIZE_2MB
+ // The largest kernel file read: the default window. A macOS kernel collection is about 137 MiB; the window check
+ // below still bounds the kernel with everything placed after it.
+@@ -986,6 +990,19 @@ Boot (
+     CopyMem ((VOID *)(UINTN)(Address + Kernel.Segments[Index].Address - Kernel.Base),
+              (UINT8 *)Image + Kernel.Segments[Index].FileOffset, (UINTN)Kernel.Segments[Index].FileSize);
+   }
++  // gts8wifi bring-up: the entry word in the file buffer and in the window right after the copy (printed later).
++  for (Index = 0; Index < Kernel.Count; Index++) {
++    if ((Kernel.Entry >= Kernel.Segments[Index].Address) &&
++        (Kernel.Entry - Kernel.Segments[Index].Address < Kernel.Segments[Index].FileSize)) {
++      mDiagEntrySeg = Index;
++      mDiagEntryFileAt = Kernel.Segments[Index].FileOffset + Kernel.Entry - Kernel.Segments[Index].Address;
++      mDiagEntryBuffer = ReadUnaligned32 ((CONST UINT32 *)((UINT8 *)Image + mDiagEntryFileAt));
++      mDiagEntryWindow = ReadUnaligned32 ((CONST UINT32 *)(UINTN)(Address + Kernel.Entry - Kernel.Base));
++      mDiagImage = (UINT64)(UINTN)Image;
++      mDiagImageSize = (UINT64)ImageSize;
++      gBS->CalculateCrc32 (Image, ImageSize, &mDiagImageCrc);
++    }
++  }
+   Args = (DARWIN_BOOT_ARGS *)(UINTN)ArgsAddress;
+   Args->Revision = 2;
+   Args->Version = 2;
+@@ -1088,6 +1105,57 @@ Boot (
+   DEBUG ((DEBUG_ERROR, "kernel   va 0x%lx  pa 0x%lx\n", Kernel.Base, Address));
+   DEBUG ((DEBUG_ERROR, "entry    pa 0x%lx\n", Address + Kernel.Entry - Kernel.Base));
+   DEBUG ((DEBUG_ERROR, "args     pa 0x%lx  window 0x%lx bytes\n", ArgsAddress, (UINT64)WindowSize));
++  {
++    // The initrd as UniXNURamDiskDxe found it: start, end, bytes it could reserve (the rest was already in use).
++    STATIC EFI_GUID  InitrdGuid = { 0x6c1b2f0e, 0x5d7a, 0x4e3b, { 0x9a, 0x51, 0x2b, 0x7e, 0x0c, 0x44, 0x18, 0x93 } };
++    UINT64           Initrd[11];
++    UINTN            InitrdSize = sizeof (Initrd);
++    UINTN            Run;
++
++    ZeroMem (Initrd, sizeof (Initrd));
++    if (!EFI_ERROR (gST->RuntimeServices->GetVariable (L"UniXNUInitrd", &InitrdGuid, NULL, &InitrdSize, Initrd))) {
++      DEBUG ((DEBUG_ERROR, "initrd   pa 0x%lx-0x%lx  reserved here 0x%lx bytes\n", Initrd[0], Initrd[1], Initrd[2]));
++      DEBUG ((DEBUG_ERROR, "initrd   zero 64K runs:"));
++      for (Run = 0; Run < 8; Run++) {
++        if (Initrd[3 + Run] != 0) {
++          DEBUG ((DEBUG_ERROR, " %lx-%lx", (Initrd[3 + Run] >> 32) << 16, ((Initrd[3 + Run] & 0xFFFFFFFF) << 16) + 0xFFFF));
++        }
++      }
++      DEBUG ((DEBUG_ERROR, "\n"));
++    }
++    {
++      STATIC EFI_GUID  MemoryGuid = { 0x6c1b2f0e, 0x5d7a, 0x4e3b, { 0x9a, 0x51, 0x2b, 0x7e, 0x0c, 0x44, 0x18, 0x94 } };
++      UINT64           Ranges[16];
++      UINTN            RangesSize = sizeof (Ranges);
++      UINTN            Index;
++
++      ZeroMem (Ranges, sizeof (Ranges));
++      if (!EFI_ERROR (gST->RuntimeServices->GetVariable (L"UniXNUMemory", &MemoryGuid, NULL, &RangesSize, Ranges))) {
++        {
++          STATIC EFI_GUID  ProbeGuid = { 0x6c1b2f0e, 0x5d7a, 0x4e3b, { 0x9a, 0x51, 0x2b, 0x7e, 0x0c, 0x44, 0x18, 0x95 } };
++          UINT64           Bad[9];
++          UINTN            BadSize = sizeof (Bad);
++          UINTN            Run;
++
++          ZeroMem (Bad, sizeof (Bad));
++          if (!EFI_ERROR (gST->RuntimeServices->GetVariable (L"UniXNUProbe", &ProbeGuid, NULL, &BadSize, Bad))) {
++            DEBUG ((DEBUG_ERROR, "RAM test 0x840000000+: %lu bad runs (MiB):", Bad[0]));
++            for (Run = 0; (Run < 8) && (Run < Bad[0]); Run++) {
++              DEBUG ((DEBUG_ERROR, " %lu-%lu", Bad[1 + Run] >> 16, Bad[1 + Run] & 0xFFFF));
++            }
++            DEBUG ((DEBUG_ERROR, "\n"));
++          }
++        }
++        DEBUG ((DEBUG_ERROR, "DT /memory:"));
++        for (Index = 0; Index < 8; Index++) {
++          if (Ranges[Index * 2 + 1] != 0) {
++            DEBUG ((DEBUG_ERROR, " %lx+%lx", Ranges[Index * 2], Ranges[Index * 2 + 1]));
++          }
++        }
++        DEBUG ((DEBUG_ERROR, "\n"));
++      }
++    }
++  }
+   if (Excluded != NULL) {
+     DEBUG ((DEBUG_ERROR, "memory   usable 0x%lx  excluded ranges %lu\n", Args->MemorySizeActual, (UINT64)ExcludedCount));
+   }
+@@ -1107,6 +1175,12 @@ Boot (
+   DEBUG ((DEBUG_ERROR, "ID_AA64MMFR0_EL1 0x%lx  (PARange %lu, 4 KiB granule %a)\n", READ_SYSREG (id_aa64mmfr0_el1),
+           READ_SYSREG (id_aa64mmfr0_el1) & 0xF, (((READ_SYSREG (id_aa64mmfr0_el1) >> 28) & 0xF) == 0xF) ? "NOT supported" : "supported"));
+   DEBUG ((DEBUG_ERROR, "ID_AA64PFR0_EL1  0x%lx\n", READ_SYSREG (id_aa64pfr0_el1)));
++  // gts8wifi bring-up: hold the hand-off lines on screen, a fault at the kernel entry scrolls them away.
++  DEBUG ((DEBUG_ERROR, "entry seg %lu file+0x%lx  buffer 0x%lx (size 0x%lx): %08x  window after copy: %08x\n",
++          mDiagEntrySeg, mDiagEntryFileAt, mDiagImage, mDiagImageSize, mDiagEntryBuffer, mDiagEntryWindow));
++  DEBUG ((DEBUG_ERROR, "kernel file crc32 %08x\n", mDiagImageCrc));
++  DEBUG ((DEBUG_ERROR, "(holding 10 s)\n"));
++  gBS->Stall (10 * 1000 * 1000);
+   DEBUG ((DEBUG_ERROR, "\nExiting boot services. A green square in the bottom-right\ncorner marks the loader handoff before the kernel branch.\n"));
+   for (Attempt = 0; Attempt < 3; Attempt++) {
+     MapSize = Capacity;
