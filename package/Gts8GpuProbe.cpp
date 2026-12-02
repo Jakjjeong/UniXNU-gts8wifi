@@ -27,6 +27,23 @@
 #include "adreno/Gts8A730Hwcg.h"
 #include "adreno/NativeAdrenoA740HwInit.h"
 #include "AdrenoPM4.h"
+#include "adreno/NativeAdrenoSubmit.h"
+#include "adreno/NativeAdrenoTimer.h"
+#include "adreno/NativeAdrenoABI.h"
+#include <libkern/c++/OSKext.h>
+#include <IOKit/IOService.h>
+#include <IOKit/IOPlatformExpert.h>
+#include <kern/sched_prim.h>
+extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
+extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *, NativeAdrenoSubmit *, NativeAdrenoRing *, const NativeAdrenoRingClock *,
+                                          NativeAdrenoTimer *, const NativeAdrenoAbiDeviceInfo *, unsigned, unsigned);
+extern "C" NativeAdrenoVm *NativeAdrenoGpuContextVm();
+extern "C" IOService *native_adreno_accelerator_allocate(void);
+extern "C" unsigned native_adreno_accelerator_instance_size(void);
+extern "C" void native_adreno_accelerator_static_init(void) __asm__("__GLOBAL__sub_I_NativeAdrenoAccelerator.cpp");
+extern "C" void native_adreno_gpu_interrupt(uint32_t status) __attribute__((weak));
+extern "C" kern_return_t OSKextLoadKextWithIdentifier(const char *);
+extern kmod_info_t g_kernel_kmod_info;
 extern "C" const uint8_t gts8_sqe_firmware[];
 extern "C" const uint32_t gts8_sqe_firmware_size;
 extern "C" const uint8_t gts8_zap_firmware[];   // the X700's a730_zap.elf (modem image), Samsung-signed
@@ -242,6 +259,80 @@ void zapAndSecure() {
   const NativeAdrenoRingClock clock{nullptr, ringNow, ringIdle};
   z[4] = int32_t(gRing.wait(fence, &clock, 200000, &seen));
   z[0] = z[4] ? 8 : 9;   // 9: TZ authenticated the zap shader and the CP left secure mode
+}
+
+// Mode 8: the GPU interrupt (X700 DT kgsl-3d0: SPI 300, level = INTID 332), as alioth's gpuIrq / a6xx_irq: read and clear
+// RBBM_INT_0_STATUS, hand it to the driver, wake the fence waiters; a line that repeats one status 100000 times is masked.
+volatile uint32_t gIrqCount, gIrqSeen, gIrqLast, gIrqRepeat, gIrqMasked;
+void gpuIrq(void *) {
+  const uint32_t status = gpuRd(0x201);
+  if (status) gpuWr(0x37, status);
+  gIrqRepeat = (status == gIrqLast && !(status & (1u << 20))) ? gIrqRepeat + 1 : 0;
+  gIrqLast = status; gIrqSeen = gIrqSeen | status; gIrqCount = gIrqCount + 1;
+  if (native_adreno_gpu_interrupt) native_adreno_gpu_interrupt(status);
+  if (gIrqRepeat > 100000) { gpuWr(0x38, 0); gIrqMasked = 1; }
+  thread_wakeup(event_t(&gIrqCount));
+}
+uint32_t gIrq[6];   // attach, readback, count before, count after, nop fenced, seen
+void gpuInterrupt() {
+  uint32_t readback = 0; uint64_t router = ~0ull;
+  gIrq[0] = armcpu_spi_attach ? uint32_t(armcpu_spi_attach(32 + 300, false, gpuIrq, nullptr, &readback, &router)) : 0xdead;
+  gIrq[1] = readback;
+  IODelay(20000);
+  gIrq[2] = gIrqCount;
+  uint32_t nop = 0, fence = 0, seen = 0;
+  const NativeAdrenoRingClock clock{nullptr, ringNow, ringIdle};
+  gIrq[4] = AdrenoPM4Type7(0x10, 0, &nop) == AdrenoPM4Success && !gRing.submit(&nop, 1, &fence) && !gRing.wait(fence, &clock, 200000, &seen);
+  IODelay(20000);
+  gIrq[3] = gIrqCount; gIrq[5] = gIrqSeen;
+}
+// Mode 9: publication (alioth publish()/metal(), sheng publishMetal()). Device facts for Turnip: chip 0x07030001, GMEM 2 MiB at
+// 0x100000 (Linux MSM_PARAM_GMEM_BASE for an A730), the UCHE trap base hw_init writes, the client window from GpuClientVaStart
+// to 2^ias, and sm8450's UBWC (highest bank bit 16, swizzle levels 2+3, eight-channel macrotiles, UBWC 4.0).
+NativeAdrenoAbiDeviceInfo gDeviceInfo = {0x07030001u, 2u << 20, 0x100000, 0x1fffffffff000ull, GpuClientVaStart, 0,
+                                         16, 6, 1, 4, NativeAdrenoDeviceClientIova, 0};
+NativeAdrenoSubmit *gSubmit;
+NativeAdrenoTimer *gTimer;
+int timerRead(void *, uint32_t reg, uint32_t *value) { *value = gpuRd(reg); return 0; }
+NativeAdrenoTimeIo gTimerIo{nullptr, timerRead};
+uint32_t gPub[8];   // submit attach, timer attach, publish, metal stage, metal status
+void gpuPublish(unsigned outputBits) {
+  NativeAdrenoVm *vm = NativeAdrenoGpuContextVm();
+  gSubmit = new NativeAdrenoSubmit; gTimer = new NativeAdrenoTimer;
+  if (!vm || !gSubmit || !gTimer) { gPub[0] = 0xdead; return; }
+  const unsigned ias = NativeAdrenoGpuContextInputBits();
+  gDeviceInfo.va_size = (1ull << ias) - GpuClientVaStart;
+  static const NativeAdrenoRingClock clock{nullptr, ringNow, ringIdle};
+  gPub[0] = uint32_t(gSubmit->attach(vm, &gRing));
+  gPub[1] = uint32_t(gTimer->attach(&gTimerIo, NativeAdrenoTimeCp));
+  gPub[2] = uint32_t(native_adreno_publish(vm, gSubmit, &gRing, &clock, gPub[1] ? nullptr : gTimer, &gDeviceInfo, ias, outputBits));
+  if (gPub[0] || gPub[2]) return;
+  gPub[3] = 1;
+  if ((gPub[4] = uint32_t(OSKextLoadKextWithIdentifier("com.apple.iokit.IOGPUFamily")))) return;
+  const OSSymbol *name = OSSymbol::withCString("IOAcceleratorES");
+  const OSMetaClass *parent = name ? OSMetaClass::getMetaClassWithName(name) : nullptr;
+  OSSafeReleaseNULL(name);
+  if (!parent || parent->getClassSize() != 136) { gPub[4] = kIOReturnNotFound; return; }
+  gPub[3] = 2;
+  void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+  if (!handle) { gPub[4] = kIOReturnNoResources; return; }
+  native_adreno_accelerator_static_init();
+  if ((gPub[4] = uint32_t(OSMetaClass::postModLoad(handle)))) return;
+  if (native_adreno_accelerator_instance_size() != 136) { gPub[4] = kIOReturnInvalid; return; }
+  gPub[3] = 3;
+  IOService *accelerator = native_adreno_accelerator_allocate();
+  if (!accelerator || !accelerator->init()) { gPub[4] = kIOReturnNoMemory; return; }
+  accelerator->setProperty("MetalPluginName", "NativeAdrenoMetal");
+  accelerator->setProperty("MetalPluginClassName", "NativeAdrenoMetalDevice");
+  accelerator->setProperty("NativeSandboxGrantProcess",
+      "backboardd,iconservicesagent,Preferences,CollectionsPoster,AegirPoster,KaleidoscopePoster,PhotosPosterProvider,PosterBoard,"
+      "WidgetRenderer_Default,mediaserverd,SpringBoard,UnityPosterExtension,MobileSlideShow,GradientPosterExtension,EmojiPosterExtension");
+  accelerator->setProperty("NativeTurnipDebug", "nocb");
+  accelerator->setProperty("NativeMetalWithhold", "apple-families");
+  gPub[3] = 4;
+  if (!accelerator->attach(IOService::getPlatform())) { gPub[4] = kIOReturnNotAttached; return; }
+  accelerator->registerService();
+  gPub[3] = 5;
 }
 }  // namespace
 
@@ -520,6 +611,8 @@ extern "C" void gts8_gpu_probe(unsigned mode) {
                     cp[7] = scratch[0];
                     cp[0] = cp[6] ? 8 : (cp[7] == 0x5e9a730 ? 10 : 9);
                     if (mode >= 7 && cp[0] == 10) zapAndSecure();
+                    if (mode >= 8 && gZap[0] == 9) gpuInterrupt();
+                    if (mode >= 9 && gZap[0] == 9) gpuPublish(gq.output_bits);
                   }
                 }
               }
@@ -536,6 +629,12 @@ extern "C" void gts8_gpu_probe(unsigned mode) {
       dev.io.read32(dev.io.cookie, ShengGmuCxMisc, 0x39 * 4, &after[1]);
       dev.io.read32(dev.io.cookie, ShengGmuRscc, 0x101 * 4, &after[2]);
     }
+  }
+  if (mode == 10 && gPub[3] == 5) return;   // published: let the boot go on
+  if (mode >= 8) {
+    panic("gts8 gpu m%u: ZAP %d | IRQ attach %x rb %x count %u>%u nop %u seen %x masked %u | PUB submit %x timer %x publish %x "
+          "metal %u/%x ias %u oas %u", mode, gZap[0], gIrq[0], gIrq[1], gIrq[2], gIrq[3], gIrq[4], gIrq[5], gIrqMasked, gPub[0],
+          gPub[1], gPub[2], gPub[3], gPub[4], NativeAdrenoGpuContextInputBits(), gq.output_bits);
   }
   if (mode >= 7) {
     uint32_t g7[5] = {};

@@ -26,6 +26,11 @@ kern_return_t unixnu_armcpu_spi_mask_refuse(uint32_t irq, bool masked) { (void)i
 /* Display path (LegacyDisplayProbe.cpp, from alioth): board parts this tablet does not have yet. */
 void native_gpu_probe(void) { }
 /* NativeAdrenoMemory.cpp (A730 bring-up archive): the pmap walk for a page's user mappings is a sheng XNU patch; none here. */
+/* NativeAdreno (A730 bring-up archive) hooks this board has no provider for, answered as absent: no boot log export, no
+ * device-pager close notification (an XNU patch of the iPadOS 27 profile; the pool keeps such views untracked), no GPU DCVS. */
+int boot_log_export_put(uint32_t generation, uint32_t total, uint32_t offset, const void *data, uint32_t size) { (void)generation; (void)total; (void)offset; (void)data; (void)size; return -1; }
+int iokit_physical_descriptor_close_notify(void *descriptor, void (*handler)(void *), void *context) { (void)descriptor; (void)handler; (void)context; return 5; }
+volatile uint32_t native_gpu_dcvs[15];
 unsigned int native_pmap_user_mappings(unsigned int ppn, void **pmap, uint64_t *va, char *name) { (void)ppn; (void)pmap; (void)va; (void)name; return 0; }
 void alioth_pcie_init(void) { }
 /* Display archive (LegacyDisplayProbe, NativeHidInput, ButtonProbe, from alioth/sheng): optional board parts this

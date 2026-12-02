@@ -39,7 +39,9 @@ sources = sorted(KITS.joinpath('ArmSmmu4K').glob('ArmSmmu4K*.c'))
 sources += [KITS / 'AdrenoFirmware' / (n + '.c') for n in ('AdrenoFirmware', 'AdrenoHfi', 'AdrenoHfiStartup', 'AdrenoHfiVotes')]
 sources += [ADRENO / (n + '.cpp') for n in ('NativeAdrenoGmuContext', 'NativeAdrenoGmuMemory', 'NativeAdrenoMemory', 'NativeAdrenoPool', 'NativeAdrenoCpu',
                                             'NativeAdrenoVm', 'NativeAdrenoSmmuContext', 'NativeAdrenoSmmuMemory',
-                                            'NativeAdrenoGpuContext', 'NativeAdrenoRing', 'NativeAdrenoCpInit', 'NativeAdrenoPreempt')]
+                                            'NativeAdrenoGpuContext', 'NativeAdrenoRing', 'NativeAdrenoCpInit', 'NativeAdrenoPreempt',
+                                            'NativeAdrenoSubmit', 'NativeAdrenoTimer', 'NativeAdrenoUserClient', 'NativeAdrenoPublish',
+                                            'NativeAdrenoIrq')]
 sources += [KITS / 'AdrenoPM4' / 'AdrenoPM4.c']
 sources += [ADRENO / 'Gts8Gmu.c', ADRENO / 'ShengGmuCommandDb.c', ADRENO / 'Gts8GmuVotes.c', BOARD / 'Gts8GpuProbe.cpp', fw_c]
 missing = [str(s) for s in sources if not s.is_file()]
@@ -78,10 +80,52 @@ for source in sources:
 archive = out / 'libAdreno740.a'
 archive.unlink(missing_ok=True)
 subprocess.run(['xcrun', 'ar', 'rcs', archive, *objects], check=True)
+
+# The staged AGXAccelerator (alioth build-adreno650.py): derives from the original IOAcceleratorES, which this kernel does not
+# build, so its three base symbols are bound to the audited 21H461 addresses (scripts/data/ioaccelerator-base-abi.json, the
+# same iPad7,1 kernelcache as ours), and its initializer is taken out of __mod_init_func so the probe runs it after IOGPUFamily.
+plan = json.loads((ROOT / 'scripts/data/ioaccelerator-base-abi.json').read_text())
+bindings = {
+    '__ZN15IOAcceleratorESC2EPK11OSMetaClass': int(plan['protected_compatible_constructor_aliases'][0], 16),
+    '__ZN15IOAcceleratorESD2Ev': int(plan['nondeleting_destructor'], 16),
+    '__ZN15IOAcceleratorES10gMetaClassE': int(plan['metaclass'], 16),
+}
+compiler = cxx_recipe['arguments'][0]
+accel_obj = out / 'NativeAdrenoAccelerator.o'
+command, i = [], 0
+args = cxx_recipe['arguments']
+while i < len(args):
+    value = args[i]
+    if value == cxx_recipe['file']:
+        command.append(str(ADRENO / 'NativeAdrenoAccelerator.cpp'))
+    elif value == '-o':
+        command += ['-o', str(accel_obj)]
+        i += 1
+    elif value in ('-MF', '-MJ'):
+        i += 1
+    elif value == '-Xclang' and args[i + 1].startswith('-W'):
+        i += 1
+    elif not value.startswith('-W') and value not in ('-MD', '-MP'):
+        command.append(value)
+    i += 1
+command += ['-I', str(ROOT / '.cache/xnu-work/osfmk'), '-I', str(ADRENO), '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter',
+            '-Wno-unnecessary-virtual-specifier', '-Wno-c99-designator', '-Wno-reorder-init-list',
+            '-Wno-deprecated-enum-enum-conversion', '-Wno-overloaded-virtual', '-Wno-missing-designated-field-initializers']
+result = subprocess.run(command, cwd=cxx_recipe['directory'], capture_output=True, text=True)
+if result.returncode:
+    sys.exit('NativeAdrenoAccelerator.cpp:\n' + result.stderr[-2500:])
+asm = out / 'original-bindings.S'
+asm.write_text(''.join('.globl %s\n.set %s, %#x\n' % (n, n, a) for n, a in sorted(bindings.items())))
+bind_obj = out / 'original-bindings.o'
+subprocess.run([compiler, '-c', '--target=arm64-apple-ios17.0', '-o', str(bind_obj), str(asm)], check=True)
+late = out / 'NativeAdrenoAccelerator.late.o'
+subprocess.run(['llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+                '--globalize-symbol=__GLOBAL__sub_I_NativeAdrenoAccelerator.cpp', str(accel_obj), str(late)], check=True)
+subprocess.run(['llvm-ar', 'rcs', str(archive), str(late), str(bind_obj)], check=True)
 nm = subprocess.run(['xcrun', 'nm', '-gP', archive], capture_output=True, text=True, check=True).stdout.splitlines()
 defined = {f.split()[0] for f in nm if len(f.split()) > 1 and f.split()[1] in 'TSDBC'}
 undefined = {f.split()[0] for f in nm if len(f.split()) > 1 and f.split()[1] == 'U'}
-gaps = sorted(s for s in undefined - defined if re.search(r'NativeAdreno|native_adreno|ArmSmmu4K|AdrenoHfi|AdrenoFirmware|ShengGmu|gts8_', s))
+gaps = sorted(s for s in undefined - defined if re.search(r'NativeAdreno|native_adreno|ArmSmmu4K|AdrenoHfi|AdrenoFirmware|ShengGmu|gts8_', s) and 'native_gop' not in s)
 if gaps:
     sys.exit('symbols used but not built here: ' + ', '.join(gaps))
 for need in ('_gts8_gpu_probe', '_NativeAdrenoGmuContextBringup', '_ShengGmuLoadAndStartHfi', '_gts8_gmu_firmware'):
