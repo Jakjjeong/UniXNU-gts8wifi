@@ -1,0 +1,54 @@
+--- a/osfmk/kern/debug.c	2026-12-02 13:56:25.910452848 +0900
++++ b/osfmk/kern/debug.c	2026-12-02 15:00:07.582342495 +0900
+@@ -1236,9 +1236,42 @@
+ 	__builtin_unreachable();
+ }
+ 
++/*
++ * Galaxy Tab S8 (SM8450) bring-up: with the boot-arg panic-twrp=<seconds> and the IMEM page mapped by the board code
++ * (gts8_panic_imem), a panic stays on screen for that long and then the board restarts into recovery (TWRP): the
++ * restart reason 0x77665502 ("recovery", msm-poweroff) goes to IMEM restart_reason (0x146aa65c) and PSCI resets warm
++ * (SYSTEM_RESET2 type 0; SYSTEM_RESET where that is not supported). Without the mapping a panic spins as before.
++ */
++volatile uintptr_t gts8_panic_imem;
++static void panic_debugger_log(const char *string, ...);
++static void
++gts8_panic_twrp(void)
++{
++	unsigned seconds = 0;
++	if (!gts8_panic_imem || !PE_parse_boot_argn("panic-twrp", &seconds, sizeof(seconds)) || seconds == 0) {
++		return;
++	}
++	panic_debugger_log("gts8: restarting into recovery in %u s\n", seconds);
++	uint64_t freq = __builtin_arm_rsr64("CNTFRQ_EL0");
++	uint64_t end = __builtin_arm_rsr64("CNTVCT_EL0") + (uint64_t)seconds * freq;
++	while (__builtin_arm_rsr64("CNTVCT_EL0") < end) {
++	}
++	panic_debugger_log("gts8: restarting now\n");
++	*(volatile uint32_t *)(gts8_panic_imem + 0x65c) = 0x77665502;
++	__asm__ volatile ("dsb sy" ::: "memory");
++	register uint64_t x0 __asm__("x0") = 0xc4000012;
++	register uint64_t x1 __asm__("x1") = 0;
++	register uint64_t x2 __asm__("x2") = 0;
++	register uint64_t x3 __asm__("x3") = 0;
++	__asm__ volatile ("smc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3) : "memory");
++	register uint64_t y0 __asm__("x0") = 0x84000009;
++	__asm__ volatile ("smc #0" : "+r"(y0) : "r"(x1), "r"(x2), "r"(x3) : "memory");
++}
++
+ void
+ panic_spin_forever(void)
+ {
++	gts8_panic_twrp();
+ 	for (;;) {
+ #if defined(__arm__) || defined(__arm64__)
+ 		/* On arm32, which doesn't have a WFE timeout, this may not return.  But that should be OK on this path. */
+@@ -1501,6 +1534,8 @@
+ 	if (debugger_current_op == DBOP_PANIC ||
+ 	    ((debugger_current_op == DBOP_DEBUGGER) && debugger_is_panic)) {
+ 		PEHaltRestart(kPEPanicDiagnosticsDone);
++		/* gts8: the panic text is on screen; panic debugging would spin below (panic_spin_shmcon) */
++		gts8_panic_twrp();
+ 	}
+ 
+ 	if (debug_boot_arg & DB_REBOOT_ALWAYS) {

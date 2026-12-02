@@ -477,7 +477,7 @@ run(cpufreq_command, cwd=record['directory'])
 # package's object and drop LegacyDisplayProbe.o from the archive, which is what the first
 # attempt did: the link then failed on every native_legacy_* symbol the hooks define.
 service_objects = []
-for service_name in ('BacklightProbe', 'ButtonProbe'):
+for service_name in ('BacklightProbe', 'ButtonProbe', 'Gts8TouchProbe'):
     _service = sorted(ROOT.glob('kits/*/' + service_name + '.cpp'))
     require(_service, service_name + '.cpp missing: no kits/*/' + service_name + '.cpp')
     service_source = _service[0]
