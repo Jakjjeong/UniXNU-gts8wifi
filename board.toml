@@ -106,9 +106,16 @@ dtb = "build/gts8wifi/gts8wifi.dtb"
 # keep the node here until the live cupid DTB is dumped, then drop it if present.
 # (the stock X700 DTB already carries /reserved-memory/splash_region at 0xb8000000 + 0x2b00000: no node added)
 
+[bootimg.image]
+# The FAT goes into BOOT in independent 1 MiB UEFI-compressed chunks (UniXNURamDiskDxe decodes them on demand). ABL loads
+# the initrd top-down from 0xB8000000 after vendor_boot's 20.8 MiB ramdisk; 84.8 MiB in total booted, 92.8 MiB hung at
+# the Samsung logo (ABL buffers near 0xB2000000), so the encoded BOOT ramdisk stays at or below 60 MiB.
+ramdisk_compression = "uefi-chunks"
+ramdisk_max_bytes = 62914560
+
 [payload]
 volume = "GTS8ESP"
-size_mib = 60    # BOOT only. ABL loads the initrd top-down from 0xB8000000 after vendor_boot's 20.8 MiB ramdisk; 84.8 MiB in total booted, 92.8 MiB hung at the Samsung logo (ABL buffers near 0xB2000000), so keep the sum well below
+size_mib = 128   # logical FAT; BOOT carries it compressed (bootimg.image uefi-chunks, at most 60 MiB encoded).
 loader = "firmware"
 title = "iPadOS 17"
 dram_size = "0x80000000"
