@@ -1,0 +1,12 @@
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -1304,3 +1304,9 @@
+ 	}
+ }
+ #endif
++
++/*
++ * UniXNU (gts8wifi): the board sleep hook ArmCpu installs (drivers/ArmCpu, weak_import there): defined, empty, so the
++ * kernel links; nothing calls it until this board's sleep path is written.
++ */
++void (*arm64_platform_sleep_hook)(boolean_t boot_cpu) = NULL;

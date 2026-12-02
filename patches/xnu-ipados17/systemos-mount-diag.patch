@@ -1,0 +1,22 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8189,7 +8189,18 @@
+ 	boot_progress_stage("SystemOS mount enter");
+ 	int cache_error = native_owner_cache_prepare(p, (user_addr_t)scratch_addr, &init_envp);
+ 	boot_progress_stage("SystemOS mount returned");
+-	if (cache_error) panic("offline owner SystemOS mount failed: %d", cache_error);
++	if (cache_error) {
++		/* gts8wifi bring-up: which step of native_owner_cache_prepare refused (kern_exec.c owner cache globals). */
++		extern volatile int native_owner_cache_stage, native_owner_cache_mount_status, native_owner_cache_readonly;
++		extern volatile int native_owner_cache_native_union, native_owner_cache_root_recheck;
++		extern volatile dev_t native_owner_cache_selected_device, native_owner_cache_mounted_device;
++		extern volatile uint64_t native_owner_cache_actual_mount_flags;
++		extern char native_owner_cache_device_path[64];
++		panic("offline owner SystemOS mount failed: %d stage=%d mount=%d ro=%d union=%d recheck=%d sel=%x act=%x flags=%llx dev=%s",
++		    cache_error, native_owner_cache_stage, native_owner_cache_mount_status, native_owner_cache_readonly,
++		    native_owner_cache_native_union, native_owner_cache_root_recheck, native_owner_cache_selected_device,
++		    native_owner_cache_mounted_device, native_owner_cache_actual_mount_flags, native_owner_cache_device_path);
++	}
+ #endif
+ #if defined(XNU_OWNER_DATA_MOUNT) && XNU_OWNER_DATA_MOUNT
+ 	boot_progress_stage("Data mount enter");

@@ -1,0 +1,15 @@
+--- a/osfmk/arm64/machine_routines.c	2026-12-01 20:47:04.441131059 +0900
++++ b/osfmk/arm64/machine_routines.c	2026-12-01 20:47:04.471241148 +0900
+@@ -2393,8 +2393,10 @@
+ 	uint64_t cntvctl = CNTV_CTL_EL0_ENABLE; /* One wants to use 32 bits, but "mrs" prefers it this way */
+ 
+ 	__builtin_arm_wsr64("CNTV_CTL_EL0", cntvctl);
+-	/* disable the physical timer as a precaution, as its registers reset to architecturally unknown values */
+-	__builtin_arm_wsr64("CNTP_CTL_EL0", CNTP_CTL_EL0_IMASKED);
++	/*
++	 * Under Gunyah (SM8450) EL1 does not own the physical timer: CNTHCTL_EL2.EL1PCEN is clear, so a
++	 * CNTP_CTL_EL0 write traps as an undefined instruction. XNU runs on the virtual timer above.
++	 */
+ }
+ 
+ void

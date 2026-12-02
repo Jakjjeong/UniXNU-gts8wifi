@@ -1,0 +1,40 @@
+# Galaxy Tab S8 Wi-Fi (SM-X700), iPadOS 17.7.11 stage 0: the kernel, CPU and AES only, no storage, display or GPU
+# driver yet (the UEFI GOP framebuffer is the only screen). Built on Linux with the UniXNU toolchain.
+CONFIG_XNU_SOURCE_CORECRYPTO14=y
+CONFIG_XNU_SOURCE_PTHREAD=y
+CONFIG_XNU_ARM_DT_PLATFORM=y
+CONFIG_XNU_ARMCPU=y
+CONFIG_XNU_CRYPTO_BOOTSTRAP="prelinked"
+# CONFIG_XNU_NATIVE_UFS is not set
+# CONFIG_XNU_NATIVE_ADRENO is not set
+# The BCM2837 machine config hardcodes its panic log at PA 0x3c0fc000 (Raspberry Pi RAM); on SM8450 that read in
+# check_for_panic_log() (PE_create_console) never returns. With the DT panic region the kernel looks for /pram
+# instead, which this ADT does not have.
+CONFIG_XNU_DT_PANIC_REGION=y
+# Stage 1 (sheng's iPadOS 17.7.11 recipe, sheng_defconfig, without its display/GPU/PMGR/Data parts): root from the
+# OS window of the SHNGROOT userdata image over the waipio-adapted ShengUfs driver, matched by the OS volume UUID.
+CONFIG_XNU_BUILD_ARCHIVES=y
+CONFIG_XNU_NATIVE_UFS=y
+CONFIG_XNU_NATIVE_VIRTIO_BLOCK=y
+CONFIG_XNU_NATIVE_RAM_BLOCK=y
+CONFIG_XNU_VERIFIED_ROOT_PROBE=y
+CONFIG_XNU_OWNER_ROOT_AUDIT=y
+CONFIG_XNU_OWNER_ROOT_TRUST=y
+CONFIG_XNU_NATIVE_VIRTIO_BLOCK_ARCHIVE="{tree}/build/virtio-mmio-block-verified-bundle/libVirtioMmioBlock.a"
+CONFIG_XNU_VERIFIED_ROOT_ARCHIVE="{tree}/build/verified-root-os-xnu-bundle/libVerifiedRootProbe.a"
+CONFIG_XNU_EXTRA_LD_ARCHIVES="{tree}/build/link-stubs/libLinkStubs.a"
+# Framebuffer stage page (package/BootProgressCupid.c): every kernel_bootstrap/bsd_init stage on screen, boot-progress=2.
+CONFIG_XNU_BOOT_PROGRESS=y
+# The 21H461 OS volume has no dyld shared cache; it is on Cryptex1,SystemOS. Mount SystemOS (verified UFS window) as
+# a read-only union over / and select the cache at startup (alioth's chain: CACHE_MOUNT -> CACHE_STARTUP ->
+# BOOT_MANIFEST -> UNION_SYSTEMOS). No Data mount yet: the Data seed needs macOS hdiutil.
+CONFIG_XNU_OWNER_CACHE_MOUNT=y
+CONFIG_XNU_OWNER_CACHE_STARTUP=y
+CONFIG_XNU_OWNER_BOOT_MANIFEST=y
+CONFIG_XNU_OWNER_UNION_SYSTEMOS=y
+CONFIG_XNU_OWNER_CACHE_VOLUME_UUID="8846FE78-2910-4297-AF97-D59BB6F8FC16"
+# Writable /private/var: the Data seed (github.com/Jakjjeong/tabs8-dataseed artifact, 3 GiB APFS with the OS image's
+# initial private/var) is carried packed in the payload and served by the RamBlock IOKit device (NATIVE_RAM_BLOCK);
+# its volume UUID is the seed's. RAM only for now: nothing written survives a reboot.
+CONFIG_XNU_OWNER_DATA_MOUNT=y
+CONFIG_XNU_OWNER_DATA_VOLUME_UUID="3E68641E-EA04-4F10-BB04-7DA4F376E6E4"

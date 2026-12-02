@@ -1,0 +1,5 @@
+# iPadOS 17.7.11 (xnu-10002) on SM8450: UniXNU's boot-progress patch without its sheng PMGR hunk (no PMGR patch here)
+zzz-boot-progress-nopmgr.patch
+platform-sleep-hook.patch
+gunyah-no-physical-timer.patch
+systemos-mount-diag.patch

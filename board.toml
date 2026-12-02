@@ -1,0 +1,112 @@
+schema_version = 2
+
+[board]
+name = "gts8wifi"
+soc = "SM8450"
+description = "Samsung Galaxy Tab S8 Wi-Fi (SM-X700, gts8wifi)"
+# The device package is linked as kits/<kit>. build-sheng-source-storage.py
+# (the sheng UFS runtime builder) hardcodes kits/sheng when it runs from the
+# assembled tree, so the kit folder must carry that name; the board itself is
+# still cupid. This only changes the package folder, not any output name.
+kit = "sheng"
+soc_source = "sm8450"
+# iPhone-flavoured iOS 27 profile. The profile is shipped in this repository
+# under profiles/os/ and installed into the UniXNU checkout by
+# scripts/install-os-profile.sh; UniXNU main does not carry it yet.
+os_profile = "ipados-17.7.11-21H461"
+
+[userdata]
+# Samsung PIT of SM-X700 X700XXU9DYDC (CSC GTS8WIFI_EUR_OPEN.pit): USERDATA, UFS LUN 0, partition id 38,
+# start 3416064 (4096-byte blocks), count 0 (to the end of the LUN). last_lba: REQUIRED, measure on the tab
+# (/proc/partitions) -- the placeholder below covers only 64 GiB and must be replaced.
+first_lba = 3416064
+last_lba = 20193279
+lba_bytes = 4096
+
+
+[components]
+# Stage 0 on iPadOS 17.7.11 (xnu-10002 builds on Linux; xnu-12377 needs Apple clang): the template's set.
+include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot", "ShengUfs", "VirtioMmioBlock", "RamBlock", "VerifiedRoot"]
+
+[kernel]
+defconfig = "gts8wifi_ipados17_defconfig"
+config_fragments = ["arch:configs/common.config", "soc:configs/sm8450.config", "os:configs/ipados.config"]
+patch_series = ["arch:patches/xnu/series", "soc:patches/xnu/series", "os:patches/xnu/series", "device:patches/xnu-ipados17/series"]
+# Storage bindings: scripts/build-storage-bindings.py (from FFT-infra/UniXNU 279ed14, alioth) falls back to the recorded
+# IOStorageFamily addresses of the same 21H461 kernelcache when the macOS-only interface audit is absent.
+# sheng's iPadOS 17.7.11 archive order without the Adreno, touch, key store, display and sheng power entries.
+archives = ["build-corecrypto-14.py", "build-corecrypto-14.py --namespace", "component:ArmDTPlatform", "component:ArmCpu", "component:SoftwareAES", "build-software-aes-bindings.py", "component:ShengUfs", "build-storage-bindings.py --component NativeUfs --archive libShengUfs.a --directory build/sheng-ufs --subset --strong", "component:VirtioMmioBlock", "build-storage-bindings.py --component NativeVirtioBlock --archive libVirtioMmioBlock.a --directory build/virtio-mmio-block --subset", "component:RamBlock", "build-storage-bindings.py --component NativeRamBlock --archive libRamBlock.a --directory build/ram-block --subset", "build-mockfs-fixture.py", "build-link-stubs.py", "build-libpthread-kernel.py"]
+
+[device_tree]
+source = "device:dts/gts8wifi.dts"
+include_dirs = ["soc:dts"]
+
+[firmware]
+# The firmware is the current Mu-Silicium checkout (UniXNU/uefi-sheng); this
+# repository carries the cupid platform overlay under firmware/ (cupidPkg and
+# the cupid.toml boot-image config) and the CI copies it into that checkout.
+config = "gts8wifi"
+dsc = "Platforms/Samsung/gts8wifiPkg/gts8wifi.dsc"
+fd = "Build/gts8wifiPkg/{target}_CLANGPDB/FV/SILICIUM_UEFI.fd"
+# Gic-Spurious masks interrupts with no registered handler (as sheng does).
+patches = ["Resources/MuPatches/Gic-Spurious.patch"]
+# Binaries is deliberately absent: cupidPkg runs with CUPID_VENDOR_HW = 0 and
+# needs no stock vendor module. Add it when Binary/cupid is imported.
+submodules = ["Common/Mu", "Common/Mu_OEM_Sample", "Silicium-ACPI", "Silicon/Silicium/OpensslPkg/Library/OpensslLib/openssl"]
+packages = ["{uefi}", "{uefi}/Platforms/Samsung", "{tree}/package", "{tree}/drivers/DarwinBoot", "{edk2}", "{uefi}/Common/Mu", "{uefi}/Common/Mu_OEM_Sample", "{uefi}/Silicon/Qualcomm", "{uefi}/Silicon/Silicium", "{uefi}/Silicium-ACPI", "{uefi}/Silicium-ACPI/Platforms/Samsung", "{uefi}/Silicium-ACPI/Silicon/Qualcomm"]
+
+[firmware.defines]
+ENABLE_SECUREBOOT = "1"
+DEVICE_MODEL = "gts8wifi"
+MEMORY_PROTECTION = "TRUE"
+SHIP_MODE = "FALSE"
+BUILDID_STRING = "gts8wifi-ios27"
+
+[bootimg]
+dtb = "build/gts8wifi/gts8wifi.dtb"
+# Stock ABL FDT already carries the cont_splash_region on most waipio devices;
+# keep the node here until the live cupid DTB is dumped, then drop it if present.
+# (the stock X700 DTB already carries /reserved-memory/splash_region at 0xb8000000 + 0x2b00000: no node added)
+
+[payload]
+volume = "GTS8ESP"
+size_mib = 176   # split 88 + 88 MiB across VENDOR_BOOT and BOOT (diagnostic: which MiB of the vendor part ABL really loads)
+loader = "firmware"
+title = "iPadOS 17"
+dram_size = "0x80000000"
+# The stack-shift fix is in the kernel; keep the panic screen so an exec/launchd
+# failure is visible. The timed reset probe is deliberately off: with it the
+# panic screen does not fit the probe-cave padding, and we need the panic text.
+panic_screen = true
+kernel_args = ["-v", "serial=3", "debug=0x14e", "native-ufs-root=1", "boot-progress=2", "native-ufs-diagnostics=1", "disable-watchdogd=1", "lite=1"]
+
+[payload.adt]
+# The Data seed is mostly zeros: carry only its nonzero pages (DBRDISK1), the RamBlock device expands them.
+packed_data_ramdisk = true
+# The OS volume of 044-76040-038.dmg (profile [root] os_volume_uuid); XNU mounts the IOMedia with this UUID.
+root_match_volume_uuid = "04769D26-2CA0-4825-B443-E2E5F88300F2"
+# SM8450 msm-id 457 (0x1C9), from the vendor DTS qcom,msm-id.
+chip_id = "457"
+# Measured /proc/iomem: the largest contiguous System RAM run is
+# 0x840000000-0x97fffffff (5 GiB) with a reserved tail from 0x96ef68000.
+# 0x12e000000 (4.6875 GiB) stays below that tail.
+owned_memory_size = "0x80000000"
+unique_chip_id = "required"
+
+[adt.defaults.u32]
+# /sys/hypervisor/type = gunyah (api 1, variant 81); there is no Apple PMGR.
+vmm-present = 1
+sleep-disabled = 1
+
+[adt.product.string]
+# The framebuffer path is 8-bit until the panel driver lands; the panel is P3.
+artwork-display-gamut = "sRGB"
+
+[package]
+unixnu = "../UniXNU"
+
+[package.defconfig]
+"ipados-17.7.11-21H461" = "gts8wifi_ipados17_defconfig"
+
+# [adt.chosen.bytes] boot-manifest-hash removed: with CONFIG_XNU_OWNER_BOOT_MANIFEST the kernel publishes its own
+# owner hash over the verified OS and SystemOS envelopes and refuses to replace an existing one (status 3).

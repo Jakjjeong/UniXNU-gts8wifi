@@ -1,0 +1,37 @@
+--- /tmp/claude-1000/-home-user-scion-kernel/b3972d74-b4f6-4887-8f7c-97808b19ee80/scratchpad/UniXNURamDiskDxe.c.orig	2026-12-01 20:02:09.577770256 +0900
++++ /home/user/UniXNU/package/UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.c	2026-12-01 20:02:27.446024214 +0900
+@@ -246,6 +246,34 @@
+     return;
+   }
+ 
++  //
++  // Samsung's ABL (Galaxy Tab S8, boot image v4) hands over one initrd that is vendor_boot's ramdisk followed by the
++  // boot image's own: ours, the FAT volume, is not at its start (and need not be aligned: vendor_boot's ramdisk is
++  // 20833682 bytes there). When the start is neither a packed volume nor a FAT boot sector, the first one inside the
++  // range is taken, searched byte by byte.
++  //
++  {
++    UINT64  Probe;
++    BOOLEAN Found = FALSE;
++
++    for (Probe = Start; Probe + 512 <= End; Probe++) {
++      CONST UINT8 *B = (CONST UINT8 *)(UINTN)Probe;
++
++      if (B[0] != 'U' && B[0] != 0xEB && B[0] != 0xE9) {
++        continue;
++      }
++      if (CompareMem (B, "UNXNFAT1", 8) == 0 ||
++          (B[510] == 0x55 && B[511] == 0xAA && (B[0] == 0xEB || B[0] == 0xE9) &&
++           (CompareMem (B + 0x36, "FAT", 3) == 0 || CompareMem (B + 0x52, "FAT32", 5) == 0))) {
++        Found = TRUE;
++        break;
++      }
++    }
++    if (Found && Probe != Start) {
++      DEBUG ((DEBUG_ERROR, "UNIXNURAMDISK: volume found 0x%lx into the initrd 0x%lx-0x%lx\n", Probe - Start, Start, End));
++      Start = Probe;
++    }
++  }
+   mRamBase = (UINT8 *)(UINTN)Start;
+   mSourceBytes = (UINTN)(End - Start);
+   mLogicalBytes = End - Start;
