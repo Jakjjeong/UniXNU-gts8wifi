@@ -37,7 +37,7 @@ CONFIG_XNU_OWNER_CACHE_VOLUME_UUID="8846FE78-2910-4297-AF97-D59BB6F8FC16"
 # initial private/var) is carried packed in the payload and served by the RamBlock IOKit device (NATIVE_RAM_BLOCK);
 # its volume UUID is the seed's. RAM only for now: nothing written survives a reboot.
 CONFIG_XNU_OWNER_DATA_MOUNT=y
-CONFIG_XNU_OWNER_DATA_VOLUME_UUID="3E68641E-EA04-4F10-BB04-7DA4F376E6E4"
+CONFIG_XNU_OWNER_DATA_VOLUME_UUID="997C815C-81AB-466E-A90A-82E51D774C71"
 # GOP legacy display (UniXNU GopFramebuffer + package/LegacyDisplayProbe.cpp from alioth): IOMobileFramebuffer on
 # the UEFI framebuffer with CPU copies; built by scripts/build-gop-legacy-display.py into libNativeLegacyDisplay.late.a.
 CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y
