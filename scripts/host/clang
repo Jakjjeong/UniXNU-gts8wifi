@@ -1,0 +1,13 @@
+#!/bin/bash
+# macOS-style host tools on Linux: host builds use /usr/bin/clang with -dynamiclib -> -shared -fPIC;
+# Apple-target builds (-target arm64-apple-*) use the UniXNU cross clang.
+cross=0; args=()
+for a in "$@"; do
+  case "$a" in
+    -dynamiclib) args+=(-shared -fPIC) ;;
+    arm64-apple-*|arm64e-apple-*) cross=1; args+=("$a") ;;
+    *) args+=("$a") ;;
+  esac
+done
+if [ $cross = 1 ]; then exec /opt/unixnu-linux/llvm/bin/clang "${args[@]}"; fi
+exec /usr/bin/clang "${args[@]}"
