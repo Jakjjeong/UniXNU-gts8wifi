@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""Adreno 730 bring-up archive for the Galaxy Tab S8: build/adreno740/libAdreno740.a (the name scripts/build-xnu-4k-baseline.sh
+force-loads for CONFIG_XNU_NATIVE_ADRENO), after UniXNU-alioth's build-adreno650.py.
+
+Objects: the ArmSmmu4K and AdrenoFirmware kits (selected components, so the tree has them under kits/); from UniXNU's
+drivers/Adreno740 the GMU's SMMU context and memory and what they stand on (copied into package/adreno: GmuContext, GmuMemory,
+Memory, Pool, Cpu, Vm, SmmuContext, SmmuMemory); package/adreno/Gts8Gmu.c (sheng's ShengGmu.c for the A730); the board probe
+package/Gts8GpuProbe.cpp (gts8_gpu_probe, called from the touch start with gts8-gpu=<mode>); and Gts8GpuFirmware.c, generated
+here from the tablet's own GMU image (GTS8_GPU_FIRMWARE, default ~/tabs8-fw/gpu; vendor firmware never enters Git)."""
+import json, os, re, subprocess, sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+c_recipe = json.loads((ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/bsd_init.o.json').read_text().strip().rstrip(','))
+cxx_recipe = json.loads((ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json').read_text().strip().rstrip(','))
+out = ROOT / 'build/adreno740'
+out.mkdir(parents=True, exist_ok=True)
+KITS = ROOT / 'kits'
+# The board package: kits/<board kit> in the assembled tree, package/ in the device repository.
+BOARD = next((p.parent for p in sorted(KITS.glob('*/Gts8GpuProbe.cpp'))), ROOT / 'package')
+ADRENO = BOARD / 'adreno'
+firmware_dir = Path(os.environ.get('GTS8_GPU_FIRMWARE', str(Path.home() / 'tabs8-fw/gpu')))
+gmu_image = firmware_dir / 'gmu_gen70000.bin'
+if not gmu_image.is_file():
+    sys.exit('missing ' + str(gmu_image) + ' (pull /vendor/firmware/gmu_gen70000.bin from the tablet; set GTS8_GPU_FIRMWARE)')
+blob = gmu_image.read_bytes()
+fw_c = out / 'Gts8GpuFirmware.c'
+rows = ',\n'.join(','.join('0x%02x' % b for b in blob[i:i + 24]) for i in range(0, len(blob), 24))
+fw_c.write_text('/* Generated from the tablet\'s gmu_gen70000.bin by build-adreno730.py. Do not commit. */\n#include <stdint.h>\n'
+                '__attribute__((aligned(16))) const uint8_t gts8_gmu_firmware[%d] = {\n%s\n};\nconst uint32_t gts8_gmu_firmware_size = %d;\n'
+                % (len(blob), rows, len(blob)))
+
+sources = sorted(KITS.joinpath('ArmSmmu4K').glob('ArmSmmu4K*.c'))
+sources += [KITS / 'AdrenoFirmware' / (n + '.c') for n in ('AdrenoFirmware', 'AdrenoHfi', 'AdrenoHfiStartup', 'AdrenoHfiVotes')]
+sources += [ADRENO / (n + '.cpp') for n in ('NativeAdrenoGmuContext', 'NativeAdrenoGmuMemory', 'NativeAdrenoMemory', 'NativeAdrenoPool', 'NativeAdrenoCpu',
+                                            'NativeAdrenoVm', 'NativeAdrenoSmmuContext', 'NativeAdrenoSmmuMemory')]
+sources += [ADRENO / 'Gts8Gmu.c', BOARD / 'Gts8GpuProbe.cpp', fw_c]
+missing = [str(s) for s in sources if not s.is_file()]
+if missing:
+    sys.exit('missing sources: ' + ', '.join(missing))
+
+objects = []
+for source in sources:
+    recipe = c_recipe if source.suffix == '.c' else cxx_recipe
+    obj = out / (source.stem + ('.kit.o' if source.suffix == '.c' else '.o'))
+    command, i = [], 0
+    args = recipe['arguments']
+    while i < len(args):
+        value = args[i]
+        if value == recipe['file']:
+            command.append(str(source))
+        elif value == '-o':
+            command += ['-o', str(obj)]
+            i += 1
+        elif value in ('-MF', '-MJ'):
+            i += 1
+        elif value == '-Xclang' and args[i + 1].startswith('-W'):
+            i += 1
+        elif not value.startswith('-W') and value not in ('-MD', '-MP'):
+            command.append(value)
+        i += 1
+    command += ['-I', str(KITS / 'ArmSmmu4K'), '-I', str(KITS / 'AdrenoFirmware'), '-I', str(ADRENO), '-I', str(BOARD),
+                '-I', str(ROOT / '.cache/xnu-work/osfmk'),
+                '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-incompatible-sysroot', '-Wno-c99-designator',
+                '-Wno-missing-field-initializers', '-Wno-missing-designated-field-initializers', '-Wno-reorder-init-list',
+                '-Wno-deprecated-enum-enum-conversion', '-Wno-unnecessary-virtual-specifier']
+    result = subprocess.run(command, cwd=recipe['directory'], capture_output=True, text=True)
+    if result.returncode:
+        sys.exit(str(source) + ':\n' + result.stderr[-3000:])
+    objects.append(obj)
+archive = out / 'libAdreno740.a'
+archive.unlink(missing_ok=True)
+subprocess.run(['xcrun', 'ar', 'rcs', archive, *objects], check=True)
+nm = subprocess.run(['xcrun', 'nm', '-gP', archive], capture_output=True, text=True, check=True).stdout.splitlines()
+defined = {f.split()[0] for f in nm if len(f.split()) > 1 and f.split()[1] in 'TSDBC'}
+undefined = {f.split()[0] for f in nm if len(f.split()) > 1 and f.split()[1] == 'U'}
+gaps = sorted(s for s in undefined - defined if re.search(r'NativeAdreno|native_adreno|ArmSmmu4K|AdrenoHfi|AdrenoFirmware|ShengGmu|gts8_', s))
+if gaps:
+    sys.exit('symbols used but not built here: ' + ', '.join(gaps))
+for need in ('_gts8_gpu_probe', '_NativeAdrenoGmuContextBringup', '_ShengGmuLoadAndStartHfi', '_gts8_gmu_firmware'):
+    if need not in defined:
+        sys.exit('missing definition ' + need)
+print('PASS: %d A730 bring-up objects archived (%s)' % (len(objects), archive))

@@ -19,6 +19,7 @@ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 // osfmk/kern/debug.c (gts8-panic-twrp.patch): the IMEM page whose restart_reason a panic sets before restarting into recovery.
 extern "C" volatile uintptr_t gts8_panic_imem;
 extern "C" volatile uint32_t gts8_panic_seconds;
+extern "C" void gts8_gpu_probe(unsigned mode);   // Gts8GpuProbe.cpp
 // HID side, for the touch diagnostic: LinkStubs (observed codes), HidInputProbe.cpp, NativeHidInput.cpp.
 extern "C" volatile unsigned gts8_hid_obs_count[8];
 extern "C" volatile int gts8_hid_obs_last[8];
@@ -261,6 +262,12 @@ bool touchProbeStart(void) {
         }
       }
     }
+  }
+  {
+    // gts8-gpu=<mode>: the Adreno 730 bring-up probe (Gts8GpuProbe.cpp), after the panic-twrp setup above so its panics
+    // restart into recovery.
+    unsigned gpu = 0;
+    if (PE_parse_boot_argn("gts8-gpu", &gpu, sizeof(gpu)) && gpu) gts8_gpu_probe(gpu);
   }
   gcc = ml_io_map(kGcc, 0x80000);
   se = ml_io_map(kSe, 0x4000);

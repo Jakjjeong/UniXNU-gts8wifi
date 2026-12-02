@@ -41,3 +41,4 @@ CONFIG_XNU_OWNER_DATA_VOLUME_UUID="997C815C-81AB-466E-A90A-82E51D774C71"
 # GOP legacy display (UniXNU GopFramebuffer + package/LegacyDisplayProbe.cpp from alioth): IOMobileFramebuffer on
 # the UEFI framebuffer with CPU copies; built by scripts/build-gop-legacy-display.py into libNativeLegacyDisplay.late.a.
 CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y
+CONFIG_XNU_NATIVE_ADRENO=y

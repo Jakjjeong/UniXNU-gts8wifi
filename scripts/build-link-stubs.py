@@ -25,6 +25,8 @@ bool ml_static_mfree_prepare(uintptr_t address, uintptr_t size) { (void)address;
 kern_return_t unixnu_armcpu_spi_mask_refuse(uint32_t irq, bool masked) { (void)irq; (void)masked; return (kern_return_t)0xe00002c7; }
 /* Display path (LegacyDisplayProbe.cpp, from alioth): board parts this tablet does not have yet. */
 void native_gpu_probe(void) { }
+/* NativeAdrenoMemory.cpp (A730 bring-up archive): the pmap walk for a page's user mappings is a sheng XNU patch; none here. */
+unsigned int native_pmap_user_mappings(unsigned int ppn, void **pmap, uint64_t *va, char *name) { (void)ppn; (void)pmap; (void)va; (void)name; return 0; }
 void alioth_pcie_init(void) { }
 /* Display archive (LegacyDisplayProbe, NativeHidInput, ButtonProbe, from alioth/sheng): optional board parts this
  * tablet has none of yet: touch core, Wi-Fi, USB debug console, boot-diag page, DPU window. Each answers "absent":
