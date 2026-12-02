@@ -23,17 +23,23 @@ firmware_dir = Path(os.environ.get('GTS8_GPU_FIRMWARE', str(Path.home() / 'tabs8
 gmu_image = firmware_dir / 'gmu_gen70000.bin'
 if not gmu_image.is_file():
     sys.exit('missing ' + str(gmu_image) + ' (pull /vendor/firmware/gmu_gen70000.bin from the tablet; set GTS8_GPU_FIRMWARE)')
-blob = gmu_image.read_bytes()
+sqe_image = firmware_dir / 'a730_sqe.fw'
+if not sqe_image.is_file():
+    sys.exit('missing ' + str(sqe_image) + ' (pull /vendor/firmware/a730_sqe.fw from the tablet)')
 fw_c = out / 'Gts8GpuFirmware.c'
-rows = ',\n'.join(','.join('0x%02x' % b for b in blob[i:i + 24]) for i in range(0, len(blob), 24))
-fw_c.write_text('/* Generated from the tablet\'s gmu_gen70000.bin by build-adreno730.py. Do not commit. */\n#include <stdint.h>\n'
-                '__attribute__((aligned(16))) const uint8_t gts8_gmu_firmware[%d] = {\n%s\n};\nconst uint32_t gts8_gmu_firmware_size = %d;\n'
-                % (len(blob), rows, len(blob)))
+def array(name, blob):
+    rows = ',\n'.join(','.join('0x%02x' % b for b in blob[i:i + 24]) for i in range(0, len(blob), 24))
+    return ('__attribute__((aligned(16))) const uint8_t %s[%d] = {\n%s\n};\nconst uint32_t %s_size = %d;\n'
+            % (name, len(blob), rows, name, len(blob)))
+fw_c.write_text('/* Generated from the tablet\'s gmu_gen70000.bin and a730_sqe.fw by build-adreno730.py. Do not commit. */\n'
+                '#include <stdint.h>\n' + array('gts8_gmu_firmware', gmu_image.read_bytes()) + array('gts8_sqe_firmware', sqe_image.read_bytes()))
 
 sources = sorted(KITS.joinpath('ArmSmmu4K').glob('ArmSmmu4K*.c'))
 sources += [KITS / 'AdrenoFirmware' / (n + '.c') for n in ('AdrenoFirmware', 'AdrenoHfi', 'AdrenoHfiStartup', 'AdrenoHfiVotes')]
 sources += [ADRENO / (n + '.cpp') for n in ('NativeAdrenoGmuContext', 'NativeAdrenoGmuMemory', 'NativeAdrenoMemory', 'NativeAdrenoPool', 'NativeAdrenoCpu',
-                                            'NativeAdrenoVm', 'NativeAdrenoSmmuContext', 'NativeAdrenoSmmuMemory')]
+                                            'NativeAdrenoVm', 'NativeAdrenoSmmuContext', 'NativeAdrenoSmmuMemory',
+                                            'NativeAdrenoGpuContext', 'NativeAdrenoRing', 'NativeAdrenoCpInit', 'NativeAdrenoPreempt')]
+sources += [KITS / 'AdrenoPM4' / 'AdrenoPM4.c']
 sources += [ADRENO / 'Gts8Gmu.c', ADRENO / 'ShengGmuCommandDb.c', ADRENO / 'Gts8GmuVotes.c', BOARD / 'Gts8GpuProbe.cpp', fw_c]
 missing = [str(s) for s in sources if not s.is_file()]
 if missing:
@@ -59,7 +65,7 @@ for source in sources:
         elif not value.startswith('-W') and value not in ('-MD', '-MP'):
             command.append(value)
         i += 1
-    command += ['-I', str(KITS / 'ArmSmmu4K'), '-I', str(KITS / 'AdrenoFirmware'), '-I', str(ADRENO), '-I', str(BOARD),
+    command += ['-I', str(KITS / 'ArmSmmu4K'), '-I', str(KITS / 'AdrenoFirmware'), '-I', str(KITS / 'AdrenoPM4'), '-I', str(ADRENO), '-I', str(BOARD),
                 '-I', str(ROOT / '.cache/xnu-work/osfmk'),
                 '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-incompatible-sysroot', '-Wno-c99-designator',
                 '-Wno-missing-field-initializers', '-Wno-missing-designated-field-initializers', '-Wno-reorder-init-list',
