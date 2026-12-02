@@ -17,16 +17,16 @@ os_profile = "ipados-17.7.11-21H461"
 
 [userdata]
 # Samsung PIT of SM-X700 X700XXU9DYDC (CSC GTS8WIFI_EUR_OPEN.pit): USERDATA, UFS LUN 0, partition id 38,
-# start 3416064 (4096-byte blocks), count 0 (to the end of the LUN). last_lba: REQUIRED, measure on the tab
+# start 3416064 (4096-byte blocks), count 0 (to the end of the LUN). last_lba 0x1da03f6 read from the live GPT
 # (/proc/partitions) -- the placeholder below covers only 64 GiB and must be replaced.
 first_lba = 3416064
-last_lba = 20193279
+last_lba = 31064054
 lba_bytes = 4096
 
 
 [components]
 # Stage 0 on iPadOS 17.7.11 (xnu-10002 builds on Linux; xnu-12377 needs Apple clang): the template's set.
-include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot", "ShengUfs", "VirtioMmioBlock", "RamBlock", "VerifiedRoot"]
+include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot", "ShengUfs", "VirtioMmioBlock", "RamBlock", "VerifiedRoot", "GopFramebuffer", "AppleKeyStoreState", "ShengHidInput"]
 
 [kernel]
 defconfig = "gts8wifi_ipados17_defconfig"
@@ -35,7 +35,45 @@ patch_series = ["arch:patches/xnu/series", "soc:patches/xnu/series", "os:patches
 # Storage bindings: scripts/build-storage-bindings.py (from FFT-infra/UniXNU 279ed14, alioth) falls back to the recorded
 # IOStorageFamily addresses of the same 21H461 kernelcache when the macOS-only interface audit is absent.
 # sheng's iPadOS 17.7.11 archive order without the Adreno, touch, key store, display and sheng power entries.
-archives = ["build-corecrypto-14.py", "build-corecrypto-14.py --namespace", "component:ArmDTPlatform", "component:ArmCpu", "component:SoftwareAES", "build-software-aes-bindings.py", "component:ShengUfs", "build-storage-bindings.py --component NativeUfs --archive libShengUfs.a --directory build/sheng-ufs --subset --strong", "component:VirtioMmioBlock", "build-storage-bindings.py --component NativeVirtioBlock --archive libVirtioMmioBlock.a --directory build/virtio-mmio-block --subset", "component:RamBlock", "build-storage-bindings.py --component NativeRamBlock --archive libRamBlock.a --directory build/ram-block --subset", "build-mockfs-fixture.py", "build-link-stubs.py", "build-libpthread-kernel.py"]
+archives = ["build-corecrypto-14.py", "build-corecrypto-14.py --namespace", "component:ArmDTPlatform", "component:ArmCpu", "component:SoftwareAES", "build-software-aes-bindings.py", "component:ShengUfs", "build-storage-bindings.py --component NativeUfs --archive libShengUfs.a --directory build/sheng-ufs --subset --strong", "component:VirtioMmioBlock", "build-storage-bindings.py --component NativeVirtioBlock --archive libVirtioMmioBlock.a --directory build/virtio-mmio-block --subset", "component:RamBlock", "build-storage-bindings.py --component NativeRamBlock --archive libRamBlock.a --directory build/ram-block --subset", "build-mockfs-fixture.py", "build-link-stubs.py", "build-libpthread-kernel.py", "component:AppleKeyStoreState", "build-gop-legacy-display.py", "component:ShengHidInput"]
+
+[kernel.prelink]
+# alioth's root set (the profile's plus IOUSBDeviceFamily): build-gop-legacy-display.py checks the prelinked
+# IOMobileFramebufferLegacy / IOSurface addresses of exactly this layout.
+roots = [
+  "com.apple.AppleFSCompression.AppleFSCompressionTypeZlib",
+  "com.apple.driver.AppleARMPlatform",
+  "com.apple.driver.AppleARMWatchdogTimer",
+  "com.apple.driver.AppleAudioClockLibs",
+  "com.apple.driver.AppleEffaceableStorage",
+  "com.apple.driver.AppleIISController",
+  "com.apple.driver.AppleM2ScalerCSCDriver",
+  "com.apple.driver.AppleMobileFileIntegrity",
+  "com.apple.driver.ApplePMGR",
+  "com.apple.driver.IODARTFamily",
+  "com.apple.filesystems.apfs",
+  "com.apple.iokit.CoreAnalyticsFamily",
+  "com.apple.iokit.IOAVFamily",
+  "com.apple.iokit.IOAudio2Family",
+  "com.apple.iokit.IOCECFamily",
+  "com.apple.iokit.IOCryptoAcceleratorFamily",
+  "com.apple.iokit.IOUSBDeviceFamily",
+  "com.apple.iokit.IOGPUFamily",
+  "com.apple.iokit.IOHDCPFamily",
+  "com.apple.iokit.IOMobileGraphicsFamily",
+  "com.apple.iokit.IOReportFamily",
+  "com.apple.iokit.IOSlowAdaptiveClockingFamily",
+  "com.apple.iokit.IOStorageFamily",
+  "com.apple.iokit.IOSurface",
+  "com.apple.kec.Libm",
+  "com.apple.kec.corecrypto",
+  "com.apple.kext.AppleMatch",
+  "com.apple.kext.CoreTrust",
+  "com.apple.security.AppleImage4",
+  "com.apple.security.sandbox",
+  "com.apple.iokit.IOHIDFamily",
+  "com.apple.iokit.IOHIDEventDriver",
+]
 
 [device_tree]
 source = "device:dts/gts8wifi.dts"
@@ -70,7 +108,7 @@ dtb = "build/gts8wifi/gts8wifi.dtb"
 
 [payload]
 volume = "GTS8ESP"
-size_mib = 176   # split 88 + 88 MiB across VENDOR_BOOT and BOOT (diagnostic: which MiB of the vendor part ABL really loads)
+size_mib = 60    # BOOT only. ABL loads the initrd top-down from 0xB8000000 after vendor_boot's 20.8 MiB ramdisk; 84.8 MiB in total booted, 92.8 MiB hung at the Samsung logo (ABL buffers near 0xB2000000), so keep the sum well below
 loader = "firmware"
 title = "iPadOS 17"
 dram_size = "0x80000000"
@@ -78,7 +116,12 @@ dram_size = "0x80000000"
 # failure is visible. The timed reset probe is deliberately off: with it the
 # panic screen does not fit the probe-cave padding, and we need the panic text.
 panic_screen = true
-kernel_args = ["-v", "serial=3", "debug=0x14e", "native-ufs-root=1", "boot-progress=2", "native-ufs-diagnostics=1", "disable-watchdogd=1", "lite=1"]
+kernel_args = ["-v", "serial=3", "debug=0x14e", "native-ufs-root=1", "boot-progress=1", "native-ufs-diagnostics=1", "disable-watchdogd=1", "lite=1",
+  # GOP legacy display (alioth): CPU copy into the UEFI framebuffer, no GPU; vsync paced by a timer (no GOP vblank).
+  "offline-mobile-graphics-load=1", "offline-legacy-pm=1", "offline-legacy-register=1", "offline-legacy-gop=1",
+  "offline-legacy-validate=1", "offline-legacy-phase=4", "offline-legacy-transfer=1", "offline-legacy-retire=1",
+  "offline-legacy-cpu-present=1", "vsync=60", "vsync-fixed=1", "fb-bgra=1", "offline-hid-input=1", "offline-key-events=1",
+  "aks=1", "-apfs_shared_datavolume"]
 
 [payload.adt]
 # The Data seed is mostly zeros: carry only its nonzero pages (DBRDISK1), the RamBlock device expands them.
@@ -90,7 +133,7 @@ chip_id = "457"
 # Measured /proc/iomem: the largest contiguous System RAM run is
 # 0x840000000-0x97fffffff (5 GiB) with a reserved tail from 0x96ef68000.
 # 0x12e000000 (4.6875 GiB) stays below that tail.
-owned_memory_size = "0x80000000"
+owned_memory_size = "0x120000000"   # 4.5 GiB of the 0x840000000 run (UEFI maps it as conventional up to 0x96E000000); 2 GiB ran out at ~160 processes
 unique_chip_id = "required"
 
 [adt.defaults.u32]
@@ -110,3 +153,10 @@ unixnu = "../UniXNU"
 
 # [adt.chosen.bytes] boot-manifest-hash removed: with CONFIG_XNU_OWNER_BOOT_MANIFEST the kernel publishes its own
 # owner hash over the verified OS and SystemOS envelopes and refuses to replace an existing one (status 3).
+
+[adt.chosen.u32]
+# Points per pixel for SpringBoard: 1600x2560 at scale 2 is an 800x1280-point iPad.
+display-scale = 2
+
+[adt.buttons.u32]
+home-button-type = 2

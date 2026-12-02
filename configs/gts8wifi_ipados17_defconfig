@@ -21,7 +21,7 @@ CONFIG_XNU_VERIFIED_ROOT_PROBE=y
 CONFIG_XNU_OWNER_ROOT_AUDIT=y
 CONFIG_XNU_OWNER_ROOT_TRUST=y
 CONFIG_XNU_NATIVE_VIRTIO_BLOCK_ARCHIVE="{tree}/build/virtio-mmio-block-verified-bundle/libVirtioMmioBlock.a"
-CONFIG_XNU_VERIFIED_ROOT_ARCHIVE="{tree}/build/verified-root-os-xnu-bundle/libVerifiedRootProbe.a"
+CONFIG_XNU_VERIFIED_ROOT_ARCHIVE="{tree}/build/verified-root-headers/libVerifiedRootProbe.a"
 CONFIG_XNU_EXTRA_LD_ARCHIVES="{tree}/build/link-stubs/libLinkStubs.a"
 # Framebuffer stage page (package/BootProgressCupid.c): every kernel_bootstrap/bsd_init stage on screen, boot-progress=2.
 CONFIG_XNU_BOOT_PROGRESS=y
@@ -38,3 +38,6 @@ CONFIG_XNU_OWNER_CACHE_VOLUME_UUID="8846FE78-2910-4297-AF97-D59BB6F8FC16"
 # its volume UUID is the seed's. RAM only for now: nothing written survives a reboot.
 CONFIG_XNU_OWNER_DATA_MOUNT=y
 CONFIG_XNU_OWNER_DATA_VOLUME_UUID="3E68641E-EA04-4F10-BB04-7DA4F376E6E4"
+# GOP legacy display (UniXNU GopFramebuffer + package/LegacyDisplayProbe.cpp from alioth): IOMobileFramebuffer on
+# the UEFI framebuffer with CPU copies; built by scripts/build-gop-legacy-display.py into libNativeLegacyDisplay.late.a.
+CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y
