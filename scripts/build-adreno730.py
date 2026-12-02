@@ -32,7 +32,8 @@ def array(name, blob):
     return ('__attribute__((aligned(16))) const uint8_t %s[%d] = {\n%s\n};\nconst uint32_t %s_size = %d;\n'
             % (name, len(blob), rows, name, len(blob)))
 fw_c.write_text('/* Generated from the tablet\'s gmu_gen70000.bin and a730_sqe.fw by build-adreno730.py. Do not commit. */\n'
-                '#include <stdint.h>\n' + array('gts8_gmu_firmware', gmu_image.read_bytes()) + array('gts8_sqe_firmware', sqe_image.read_bytes()))
+                '#include <stdint.h>\n' + array('gts8_gmu_firmware', gmu_image.read_bytes()) + array('gts8_sqe_firmware', sqe_image.read_bytes())
+                + array('gts8_zap_firmware', (firmware_dir / 'a730_zap.elf').read_bytes()))
 
 sources = sorted(KITS.joinpath('ArmSmmu4K').glob('ArmSmmu4K*.c'))
 sources += [KITS / 'AdrenoFirmware' / (n + '.c') for n in ('AdrenoFirmware', 'AdrenoHfi', 'AdrenoHfiStartup', 'AdrenoHfiVotes')]
