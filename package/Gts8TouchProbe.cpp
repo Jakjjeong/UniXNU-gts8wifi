@@ -18,6 +18,7 @@
 extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 // osfmk/kern/debug.c (gts8-panic-twrp.patch): the IMEM page whose restart_reason a panic sets before restarting into recovery.
 extern "C" volatile uintptr_t gts8_panic_imem;
+extern "C" volatile uint32_t gts8_panic_seconds;
 // HID side, for the touch diagnostic: LinkStubs (observed codes), HidInputProbe.cpp, NativeHidInput.cpp.
 extern "C" volatile unsigned gts8_hid_obs_count[8];
 extern "C" volatile int gts8_hid_obs_last[8];
@@ -227,7 +228,40 @@ bool touchProbeStart(void) {
   unsigned diag = 0;
   PE_parse_boot_argn("gts8-touch-diag", &diag, sizeof(diag));
   gDiag = diag;
-  gts8_panic_imem = ml_io_map(0x146aa000, 0x1000);
+  uint32_t spmiVer = 0, spmiApid = 0xffff, spmiOld = 0xff;
+  {
+    // panic-twrp=<seconds>: the panic screen restarts into recovery after that long (scripts/xnu-panic-screen.c). Samsung's ABL
+    // takes the restart reason from the PMIC (qcom-reboot-reason: PMK8350 SDAM 0x7100 + 0x48, bits 7:1; 1 = recovery), so this
+    // finds the SPMI arbiter v5 write channel this EE (0) owns for SID 0 peripheral 0x71 (spmi-pmic-arb.c) and hands its address
+    // to the panic screen.
+    unsigned seconds = 0;
+    if (PE_parse_boot_argn("panic-twrp", &seconds, sizeof(seconds)) && seconds) {
+      vm_offset_t core = ml_io_map(0x0c400000, 0x3000), cnfg = ml_io_map(0x0c42d000, 0x4000);
+      if (core && cnfg) {
+        spmiVer = rd(core, 0);
+        // Arbiter v7 (this board reads 0x70000000), bus 0: APIDs 0 .. FEATURES[10:0]-1, map at core 0x2000 + 4n, owner at
+        // cnfg + 4n, write channel at chnls + 0x1000 * apid, observer at obsrvr + 0x8000 * ee + 0x20 * apid.
+        if (spmiVer >= 0x70000000u) {
+          uint32_t count = rd(core, 4) & 0x7ff;
+          for (uint32_t apid = 0; apid < count && 0x2000 + 4 * apid < 0x3000; ++apid) {
+            uint32_t map = rd(core, 0x2000 + 4 * apid);
+            if (((map >> 8) & 0xfff) == 0x071 && (rd(cnfg, 4 * apid) & 7) == 0) { spmiApid = apid; break; }
+          }
+        }
+        if (spmiApid != 0xffff) {
+          vm_offset_t ch = ml_io_map(0x0c500000 + 0x1000ull * spmiApid, 0x1000);
+          vm_offset_t obs = ml_io_map((0x0c440000 + 0x20ull * spmiApid) & ~0xfffull, 0x1000);
+          if (obs) {
+            obs += (0x20 * spmiApid) & 0xfff;
+            wr(obs, 0x00, (1u << 27) | (0x48u << 4));   // EXT_READL offset 0x48, one byte
+            for (unsigned i = 0; i < 1000 && !(rd(obs, 0x08) & 1u); ++i) IODelay(1);
+            spmiOld = rd(obs, 0x08) & 0xe ? 0x100 | rd(obs, 0x08) : rd(obs, 0x18) & 0xff;
+          }
+          if (ch) { gts8_panic_imem = ch; gts8_panic_seconds = seconds; }
+        }
+      }
+    }
+  }
   gcc = ml_io_map(kGcc, 0x80000);
   se = ml_io_map(kSe, 0x4000);
   tlmm28 = ml_io_map(kTlmm + 28 * 0x1000, 0x1000);
@@ -311,10 +345,10 @@ bool touchProbeStart(void) {
     }
   }
   if (diag == 1) {
-    panic("gts8 touch diag: GCC s0 %08x m %08x s %08x vote %08x -> s0 %08x m %08x s %08x rcg %08x/%08x core %08x %08x -> %08x %08x | "
+    panic("gts8 touch diag: spmi %08x apid %x old %x | GCC s0 %08x m %08x s %08x vote %08x -> s0 %08x m %08x s %08x rcg %08x/%08x core %08x %08x -> %08x %08x | "
           "TLMM 28 %08x 29 %08x -> %08x %08x 46 %08x in46 %08x | SE fw %08x ifd %x st %08x hw %08x mclk %08x csel %x scl %08x | "
           "smmu %05x %s dma %x gsi %x cfg %x pa %llx | page %08x txin %08x | rd@01 w %08x r %08x %02x %02x %02x %02x %02x %02x | rd@62 w %08x r %08x %02x %02x %02x %02x %02x %02x",
-          cb0, cbm, cbs, vote0, cb0b, cbmb, cbsb, rcg, rcgCfg, c2, c1, c2b, c1b, p28, p29, p28b, p29b, p46, in46, fw, ifd, st, hw, mclk, csel, scl,
+          spmiVer, spmiApid, spmiOld, cb0, cbm, cbs, vote0, cb0b, cbmb, cbsb, rcg, rcgCfg, c2, c1, c2b, c1b, p28, p29, p28b, p29b, p46, in46, fw, ifd, st, hw, mclk, csel, scl,
           smmuState, smmuErr ? smmuErr : "ok", dmaMode, gsiEv, genCfg, (unsigned long long)dmaPhys, pageStatus, txIn, ws, rs, r1[0], r1[1], r1[2], r1[3], r1[4], r1[5], ws2, rs2, r2[0], r2[1], r2[2], r2[3], r2[4], r2[5]);
   }
   if (!smmuErr && dmaVirt && (rs & 1u) && r1[0] >= 0xa0 && r1[0] <= 0xa3) {

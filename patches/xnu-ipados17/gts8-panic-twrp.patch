@@ -1,6 +1,6 @@
 --- a/osfmk/kern/debug.c	2026-12-02 13:56:25.910452848 +0900
-+++ b/osfmk/kern/debug.c	2026-12-02 15:00:07.582342495 +0900
-@@ -1236,9 +1236,42 @@
++++ b/osfmk/kern/debug.c	2026-12-02 18:17:58.371350149 +0900
+@@ -1236,9 +1236,43 @@
  	__builtin_unreachable();
  }
  
@@ -11,6 +11,7 @@
 + * (SYSTEM_RESET2 type 0; SYSTEM_RESET where that is not supported). Without the mapping a panic spins as before.
 + */
 +volatile uintptr_t gts8_panic_imem;
++volatile uint32_t gts8_panic_seconds;   /* read by the panic screen (scripts/xnu-panic-screen.c) */
 +static void panic_debugger_log(const char *string, ...);
 +static void
 +gts8_panic_twrp(void)
@@ -43,7 +44,7 @@
  	for (;;) {
  #if defined(__arm__) || defined(__arm64__)
  		/* On arm32, which doesn't have a WFE timeout, this may not return.  But that should be OK on this path. */
-@@ -1501,6 +1534,8 @@
+@@ -1501,6 +1535,8 @@
  	if (debugger_current_op == DBOP_PANIC ||
  	    ((debugger_current_op == DBOP_DEBUGGER) && debugger_is_panic)) {
  		PEHaltRestart(kPEPanicDiagnosticsDone);

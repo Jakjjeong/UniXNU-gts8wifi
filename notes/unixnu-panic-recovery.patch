@@ -1,0 +1,71 @@
+diff --git a/scripts/patch-xnu-entry-probe.py b/scripts/patch-xnu-entry-probe.py
+index ca4dc4e..82d4a6b 100644
+--- a/scripts/patch-xnu-entry-probe.py
++++ b/scripts/patch-xnu-entry-probe.py
+@@ -218,6 +218,14 @@ def assemble_c(source, va, workdir, symbols):
+         if not any(base <= text and text + 256 <= base + size for base, size, _, _ in SEGMENTS):
+             raise SystemExit('Invalid _boot_progress_panic_text')
+         definitions.append(f'-DPANIC_TEXT={text:#x}UL')
++    # Optional: a board's restart-into-recovery after a panic (gts8wifi gts8-panic-twrp.patch): the mapped IMEM page and the
++    # seconds to keep the screen. Kernels without them get 0 (park forever).
++    for macro, name, width in (('PANIC_IMEM', '_gts8_panic_imem', 8), ('PANIC_SECONDS', '_gts8_panic_seconds', 4)):
++        address = symbols.get(name)
++        if address is not None and address % width == 0 and any(
++                base <= address and address + width <= base + size for base, size, _, _ in SEGMENTS):
++            definitions.append(f'-D{macro}={address:#x}UL')
++    print('panic screen defines:', ' '.join(d for d in definitions if 'PANIC_' in d))
+     subprocess.run([clang, '--target=aarch64-none-elf', '-ffreestanding', '-fno-builtin', '-fno-stack-protector',
+                     '-mgeneral-regs-only', '-fno-pic', '-mcmodel=tiny', '-Oz', f'-DVINFO={VINFO_VA:#x}UL',
+                     *definitions, f'-I{font_dir}', '-c', source, '-o', obj], check=True)
+diff --git a/scripts/xnu-panic-screen.c b/scripts/xnu-panic-screen.c
+index 188a2c8..9682959 100644
+--- a/scripts/xnu-panic-screen.c
++++ b/scripts/xnu-panic-screen.c
+@@ -38,7 +38,13 @@ struct ctx {
+ #ifndef PANIC_TEXT
+ #define PANIC_TEXT 0UL
+ #endif
+-#define PANIC_TEXT_BYTES 2048   /* boot_progress_panic_text: a data abort's message with every register, then the frames */
++#define PANIC_TEXT_BYTES 2048
++#ifndef PANIC_IMEM
++#define PANIC_IMEM 0UL
++#endif
++#ifndef PANIC_SECONDS
++#define PANIC_SECONDS 0UL
++#endif   /* boot_progress_panic_text: a data abort's message with every register, then the frames */
+ 
+ __attribute__((noreturn)) static void park (void)
+ {
+@@ -273,12 +279,32 @@ __attribute__((noreturn, used, section(".text.b_main"))) void panic_screen_main
+   /* Resolved from this candidate's symbols by the patcher, never fixed addresses.
+    * Values are sampled at panic time and need not form an atomic VM snapshot. */
+   (void)MAX_MEM;
++#if !PANIC_IMEM
+   hex (&g, "\npages=", *(volatile const u32 *)PAGE_TOTAL);
+   hex (&g, "\nfree=", *(volatile const u32 *)PAGE_FREE);
++#endif   /* a board with the recovery restart needs the room: the padding is fixed */
+   /* The raw argument slots are not dumped: the formatted message above already carries them (room for the PANIC_TEXT copy). */
+   mark[0] = 0xC0FFEE11u;
+   mark[1] = 0x5CEEDA7Au;
+   __asm__ volatile ("dsb sy");
++  /* A board that found its PMIC's restart-reason channel (PANIC_IMEM holds the channel's mapped address: SPMI arbiter write
++   * channel of PMK8350 SDAM 0x7100, gts8wifi Gts8TouchProbe.cpp) restarts into recovery after PANIC_SECONDS: restart reason 1
++   * ("recovery", qcom-reboot-reason, bits 7:1 of SDAM 0x48), then PSCI SYSTEM_RESET. */
++  if (PANIC_IMEM != 0 && PANIC_SECONDS != 0) {
++    const u64 ch = *(volatile const u64 *)PANIC_IMEM;
++    const u32 seconds = *(volatile const u32 *)PANIC_SECONDS;
++    if (ch && seconds) {
++      u64 freq, now;
++      __asm__ volatile ("mrs %0, cntfrq_el0" : "=r" (freq));
++      __asm__ volatile ("isb; mrs %0, cntvct_el0" : "=r" (now));
++      const u64 end = now + (u64)seconds * freq;
++      do { __asm__ volatile ("isb; mrs %0, cntvct_el0" : "=r" (now)); } while (now < end);
++      *(volatile u32 *)(ch + 0x10) = 0x02u;    /* WDATA0 */
++      *(volatile u32 *)(ch + 0x00) = 0x480u;   /* CMD: EXT_WRITEL, offset 0x48, one byte */
++      for (u32 i = 0; i < 1000000u && !(*(volatile u32 *)(ch + 0x08) & 1u); i++) { }
++      __asm__ volatile ("mov x0, #9\n\tmovk x0, #0x8400, lsl #16\n\tsmc #0" ::: "x0", "memory");   /* PSCI SYSTEM_RESET */
++    }
++  }
+   park ();
+ }
+ 
