@@ -128,7 +128,7 @@ kernel_args = ["-v", "serial=3", "debug=0x14e", "native-ufs-root=1", "boot-progr
   "offline-mobile-graphics-load=1", "offline-legacy-pm=1", "offline-legacy-register=1", "offline-legacy-gop=1",
   "offline-legacy-validate=1", "offline-legacy-phase=4", "offline-legacy-transfer=1", "offline-legacy-retire=1",
   "offline-legacy-cpu-present=1", "vsync=60", "vsync-fixed=1", "fb-bgra=1", "offline-hid-input=1", "offline-key-events=1",
-  "aks=1", "-apfs_shared_datavolume", "native-touch=1", "touch-hid=1", "alioth-touch-edge=1", "data-persist=2", "sheng-aks=1", "sheng-aks-sls=3", "gts8-touch-diag=0", "panic-twrp=45", "gts8-gpu=10", "gpu-addon=1", "gpu-owned-coherent=1", "smp=1", "armcpu-diagnostics=1", "gts8-gpu-stop=0"]
+  "aks=1", "-apfs_shared_datavolume", "native-touch=1", "touch-hid=1", "alioth-touch-edge=1", "data-persist=2", "sheng-aks=1", "sheng-aks-sls=3", "gts8-touch-diag=0", "panic-twrp=35", "gts8-gpu=10", "gpu-addon=1", "gpu-owned-coherent=1", "smp=1", "cpus=4", "armcpu-diagnostics=1", "gts8-gpu-stop=0"]
 
 [payload.adt]
 # The Data seed is mostly zeros: carry only its nonzero pages (DBRDISK1), the RamBlock device expands them.

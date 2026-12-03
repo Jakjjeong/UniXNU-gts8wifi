@@ -20,6 +20,7 @@ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern "C" volatile uintptr_t gts8_panic_imem;
 extern "C" volatile uint32_t gts8_panic_seconds;
 extern "C" void gts8_gpu_probe(unsigned mode);   // Gts8GpuProbe.cpp
+extern "C" volatile uint32_t armcpu_smp_running;   // ArmCpu.cpp
 // HID side, for the touch diagnostic: LinkStubs (observed codes), HidInputProbe.cpp, NativeHidInput.cpp.
 extern "C" volatile unsigned gts8_hid_obs_count[8];
 extern "C" volatile int gts8_hid_obs_last[8];
@@ -267,7 +268,19 @@ bool touchProbeStart(void) {
     // gts8-gpu=<mode>: the Adreno 730 bring-up probe (Gts8GpuProbe.cpp), after the panic-twrp setup above so its panics
     // restart into recovery.
     unsigned gpu = 0;
-    if (PE_parse_boot_argn("gts8-gpu", &gpu, sizeof(gpu)) && gpu) gts8_gpu_probe(gpu);
+    if (PE_parse_boot_argn("gts8-gpu", &gpu, sizeof(gpu)) && gpu) {
+      // With smp=1 the GMU cold start timed out while the secondary cores were still coming up (v121, v122): wait for
+      // the seven of them (ArmCpu's count), at most 3 s.
+      unsigned smp = 0;
+      if (PE_parse_boot_argn("smp", &smp, sizeof(smp)) && smp)
+      {
+        unsigned cpus = 8;
+        PE_parse_boot_argn("cpus", &cpus, sizeof(cpus));
+        const unsigned want = cpus > 1 && cpus <= 8 ? cpus - 1 : 7;
+        for (unsigned i = 0; i < 300 && armcpu_smp_running < want; ++i) IOSleep(10);
+      }
+      gts8_gpu_probe(gpu);
+    }
   }
   gcc = ml_io_map(kGcc, 0x80000);
   se = ml_io_map(kSe, 0x4000);

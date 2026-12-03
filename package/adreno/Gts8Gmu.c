@@ -45,7 +45,12 @@ static ShengGmuStatus poll(ShengGmuDevice *d,uint32_t reg,uint32_t mask,
     last=start;
     for(unsigned i=0;i<budget;++i) {
         if(d->services.now_us(d->services.cookie,&now) || now<last)return ShengGmuClockError;
-        if(now-start>=10000)return ShengGmuTimeout;
+        /* gts8wifi: 100 ms, and a last read before giving up: with smp=1 this thread can be held off the CPU for more than the
+         * 10 ms the budget allowed while the secondary cores come up, and the GMU had answered meanwhile (v121-v124). */
+        if(now-start>=100000) {
+            if(!core_read(d,reg,observed,r) && (*observed&mask)==expected && !d->io.barrier(d->io.cookie))return ShengGmuSuccess;
+            return ShengGmuTimeout;
+        }
         last=now;++r->poll_reads;
         ShengGmuStatus fault=check_faults(d,r);if(fault!=ShengGmuSuccess)return fault;
         if(core_read(d,reg,observed,r))return ShengGmuIoError;
@@ -55,6 +60,7 @@ static ShengGmuStatus poll(ShengGmuDevice *d,uint32_t reg,uint32_t mask,
         }
         if(i+1<budget && d->services.wait_us(d->services.cookie,100))return ShengGmuClockError;
     }
+    if(!core_read(d,reg,observed,r) && (*observed&mask)==expected && !d->io.barrier(d->io.cookie))return ShengGmuSuccess;
     return ShengGmuTimeout;
 }
 static void reset_after_failure(ShengGmuDevice *d,ShengGmuResult *r)

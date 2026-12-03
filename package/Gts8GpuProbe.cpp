@@ -56,6 +56,64 @@ extern "C" AdrenoHfiStartupStatus Gts8GmuBuildStartup(const ShengGmuVoteInputs *
 // /vendor/firmware/gmu_gen70000.bin; not in Git).
 extern "C" const uint8_t gts8_gmu_firmware[];
 extern "C" const uint32_t gts8_gmu_firmware_size;
+// The firmware the probe uses: the kernel's own copy when the build embedded one (a local build with ~/tabs8-fw/gpu), else the files
+// gts8-firmware/<name> of the boot payload's GPU addon (scripts/addon-add-firmware.py adds them on the build host, so the vendor
+// images never leave it; a kernel built elsewhere carries none).
+extern "C" int native_ram_block_gpu_addon(const uint8_t **data, uint64_t *bytes);
+namespace {
+const uint8_t *gFwGmu, *gFwSqe, *gFwZap;
+uint32_t gFwGmuSize, gFwSqeSize, gFwZapSize, gFwSource;
+// One file of an NGPUADD2 addon whose body is a zlib stream of stored blocks (level 0), copied out into wired memory.
+const uint8_t *addonFile(const uint8_t *a, uint64_t n, const char *name, uint32_t *size) {
+  if (n < 24 || memcmp(a, "NGPUADD2", 8)) return nullptr;
+  uint32_t count; memcpy(&count, a + 8, 4);
+  uint64_t at = 24;
+  for (uint32_t i = 0; i < count && at + 24 <= n; ++i) {
+    uint32_t plen, mode; uint64_t bytes, packed;
+    memcpy(&plen, a + at, 4); memcpy(&mode, a + at + 4, 4); memcpy(&bytes, a + at + 8, 8); memcpy(&packed, a + at + 16, 8);
+    at += 24;
+    if (!plen || plen > 160 || at + plen > n) return nullptr;
+    const char *path = reinterpret_cast<const char *>(a + at);
+    at += (plen + 7) & ~7u;
+    if (packed > n - at) return nullptr;
+    const uint8_t *z = a + at;
+    at += (packed + 7) & ~7ull;
+    if (strncmp(path, name, plen) || !bytes || bytes > (1u << 22) || packed < 2) continue;
+    uint8_t *out = static_cast<uint8_t *>(IOMallocAligned(bytes, 4096));
+    if (!out) return nullptr;
+    uint64_t z_at = 2, done = 0;
+    bool last = false;
+    while (!last && z_at + 5 <= packed) {
+      const uint8_t h = z[z_at];
+      last = h & 1;
+      if (h & 6) break;   // not a stored block
+      uint16_t len, nlen; memcpy(&len, z + z_at + 1, 2); memcpy(&nlen, z + z_at + 3, 2);
+      z_at += 5;
+      if (uint16_t(~nlen) != len || z_at + len > packed || done + len > bytes) break;
+      memcpy(out + done, z + z_at, len);
+      z_at += len; done += len;
+    }
+    if (done != bytes) { IOFreeAligned(out, bytes); return nullptr; }
+    *size = uint32_t(bytes);
+    return out;
+  }
+  return nullptr;
+}
+void loadFirmware() {
+  if (gFwSource) return;
+  if (gts8_gmu_firmware_size && gts8_sqe_firmware_size && gts8_zap_firmware_size) {
+    gFwGmu = gts8_gmu_firmware; gFwGmuSize = gts8_gmu_firmware_size; gFwSqe = gts8_sqe_firmware; gFwSqeSize = gts8_sqe_firmware_size;
+    gFwZap = gts8_zap_firmware; gFwZapSize = gts8_zap_firmware_size; gFwSource = 1;
+    return;
+  }
+  const uint8_t *a = nullptr; uint64_t n = 0;
+  if (!native_ram_block_gpu_addon(&a, &n) || !a) { gFwSource = 3; return; }
+  gFwGmu = addonFile(a, n, "gts8-firmware/gmu_gen70000.bin", &gFwGmuSize);
+  gFwSqe = addonFile(a, n, "gts8-firmware/a730_sqe.fw", &gFwSqeSize);
+  gFwZap = addonFile(a, n, "gts8-firmware/a730_zap.elf", &gFwZapSize);
+  gFwSource = gFwGmu && gFwSqe && gFwZap ? 2 : 4;
+}
+}  // namespace
 extern "C" unsigned gts8_gmu_stop;   // adreno/Gts8Gmu.c
 extern "C" uint32_t ArmSmmu4KSmrMask;   // ArmSmmu4K/ArmSmmu4KStreams.c (board copy)
 extern "C" uint32_t gts8_gmu_rsc[5];
@@ -196,8 +254,8 @@ int32_t gZap[8];   // stage, init, mem_setup, auth, secure fence
 void zapAndSecure() {
   constexpr uint64_t kZapPhys = 0x8b91a000, kZapBytes = 0x2000;
   int32_t *z = gZap;
-  const uint8_t *fw = gts8_zap_firmware;
-  const uint64_t size = gts8_zap_firmware_size;
+  const uint8_t *fw = gFwZap;
+  const uint64_t size = gFwZapSize;
   z[0] = 1;
   if (size < 52 || fw[0] != 0x7f || fw[1] != 'E' || fw[2] != 'L' || fw[3] != 'F' || fw[4] != 1) { z[0] = -1; return; }
   const uint32_t phoff = rd32le(fw + 28);
@@ -468,6 +526,7 @@ extern char native_adreno_server_lines[8][64];
 extern volatile uint32_t native_adreno_server_line_count;
 }
 unsigned gReportSeconds;
+unsigned gmuAttempts;
 void gpuReportThread(void *, wait_result_t) {
   IOSleep(gReportSeconds * 1000);
   char clients[260] = {}, texts[300] = {};
@@ -490,14 +549,18 @@ void gpuReportThread(void *, wait_result_t) {
   auto &d = native_adreno_metal_diag;
   static char cpu[700];
   gts8_peek_cpu(cpu, sizeof cpu);
-  panic("gts8 gpu report %us: D calls %u | SW v%u re%u | SUB %u | FW c%u to%u f%x had%x | BB %.60s | CPU %s", gReportSeconds, d.calls,
-        native_legacy_swapstat[0], native_legacy_swapstat[11], native_adreno_submit_ibs[0], native_adreno_fence_wait[0], native_adreno_fence_wait[1],
-        native_adreno_fence_wait[2], native_adreno_fence_wait[3], server, cpu);
+  panic("gts8 gpu report %us: D calls %u | SW v%u re%u | SUB %u | FW c%u to%u | CLIENT %s| TEXT %s| BB %.120s | DEATH %.300s", gReportSeconds,
+        d.calls, native_legacy_swapstat[0], native_legacy_swapstat[11], native_adreno_submit_ibs[0], native_adreno_fence_wait[0],
+        native_adreno_fence_wait[1], clients, texts, server, rows);
 }
 }  // namespace
 
 extern "C" void gts8_gpu_probe(unsigned mode) {
   (void)CP_CHIP_ID;
+  loadFirmware();
+  if (gFwSource != 1 && gFwSource != 2)
+    panic("gts8 gpu: no firmware (source %u: 3 no addon, 4 addon without gts8-firmware/; gmu %u sqe %u zap %u)", gFwSource,
+          gFwGmuSize, gFwSqeSize, gFwZapSize);
   vm_offset_t gcc = ml_io_map(kGcc, 0x90000);
   uint32_t ahb = 0, memnoc = 0, dvm = 0, axi = 0, vote = 0;
   if (gcc) {
@@ -646,8 +709,8 @@ extern "C" void gts8_gpu_probe(unsigned mode) {
         [](void *, uint64_t *us) -> int { uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); *us = ns / 1000; return 0; },
         [](void *, unsigned us) -> int { IODelay(us); return 0; }};
       config.chip_id = 0x07030001;
-      config.firmware = gts8_gmu_firmware;
-      config.firmware_bytes = gts8_gmu_firmware_size;
+      config.firmware = gFwGmu;
+      config.firmware_bytes = gFwGmuSize;
       config.poll_budget = 200;
       // a6xx_gmu_resume: clear every AO interrupt, unmask only the fatal ones (WDOG_BITE, FENCE_ERR, AHB_BUS_ERROR).
       dev.io.write32(dev.io.cookie, ShengGmuCore, 0x9304 * 4, ~0u);
@@ -676,8 +739,9 @@ extern "C" void gts8_gpu_probe(unsigned mode) {
           }
         }
         if (!dbStatus && !voteStatus) {
-          const ShengGmuStartupLimits limits = {1000, 100, 50000, 2000000};
+          const ShengGmuStartupLimits limits = {10000, 100, 500000, 10000000};   // smp=1: room for this thread being held off the CPU
           gmuStatus = ShengGmuColdStart(&dev, &config, &startupCfg, &limits, &cold);
+          gmuAttempts = 1;
           load = cold.load;
           if (mode >= 5 && gmuStatus == ShengGmuSuccess) {
             // Mode 5: GX on, as sheng's gpuOn (a6xx_gmu_resume after the HFI start, then a6xx_gmu_set_oob(GPU_SET)).
@@ -727,9 +791,9 @@ extern "C" void gts8_gpu_probe(unsigned mode) {
               // 2. SQE: adreno_fw_create_bo copies the image without its first dword.
               if (go) {
                 cp[0] = 2;
-                const uint32_t n = gts8_sqe_firmware_size;
+                const uint32_t n = gFwSqeSize;
                 if (n < 8 || n - 4 > gBuf[0].bytes) go = false;
-                for (uint32_t i = 4; go && i < n; ++i) gBufCpu[0][i - 4] = gts8_sqe_firmware[i];
+                for (uint32_t i = 4; go && i < n; ++i) gBufCpu[0][i - 4] = gFwSqe[i];
                 __asm__ volatile("dsb sy" ::: "memory");
               }
               const NativeAdrenoRingIo rio{nullptr, ringWrite, ringRead, ringBarrier, nullptr, nullptr};
@@ -796,8 +860,11 @@ extern "C" void gts8_gpu_probe(unsigned mode) {
   }
   if (mode >= 8) {
     panic("gts8 gpu m%u: ZAP %d | IRQ attach %x rb %x count %u>%u nop %u seen %x masked %u | PUB submit %x timer %x publish %x "
-          "metal %u/%x ias %u oas %u", mode, gZap[0], gIrq[0], gIrq[1], gIrq[2], gIrq[3], gIrq[4], gIrq[5], gIrqMasked, gPub[0],
-          gPub[1], gPub[2], gPub[3], gPub[4], NativeAdrenoGpuContextInputBits(), gq.output_bits);
+          "metal %u/%x ias %u oas %u | db %d vote %d gmu %d x%u ph %u rsc %x/%u %x/%u %x hfi %d st %u ack %x fw %x | gx %x e%x oob %u pw %x>%x | cp %u ctx %x at %x init %x w %x sub %x w %x scr %x",
+          mode, gZap[0], gIrq[0], gIrq[1], gIrq[2], gIrq[3], gIrq[4], gIrq[5], gIrqMasked, gPub[0],
+          gPub[1], gPub[2], gPub[3], gPub[4], NativeAdrenoGpuContextInputBits(), gq.output_bits, dbStatus, voteStatus, gmuStatus, gmuAttempts, cold.load.phase, gts8_gmu_rsc[0], gts8_gmu_rsc[1], gts8_gmu_rsc[2], gts8_gmu_rsc[3], gts8_gmu_rsc[4],
+          cold.protocol_status, cold.protocol.stage, cold.protocol.acknowledged_stages, cold.protocol.firmware_error, gxs[0], gxs[1],
+          gxs[2], gxs[3], gxs[4], cp[0], gpuCtx, cp[1], cp[2], cp[3], cp[5], cp[6], cp[7]);
   }
   if (mode >= 7) {
     uint32_t g7[5] = {};

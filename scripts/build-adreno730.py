@@ -7,7 +7,8 @@ drivers/Adreno740 the GMU's SMMU context and memory and what they stand on (copi
 Memory, Pool, Cpu, Vm, SmmuContext, SmmuMemory); package/adreno/Gts8Gmu.c (sheng's ShengGmu.c for the A730); the board probe
 package/Gts8GpuProbe.cpp (gts8_gpu_probe, called from the touch start with gts8-gpu=<mode>); and Gts8GpuFirmware.c, generated
 here from the tablet's own GMU image (GTS8_GPU_FIRMWARE, default ~/tabs8-fw/gpu; vendor firmware never enters Git)."""
-import json, os, re, subprocess, sys
+import json
+import os, re, subprocess, sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -22,19 +23,27 @@ BOARD = next((p.parent for p in sorted(KITS.glob('*/Gts8GpuProbe.cpp'))), ROOT /
 ADRENO = BOARD / 'adreno'
 firmware_dir = Path(os.environ.get('GTS8_GPU_FIRMWARE', str(Path.home() / 'tabs8-fw/gpu')))
 gmu_image = firmware_dir / 'gmu_gen70000.bin'
-if not gmu_image.is_file():
-    sys.exit('missing ' + str(gmu_image) + ' (pull /vendor/firmware/gmu_gen70000.bin from the tablet; set GTS8_GPU_FIRMWARE)')
-sqe_image = firmware_dir / 'a730_sqe.fw'
-if not sqe_image.is_file():
-    sys.exit('missing ' + str(sqe_image) + ' (pull /vendor/firmware/a730_sqe.fw from the tablet)')
+external = os.environ.get('GTS8_GPU_FIRMWARE_EXTERNAL') == '1'
+if not external:
+    if not gmu_image.is_file():
+        sys.exit('missing ' + str(gmu_image) + ' (pull /vendor/firmware/gmu_gen70000.bin from the tablet; set GTS8_GPU_FIRMWARE)')
+    sqe_image = firmware_dir / 'a730_sqe.fw'
+    if not sqe_image.is_file():
+        sys.exit('missing ' + str(sqe_image) + ' (pull /vendor/firmware/a730_sqe.fw from the tablet)')
 fw_c = out / 'Gts8GpuFirmware.c'
 def array(name, blob):
     rows = ',\n'.join(','.join('0x%02x' % b for b in blob[i:i + 24]) for i in range(0, len(blob), 24))
     return ('__attribute__((aligned(16))) const uint8_t %s[%d] = {\n%s\n};\nconst uint32_t %s_size = %d;\n'
             % (name, len(blob), rows, name, len(blob)))
-fw_c.write_text('/* Generated from the tablet\'s gmu_gen70000.bin and a730_sqe.fw by build-adreno730.py. Do not commit. */\n'
-                '#include <stdint.h>\n' + array('gts8_gmu_firmware', gmu_image.read_bytes()) + array('gts8_sqe_firmware', sqe_image.read_bytes())
-                + array('gts8_zap_firmware', (firmware_dir / 'a730_zap.elf').read_bytes()))
+if external:
+    # GTS8_GPU_FIRMWARE_EXTERNAL=1 (a build away from the tablet's files): no embedded firmware; the probe takes it from the boot
+    # payload's GPU addon (scripts/addon-add-firmware.py on the build host).
+    fw_c.write_text('#include <stdint.h>\n' + ''.join('const uint8_t %s[1] = {0};\nconst uint32_t %s_size = 0;\n' % (n, n)
+                    for n in ('gts8_gmu_firmware', 'gts8_sqe_firmware', 'gts8_zap_firmware')))
+else:
+    fw_c.write_text('/* Generated from the tablet\'s gmu_gen70000.bin and a730_sqe.fw by build-adreno730.py. Do not commit. */\n'
+                    '#include <stdint.h>\n' + array('gts8_gmu_firmware', gmu_image.read_bytes()) + array('gts8_sqe_firmware', sqe_image.read_bytes())
+                    + array('gts8_zap_firmware', (firmware_dir / 'a730_zap.elf').read_bytes()))
 
 # ArmSmmu4K: the board's copy (package/ArmSmmu4K) with the SM8450 stream-match mask (ArmSmmu4KSmrMask).
 SMMU = BOARD / 'ArmSmmu4K'

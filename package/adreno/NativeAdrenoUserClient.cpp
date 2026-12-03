@@ -341,7 +341,10 @@ IOReturn NativeAdrenoUserClient::mapBo(const NativeAdrenoAbiBoMap *request,
      * non-cacheable: their CPU view is write-combined, and a snoop could find a stale line of the kernel's cacheable alias. */
     /* Only memory the GPU never writes is mapped coherent: sysmem passes written through write-back inner-shareable mappings stopped
      * the GPU inside its end-of-pass cache clean (BR and BV idle at the clean events), while non-coherent mappings never did. */
-    const bool coherent=(entry->memory.imported() && native_adreno_io_coherent && !(permissions&2u)) || (!entry->memory.imported() && ownedCoherent());
+    /* gts8-import-nc=1: imported memory is never mapped coherent (block corruption test, v130). */
+    static int importNc=-1;
+    if(importNc<0){uint32_t v=0;PE_parse_boot_argn("gts8-import-nc",&v,sizeof v);importNc=v?1:0;}
+    const bool coherent=(entry->memory.imported() && native_adreno_io_coherent && !(permissions&2u) && !importNc) || (!entry->memory.imported() && ownedCoherent());
     const IOReturn status=vm_->map(&entry->memory,0,request->iova,permissions,
         coherent?1u:request->writeback,coherent?3u:request->shareability,&handle);
     if(status)return status;

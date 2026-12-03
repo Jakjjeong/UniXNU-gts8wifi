@@ -261,9 +261,10 @@ struct gts8_death gts8_deaths[3];
 char gts8_exit_desc[3][120];
 static struct gts8_death *gts8_death_slot(const char *name)
 {
-	static const char *const watched[3] = {"backboardd", "mediaserverd", "SpringBoard"};
+	static const char *const watched[3] = {"backboardd", "Poster", "SpringBoard"};
 	for (unsigned i = 0; i < 3; ++i) {
-		if (name && !strncmp(name, watched[i], 16)) {
+		/* Slot 1 takes any process whose name holds "Poster" (PosterBoard and the wallpaper extensions). */
+		if (name && (i == 1 ? strnstr(name, watched[i], 32) != NULL : !strncmp(name, watched[i], 16))) {
 			if (!gts8_deaths[i].name[0]) strlcpy(gts8_deaths[i].name, watched[i], sizeof gts8_deaths[i].name);
 			return &gts8_deaths[i];
 		}
