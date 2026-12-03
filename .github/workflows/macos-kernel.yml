@@ -119,11 +119,26 @@ jobs:
           U=$(find out/gts8wifi -name 'mach.development.bcm2837.unstripped.noctf' | head -1)
           [ -n "$U" ] && cp "$U" "$RUNNER_TEMP/out/" || true
 
-      - name: Upload the kernel
+      # The kernel collection holds Apple's kexts and this repository is public: the artifact is encrypted with the
+      # ARTIFACT_KEY secret (also kept on the build host) and only the build host decrypts it. Logs stay plain.
+      - name: Encrypt the kernel
+        if: always()
+        env:
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/upload"
+          cp -R "$RUNNER_TEMP/out/logs" "$RUNNER_TEMP/upload/" 2>/dev/null || true
+          if [ -z "${ARTIFACT_KEY:-}" ]; then echo "::error::ARTIFACT_KEY secret is not set"; exit 1; fi
+          tar -C "$RUNNER_TEMP/out" --exclude logs -czf - . \
+            | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:ARTIFACT_KEY -out "$RUNNER_TEMP/upload/kernel.tgz.enc"
+          ls -la "$RUNNER_TEMP/upload"
+
+      - name: Upload the encrypted kernel and the logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: gts8wifi-macos-kernel
-          path: ${{ runner.temp }}/out/
-          retention-days: 3
+          path: ${{ runner.temp }}/upload/
+          retention-days: 2
           if-no-files-found: warn
