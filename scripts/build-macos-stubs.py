@@ -6,6 +6,8 @@ profile's patches reference them; each definition here answers as absent:
 
   arm64_platform_sleep_hook        ArmCpu installs its PSCI sleep here when armcpu-sleep is on; a plain pointer (NULL).
   native_exit_trace                kern_exit.c's per-exit trace (sheng's BootProcess package); does nothing.
+  native_keystore_probe            BootWatchdogPolicy.c (source storage) publishes the owned AppleKeyStore through it;
+                                   the display archive's KeyStoreProbe.cpp is not built for macOS yet: nothing published.
 (Stage 1: the source storage archive defines the owner root state, native_owner_root_accepted and _mount_device.)
 
 Compiled with the kernel's own recipe (bsd_init.o's compile command), so the object matches the kernel's arm64e ABI.
@@ -20,6 +22,7 @@ SOURCE = r'''
 typedef int gts8_boolean_t;
 void (*arm64_platform_sleep_hook)(gts8_boolean_t boot_cpu);
 void native_exit_trace(int pid, const char *name, int status) { (void)pid; (void)name; (void)status; }
+void native_keystore_probe(void) { }
 '''
 recipe = json.loads((ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/bsd_init.o.json').read_text().strip().rstrip(','))
 out = ROOT / 'build/gts8-macos-stubs'
