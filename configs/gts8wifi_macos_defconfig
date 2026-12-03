@@ -1,14 +1,29 @@
-# Galaxy Tab S8 Wi-Fi (SM-X700), macOS 27.3 (26C5035r) stage 0: the arm64e kernel with CPU, AES and the RAM block only,
-# no storage, display or GPU driver yet. Goal: reach "Failed to mount root" on the panel (as iPadOS stage 0 did), which
-# proves arm64e/PAC under Gunyah, the boot image size and the CI kernel build. Built on a GitHub macos-26 runner
-# (xnu-12377 needs Apple clang); payload and boot image are made on the Linux host (scripts in this repository).
+# Galaxy Tab S8 Wi-Fi (SM-X700), macOS 27.3 (26C5035r) stage 1: the arm64e kernel with CPU, AES, the UFS root from
+# userdata (owner-signed OS, SystemOS and App windows, source storage) and the Data seed in RAM. No display or GPU
+# driver yet (the UEFI GOP framebuffer shows the kernel console, vc-text=1). Built on a GitHub macos-26 runner
+# (xnu-12377 needs Apple clang); payload and boot image are made on the Linux host.
 CONFIG_XNU_BUILD_ARCHIVES=y
 CONFIG_XNU_CRYPTO_BOOTSTRAP="source"
 # The BCM2837 machine config's panic log PA is not RAM on SM8450 (iPadOS stage 0, v14).
 CONFIG_XNU_DT_PANIC_REGION=y
 CONFIG_XNU_ARMVIRT_PLATFORM=n
 CONFIG_XNU_KERNEL_CHAINED_FIXUPS=y
-# CONFIG_XNU_NATIVE_UFS is not set
+# Source storage (component:ShengUfs on arm64e: build-sheng-source-storage.py from package/ and drivers/ShengUfs), plus
+# the definitions no selected component provides (scripts/build-macos-stubs.py).
+CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/sheng-source-storage/libShengSourceStorage.a -Wl,-force_load,{tree}/build/gts8-macos-stubs/libGts8MacosStubs.a"
+# The boot image carries the signed policy headers; their hash tables are userdata objects (OS.vroot, SystemOS.vroot,
+# App.vroot).
+CONFIG_XNU_SOURCE_STORAGE_TABLES="userdata"
+CONFIG_XNU_SOURCE_STORAGE=y
+CONFIG_XNU_OWNER_ROOT_AUDIT=y
+CONFIG_XNU_OWNER_ROOT_TRUST=y
+# SystemOS cryptex, boot manifest and the writable Data volume from the Data seed's RAM disk (macos-roots.yml makes the
+# seed with this volume UUID).
+CONFIG_XNU_NATIVE_RAM_BLOCK=y
+CONFIG_XNU_OWNER_CACHE_MOUNT=y
+CONFIG_XNU_OWNER_CACHE_STARTUP=y
+CONFIG_XNU_OWNER_BOOT_MANIFEST=y
+CONFIG_XNU_OWNER_DATA_MOUNT=y
+CONFIG_XNU_OWNER_UNION_SYSTEMOS=y
+CONFIG_XNU_OWNER_DATA_VOLUME_UUID="0EFFA492-888C-46B3-948D-B32709E450DE"
 # CONFIG_XNU_NATIVE_ADRENO is not set
-# Stage-0 definitions for hooks no selected component provides (scripts/build-macos-stubs.py).
-CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/gts8-macos-stubs/libGts8MacosStubs.a"
