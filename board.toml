@@ -37,43 +37,6 @@ patch_series = ["arch:patches/xnu/series", "soc:patches/xnu/series", "os:patches
 # sheng's iPadOS 17.7.11 archive order without the Adreno, touch, key store, display and sheng power entries.
 archives = ["build-corecrypto-14.py", "build-corecrypto-14.py --namespace", "component:ArmDTPlatform", "component:ArmCpu", "component:SoftwareAES", "build-software-aes-bindings.py", "component:ShengUfs", "build-storage-bindings.py --component NativeUfs --archive libShengUfs.a --directory build/sheng-ufs --subset --strong", "component:VirtioMmioBlock", "build-storage-bindings.py --component NativeVirtioBlock --archive libVirtioMmioBlock.a --directory build/virtio-mmio-block --subset", "component:RamBlock", "build-storage-bindings.py --component NativeRamBlock --archive libRamBlock.a --directory build/ram-block --subset", "build-mockfs-fixture.py", "build-link-stubs.py", "build-libpthread-kernel.py", "component:AppleKeyStoreState", "build-gop-legacy-display.py", "component:ShengHidInput", "build-adreno730.py"]
 
-[kernel.prelink]
-# alioth's root set (the profile's plus IOUSBDeviceFamily): build-gop-legacy-display.py checks the prelinked
-# IOMobileFramebufferLegacy / IOSurface addresses of exactly this layout.
-roots = [
-  "com.apple.AppleFSCompression.AppleFSCompressionTypeZlib",
-  "com.apple.driver.AppleARMPlatform",
-  "com.apple.driver.AppleARMWatchdogTimer",
-  "com.apple.driver.AppleAudioClockLibs",
-  "com.apple.driver.AppleEffaceableStorage",
-  "com.apple.driver.AppleIISController",
-  "com.apple.driver.AppleM2ScalerCSCDriver",
-  "com.apple.driver.AppleMobileFileIntegrity",
-  "com.apple.driver.ApplePMGR",
-  "com.apple.driver.IODARTFamily",
-  "com.apple.filesystems.apfs",
-  "com.apple.iokit.CoreAnalyticsFamily",
-  "com.apple.iokit.IOAVFamily",
-  "com.apple.iokit.IOAudio2Family",
-  "com.apple.iokit.IOCECFamily",
-  "com.apple.iokit.IOCryptoAcceleratorFamily",
-  "com.apple.iokit.IOUSBDeviceFamily",
-  "com.apple.iokit.IOGPUFamily",
-  "com.apple.iokit.IOHDCPFamily",
-  "com.apple.iokit.IOMobileGraphicsFamily",
-  "com.apple.iokit.IOReportFamily",
-  "com.apple.iokit.IOSlowAdaptiveClockingFamily",
-  "com.apple.iokit.IOStorageFamily",
-  "com.apple.iokit.IOSurface",
-  "com.apple.kec.Libm",
-  "com.apple.kec.corecrypto",
-  "com.apple.kext.AppleMatch",
-  "com.apple.kext.CoreTrust",
-  "com.apple.security.AppleImage4",
-  "com.apple.security.sandbox",
-  "com.apple.iokit.IOHIDFamily",
-  "com.apple.iokit.IOHIDEventDriver",
-]
 
 [device_tree]
 source = "device:dts/gts8wifi.dts"
@@ -177,7 +140,7 @@ home-button-type = 2
 [os_overrides."macos-27.3-26C5035r"]
 # The board's prelink roots are the iPadOS 17 (alioth) set; the profile's macOS roots apply. No runtime, root policies
 # or install entry yet (stage 0 has no root, Data or addon).
-remove = ["kernel.prelink.roots", "payload.runtime", "payload.install", "payload.root_policies"]
+remove = ["payload.runtime", "payload.install", "payload.root_policies"]
 
 [os_overrides."macos-27.3-26C5035r".components]
 include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot", "RamBlock"]
@@ -203,3 +166,41 @@ root_match_volume_uuid = "84581E99-85BE-4957-AC53-2947E887B3E4"
 [os_overrides."macos-27.3-26C5035r".adt.chosen.u32]
 # SM8450 has no CTRR.
 "kernel-ctrr-to-be-enabled" = 0
+
+[os_overrides."ipados-17.7.11-21H461".kernel.prelink]
+# alioth's root set (the profile's plus IOUSBDeviceFamily): build-gop-legacy-display.py checks the prelinked
+# IOMobileFramebufferLegacy / IOSurface addresses of exactly this layout.
+roots = [
+  "com.apple.AppleFSCompression.AppleFSCompressionTypeZlib",
+  "com.apple.driver.AppleARMPlatform",
+  "com.apple.driver.AppleARMWatchdogTimer",
+  "com.apple.driver.AppleAudioClockLibs",
+  "com.apple.driver.AppleEffaceableStorage",
+  "com.apple.driver.AppleIISController",
+  "com.apple.driver.AppleM2ScalerCSCDriver",
+  "com.apple.driver.AppleMobileFileIntegrity",
+  "com.apple.driver.ApplePMGR",
+  "com.apple.driver.IODARTFamily",
+  "com.apple.filesystems.apfs",
+  "com.apple.iokit.CoreAnalyticsFamily",
+  "com.apple.iokit.IOAVFamily",
+  "com.apple.iokit.IOAudio2Family",
+  "com.apple.iokit.IOCECFamily",
+  "com.apple.iokit.IOCryptoAcceleratorFamily",
+  "com.apple.iokit.IOUSBDeviceFamily",
+  "com.apple.iokit.IOGPUFamily",
+  "com.apple.iokit.IOHDCPFamily",
+  "com.apple.iokit.IOMobileGraphicsFamily",
+  "com.apple.iokit.IOReportFamily",
+  "com.apple.iokit.IOSlowAdaptiveClockingFamily",
+  "com.apple.iokit.IOStorageFamily",
+  "com.apple.iokit.IOSurface",
+  "com.apple.kec.Libm",
+  "com.apple.kec.corecrypto",
+  "com.apple.kext.AppleMatch",
+  "com.apple.kext.CoreTrust",
+  "com.apple.security.AppleImage4",
+  "com.apple.security.sandbox",
+  "com.apple.iokit.IOHIDFamily",
+  "com.apple.iokit.IOHIDEventDriver",
+]
