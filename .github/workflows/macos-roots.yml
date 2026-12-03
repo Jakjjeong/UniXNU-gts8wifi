@@ -68,7 +68,7 @@ jobs:
       - name: Install host tools
         run: |
           set -euo pipefail
-          brew install zstd mtools dtc
+          brew install zstd mtools dtc blacktop/tap/ipsw
           [ -n "$ARTIFACT_KEY" ] || { echo "::error::ARTIFACT_KEY secret is not set"; exit 1; }
           df -h "$GITHUB_WORKSPACE"
 
