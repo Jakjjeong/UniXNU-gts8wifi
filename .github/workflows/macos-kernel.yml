@@ -1,0 +1,129 @@
+name: macOS kernel
+
+# Builds the gts8wifi (Galaxy Tab S8 SM-X700) arm64e kernel for macOS 27.3 (26C5035r) on a GitHub macOS runner:
+# xnu-12377 needs Apple clang. Only the kernel collection is built here. The payload and boot image are made on the
+# Linux host from the downloaded kernel (unixnu payload --kernel), so the GPU firmware, the owner keys and the device
+# identity never leave that host. The kernel artifact holds Apple's prelinked kexts: private, kept for three days.
+
+on:
+  workflow_dispatch:
+    inputs:
+      unixnu_ref:
+        description: UniXNU commit (the base of patches/unixnu-gts8)
+        default: "4765758"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-kernel-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  kernel:
+    runs-on: macos-26
+    timeout-minutes: 300
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      UNIXNU_DEVICE: ${{ github.workspace }}/device
+      UNIXNU_UEFI: ${{ github.workspace }}/uefi-sheng
+      GITHUB_TOKEN: ${{ github.token }}
+      # No vendor GPU images on this host: the GPU probe reads them from the boot payload's addon.
+      GTS8_GPU_FIRMWARE_EXTERNAL: "1"
+    steps:
+      - name: Check out the device repository
+        uses: actions/checkout@v4
+        with:
+          path: device
+          persist-credentials: false
+
+      - name: Check out UniXNU
+        run: |
+          set -euo pipefail
+          git clone -q --filter=blob:none https://github.com/UniXNU/UniXNU.git UniXNU
+          git -C UniXNU checkout -q "${{ inputs.unixnu_ref }}"
+          git -C UniXNU submodule update --init --recursive --depth 1 --jobs 8
+          git -C UniXNU log --oneline -1
+
+      - name: Check out the firmware repository (font and headers for the panic screen)
+        run: |
+          set -euo pipefail
+          git clone -q --depth 1 https://github.com/UniXNU/uefi-sheng.git uefi-sheng
+          git -C uefi-sheng log --oneline -1
+
+      - name: Apply the device's UniXNU changes
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          for patch in ../device/patches/unixnu-gts8/*.patch; do
+            echo "applying $(basename "$patch")"
+            git apply "$patch"
+          done
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install host tools
+        run: |
+          set -euo pipefail
+          brew install llvm lld mtools dtc unifdef blacktop/tap/ipsw
+          echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-version
+          df -h "$GITHUB_WORKSPACE"
+
+      - name: Resolve the configuration
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          ./unixnu defconfig gts8wifi_macos_defconfig -D ../device --os macos-27
+          ./unixnu fetch -D ../device --os macos-27
+          ./unixnu status --json -D ../device --os macos-27 > "$RUNNER_TEMP/status.json"
+          python3 - "$RUNNER_TEMP/status.json" <<'PY'
+          import json, sys
+          text = open(sys.argv[1]).read()
+          status = json.loads(text[text.index('{'):])
+          print('configuration', status['configuration'])
+          print('components', [c['id'] for c in status['components']])
+          print('patches', len(status['patch_order']))
+          PY
+
+      - name: Build the kernel
+        working-directory: UniXNU
+        run: ./unixnu kernel -D ../device --os macos-27
+
+      - name: Collect the kernel
+        if: always()
+        working-directory: UniXNU
+        run: |
+          set -uo pipefail
+          mkdir -p "$RUNNER_TEMP/out/logs"
+          K=$(find out/gts8wifi -path '*/kernel/kernel.macho' | head -1)
+          if [ -n "$K" ]; then
+            cp "$K" "$RUNNER_TEMP/out/kernel.macho"
+            cp "$(dirname "$K")"/*.json "$RUNNER_TEMP/out/" 2>/dev/null || true
+            shasum -a 256 "$RUNNER_TEMP/out/kernel.macho"
+            ls -la "$RUNNER_TEMP/out/kernel.macho"
+          fi
+          find out/gts8wifi -path '*/logs/*.log' -exec cp {} "$RUNNER_TEMP/out/logs/" \; 2>/dev/null || true
+          U=$(find out/gts8wifi -name 'mach.development.bcm2837.unstripped.noctf' | head -1)
+          [ -n "$U" ] && cp "$U" "$RUNNER_TEMP/out/" || true
+
+      - name: Upload the kernel
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gts8wifi-macos-kernel
+          path: ${{ runner.temp }}/out/
+          retention-days: 3
+          if-no-files-found: warn

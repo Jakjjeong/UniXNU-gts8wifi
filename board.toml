@@ -157,6 +157,7 @@ unixnu = "../UniXNU"
 
 [package.defconfig]
 "ipados-17.7.11-21H461" = "gts8wifi_ipados17_defconfig"
+"macos-27.3-26C5035r" = "gts8wifi_macos_defconfig"
 
 # [adt.chosen.bytes] boot-manifest-hash removed: with CONFIG_XNU_OWNER_BOOT_MANIFEST the kernel publishes its own
 # owner hash over the verified OS and SystemOS envelopes and refuses to replace an existing one (status 3).
@@ -167,3 +168,38 @@ display-scale = 2
 
 [adt.buttons.u32]
 home-button-type = 2
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# macOS 27.3 (26C5035r), stage 0: the arm64e kernel (xnu-12377, built on a GitHub macos-26 runner by
+# .github/workflows/macos-kernel.yml) with CPU, AES and the RAM block only. The payload and boot image are made on the
+# Linux host from the CI kernel (unixnu payload --kernel). Arrays here replace the board arrays.
+[os_overrides."macos-27.3-26C5035r"]
+# The board's prelink roots are the iPadOS 17 (alioth) set; the profile's macOS roots apply. No runtime, root policies
+# or install entry yet (stage 0 has no root, Data or addon).
+remove = ["kernel.prelink.roots", "payload.runtime", "payload.install", "payload.root_policies"]
+
+[os_overrides."macos-27.3-26C5035r".components]
+include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot", "RamBlock"]
+
+[os_overrides."macos-27.3-26C5035r".kernel]
+defconfig = "gts8wifi_macos_defconfig"
+config_fragments = ["arch:configs/common.config", "os:configs/macos.config"]
+patch_series = ["arch:patches/xnu/series", "soc:patches/xnu-12377/series", "os:patches/xnu/series", "device:patches/xnu-macos/series"]
+archives = ["build-corecrypto-14.py", "build-corecrypto-14.py --namespace", "component:ArmDTPlatform", "component:ArmCpu", "build-libpthread-kernel.py", "component:RamBlock", "component:SoftwareAES"]
+
+[os_overrides."macos-27.3-26C5035r".payload]
+# The kernel collection is about 137 MiB; encoded (uefi-chunks, LZMA) the whole 26C5035r kernelcache is 35.5 MiB.
+size_mib = 192
+# vc-text=1: the kernel console as text on the boot framebuffer (macOS series). smp=1 cpus=4: the four A510 cores only
+# (no frequency or thermal control); armcpu-spi-ipi/self-ipi reset this board.
+kernel_args = ["debug=0x14e", "kt_fixed_zones=120", "-no_slto_panic", "vc-text=1", "smp=1", "cpus=4", "armcpu-diagnostics=1"]
+
+[os_overrides."macos-27.3-26C5035r".payload.adt]
+# T6050, the chip of Mac17,11 (the profile's identity).
+chip_id = "6050"
+root_match_volume_uuid = "84581E99-85BE-4957-AC53-2947E887B3E4"
+
+[os_overrides."macos-27.3-26C5035r".adt.chosen.u32]
+# SM8450 has no CTRR.
+"kernel-ctrr-to-be-enabled" = 0

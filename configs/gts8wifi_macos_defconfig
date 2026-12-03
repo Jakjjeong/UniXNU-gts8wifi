@@ -1,0 +1,12 @@
+# Galaxy Tab S8 Wi-Fi (SM-X700), macOS 27.3 (26C5035r) stage 0: the arm64e kernel with CPU, AES and the RAM block only,
+# no storage, display or GPU driver yet. Goal: reach "Failed to mount root" on the panel (as iPadOS stage 0 did), which
+# proves arm64e/PAC under Gunyah, the boot image size and the CI kernel build. Built on a GitHub macos-26 runner
+# (xnu-12377 needs Apple clang); payload and boot image are made on the Linux host (scripts in this repository).
+CONFIG_XNU_BUILD_ARCHIVES=y
+CONFIG_XNU_CRYPTO_BOOTSTRAP="source"
+# The BCM2837 machine config's panic log PA is not RAM on SM8450 (iPadOS stage 0, v14).
+CONFIG_XNU_DT_PANIC_REGION=y
+CONFIG_XNU_ARMVIRT_PLATFORM=n
+CONFIG_XNU_KERNEL_CHAINED_FIXUPS=y
+# CONFIG_XNU_NATIVE_UFS is not set
+# CONFIG_XNU_NATIVE_ADRENO is not set

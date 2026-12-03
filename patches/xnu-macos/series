@@ -1,0 +1,3 @@
+# macOS 27.3 (xnu-12377) on SM8450 (gts8wifi), stage 0. Gunyah traps the EL1 physical timer: use the virtual one
+# (cupid's iOS 27 patch, same xnu version).
+timers-avoid-trapped-physical-timer.patch

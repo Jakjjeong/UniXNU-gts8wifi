@@ -1,0 +1,311 @@
+diff --git a/package/UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.c b/package/UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.c
+index 9541009..82d8b59 100644
+--- a/package/UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.c
++++ b/package/UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.c
+@@ -53,6 +53,7 @@ STATIC RAM_BLOCK_DEVICE_PATH  mDevicePath = {
+ };
+ 
+ STATIC UINT8                    *mRamBase;
++STATIC EFI_GUID                 mInitrdInfoGuid = { 0x6c1b2f0e, 0x5d7a, 0x4e3b, { 0x9a, 0x51, 0x2b, 0x7e, 0x0c, 0x44, 0x18, 0x93 } };
+ STATIC EFI_BLOCK_IO_MEDIA       mMedia;
+ STATIC EFI_DECOMPRESS_PROTOCOL  *mDecompress;
+ STATIC UINTN                    mSourceBytes;
+@@ -224,6 +225,77 @@ PublishInitrd (
+   UINT64      End;
+   EFI_HANDLE  Handle;
+ 
++  //
++  // gts8wifi bring-up: the RAM ranges the bootloader filled into /memory (device_type "memory", 2+2 cells), for the
++  // loader's hand-off screen. Up to eight (base, size) pairs.
++  //
++  {
++    UINT64       Ranges[16];
++    UINTN        Count = 0;
++    INT32        Node = -1;
++    INT32        Length;
++    CONST UINT8  *Reg;
++
++    ZeroMem (Ranges, sizeof (Ranges));
++    for (Node = FdtNodeOffsetByPropValue (Fdt, -1, "device_type", "memory", sizeof ("memory")); Node >= 0;
++         Node = FdtNodeOffsetByPropValue (Fdt, Node, "device_type", "memory", sizeof ("memory"))) {
++      Reg = FdtGetProp (Fdt, Node, "reg", &Length);
++      while ((Reg != NULL) && (Length >= 16) && (Count < 8)) {
++        Ranges[Count * 2]     = ReadCells (Reg, 2);
++        Ranges[Count * 2 + 1] = ReadCells (Reg + 8, 2);
++        Count++;
++        Reg += 16;
++        Length -= 16;
++      }
++    }
++    STATIC EFI_GUID  MemoryGuid = { 0x6c1b2f0e, 0x5d7a, 0x4e3b, { 0x9a, 0x51, 0x2b, 0x7e, 0x0c, 0x44, 0x18, 0x94 } };
++    gST->RuntimeServices->SetVariable (L"UniXNUMemory", &MemoryGuid, EFI_VARIABLE_BOOTSERVICE_ACCESS, sizeof (Ranges), Ranges);
++  }
++
++  //
++  // gts8wifi bring-up: which MiB of the free high DRAM keep what is written. Each free MiB from 0x840000000 to
++  // 0x980000000 is borrowed, a pattern is written at three places and read back, and the MiB is returned. Up to
++  // eight failing runs, as (first MiB << 16 | last MiB) counted from 0x840000000.
++  //
++  {
++    STATIC EFI_GUID  ProbeGuid = { 0x6c1b2f0e, 0x5d7a, 0x4e3b, { 0x9a, 0x51, 0x2b, 0x7e, 0x0c, 0x44, 0x18, 0x95 } };
++    UINT64           Bad[9];
++    UINTN            Runs = 0;
++    INT64            RunStart = -1;
++    UINT64           Mib, Total = (0x96E000000ULL - 0x840000000ULL) >> 20;  // the platform map ends the RAM Partition here
++
++    ZeroMem (Bad, sizeof (Bad));
++    for (Mib = 0; Mib <= Total; Mib++) {
++      BOOLEAN  Fail = FALSE;
++
++      if (Mib < Total) {
++        EFI_PHYSICAL_ADDRESS  At = 0x840000000ULL + (Mib << 20);
++
++        if (!EFI_ERROR (gBS->AllocatePages (AllocateAddress, EfiBootServicesData, EFI_SIZE_TO_PAGES (SIZE_1MB), &At))) {
++          volatile UINT64  *W = (volatile UINT64 *)(UINTN)At;
++          UINT64           P = 0x5A5AA5A5C3C33C3CULL ^ At;
++
++          W[0] = P;
++          W[SIZE_1MB / 16] = ~P;
++          W[SIZE_1MB / 8 - 1] = P + 1;
++          Fail = (W[0] != P) || (W[SIZE_1MB / 16] != ~P) || (W[SIZE_1MB / 8 - 1] != P + 1);
++          gBS->FreePages (At, EFI_SIZE_TO_PAGES (SIZE_1MB));
++        }
++      }
++      if (Fail && (RunStart < 0)) {
++        RunStart = (INT64)Mib;
++      } else if (!Fail && (RunStart >= 0)) {
++        if (Runs < 8) {
++          Bad[1 + Runs] = ((UINT64)RunStart << 16) | (Mib - 1);
++        }
++        Runs++;
++        RunStart = -1;
++      }
++    }
++    Bad[0] = Runs;
++    gST->RuntimeServices->SetVariable (L"UniXNUProbe", &ProbeGuid, EFI_VARIABLE_BOOTSERVICE_ACCESS, sizeof (Bad), Bad);
++  }
++
+   Chosen = FdtPathOffset (Fdt, "/chosen");
+   if (Chosen < 0) {
+     DEBUG ((DEBUG_ERROR, "UNIXNURAMDISK: no /chosen\n"));
+@@ -246,6 +318,134 @@ PublishInitrd (
+     return;
+   }
+ 
++  //
++  // The initrd may lie in memory the firmware lists as free (on the Galaxy Tab S8 the platform memory map adds the
++  // high DRAM run as conventional memory). Claim its pages so no later allocation, such as DarwinBoot's kernel
++  // window, lands on the volume while it is still being read. Outside conventional memory the claim fails, and
++  // nothing else can be handed out there either.
++  //
++  {
++    EFI_PHYSICAL_ADDRESS  Claim = Start & ~(EFI_PHYSICAL_ADDRESS)EFI_PAGE_MASK;
++    UINTN                 Pages = EFI_SIZE_TO_PAGES ((UINTN)(End - Claim));
++    EFI_STATUS            ClaimStatus;
++    UINT64                InitrdInfo[11];
++
++    ClaimStatus = gBS->AllocatePages (AllocateAddress, EfiBootServicesData, Pages, &Claim);
++    if (EFI_ERROR (ClaimStatus)) {
++      // Part of the range is free and part is not: claim exactly the free parts, found in the memory map (an
++      // allocation attempt per page makes the core log every refusal).
++      EFI_MEMORY_DESCRIPTOR  *Map = NULL;
++      UINTN                  MapSize = 0, Key, DescSize;
++      UINT32                 DescVersion;
++      UINT64                 Claimed = 0;
++      UINT64                 Low = Start & ~(UINT64)EFI_PAGE_MASK, High = (End + EFI_PAGE_MASK) & ~(UINT64)EFI_PAGE_MASK;
++
++      if (gBS->GetMemoryMap (&MapSize, Map, &Key, &DescSize, &DescVersion) == EFI_BUFFER_TOO_SMALL) {
++        MapSize += 8 * DescSize;
++        Map = AllocatePool (MapSize);
++      }
++      if ((Map != NULL) && !EFI_ERROR (gBS->GetMemoryMap (&MapSize, Map, &Key, &DescSize, &DescVersion))) {
++        UINTN  Offset;
++
++        // The map is a snapshot: the pool allocation above is already in it, and claims below only shrink
++        // descriptors that this loop has finished with.
++        for (Offset = 0; Offset + DescSize <= MapSize; Offset += DescSize) {
++          EFI_MEMORY_DESCRIPTOR  *D = (EFI_MEMORY_DESCRIPTOR *)((UINT8 *)Map + Offset);
++          UINT64                 A, B;
++
++          if (D->Type != EfiConventionalMemory) {
++            continue;
++          }
++          A = MAX (D->PhysicalStart, Low);
++          B = MIN (D->PhysicalStart + EFI_PAGES_TO_SIZE (D->NumberOfPages), High);
++          if (A < B) {
++            EFI_PHYSICAL_ADDRESS  Part = A;
++
++            if (!EFI_ERROR (gBS->AllocatePages (AllocateAddress, EfiBootServicesData, EFI_SIZE_TO_PAGES (B - A), &Part))) {
++              Claimed += B - A;
++            }
++          }
++        }
++      }
++      if (Map != NULL) {
++        FreePool (Map);
++      }
++      DEBUG ((DEBUG_ERROR, "UNIXNURAMDISK: initrd 0x%lx-0x%lx: 0x%lx free bytes claimed, the rest already in use\n",
++              Start, End, Claimed));
++      InitrdInfo[2] = Claimed;
++    } else {
++      DEBUG ((DEBUG_ERROR, "UNIXNURAMDISK: initrd 0x%lx-0x%lx claimed\n", Start, End));
++      InitrdInfo[2] = End - Start;
++    }
++    // For the loader's hand-off screen (DarwinBoot prints it): initrd start, end and the bytes claimed here.
++    InitrdInfo[0] = Start;
++    InitrdInfo[1] = End;
++    // gts8wifi bring-up: which 64 KiB chunks (aligned to physical 64 KiB) of the initrd read back as zeros. Up to
++    // eight runs, each as absolute (first chunk address >> 16) << 32 | (last chunk address >> 16).
++    {
++      UINT64  Chunk, First = (Start + 0xFFFF) & ~0xFFFFULL, Last = End & ~0xFFFFULL;
++      UINTN   Runs = 0;
++      INT64   RunStart = -1;
++
++      ZeroMem (&InitrdInfo[3], sizeof (UINT64) * 8);
++      for (Chunk = First; Chunk <= Last; Chunk += SIZE_64KB) {
++        BOOLEAN  Zero = FALSE;
++
++        if (Chunk + SIZE_64KB <= End) {
++          CONST UINT64  *W = (CONST UINT64 *)(UINTN)Chunk;
++          UINTN         I;
++
++          Zero = TRUE;
++          for (I = 0; I < SIZE_64KB / 8; I++) {
++            if (W[I] != 0) {
++              Zero = FALSE;
++              break;
++            }
++          }
++        }
++        if (Zero && (RunStart < 0)) {
++          RunStart = (INT64)Chunk;
++        } else if (!Zero && (RunStart >= 0)) {
++          if (Runs < 8) {
++            InitrdInfo[3 + Runs] = (((UINT64)RunStart >> 16) << 32) | ((Chunk - SIZE_64KB) >> 16);
++          }
++          Runs++;
++          RunStart = -1;
++        }
++      }
++    }
++    gST->RuntimeServices->SetVariable (L"UniXNUInitrd", &mInitrdInfoGuid, EFI_VARIABLE_BOOTSERVICE_ACCESS,
++                                       sizeof (InitrdInfo), InitrdInfo);
++  }
++
++  //
++  // Samsung's ABL (Galaxy Tab S8, boot image v4) hands over one initrd that is vendor_boot's ramdisk followed by the
++  // boot image's own: ours, the FAT volume, is not at its start (and need not be aligned: vendor_boot's ramdisk is
++  // 20833682 bytes there). When the start is neither a packed volume nor a FAT boot sector, the first one inside the
++  // range is taken, searched byte by byte.
++  //
++  {
++    UINT64  Probe;
++    BOOLEAN Found = FALSE;
++
++    for (Probe = Start; Probe + 512 <= End; Probe++) {
++      CONST UINT8 *B = (CONST UINT8 *)(UINTN)Probe;
++
++      if (B[0] != 'U' && B[0] != 0xEB && B[0] != 0xE9) {
++        continue;
++      }
++      if (CompareMem (B, "UNXNFAT1", 8) == 0 ||
++          (B[510] == 0x55 && B[511] == 0xAA && (B[0] == 0xEB || B[0] == 0xE9) &&
++           (CompareMem (B + 0x36, "FAT", 3) == 0 || CompareMem (B + 0x52, "FAT32", 5) == 0))) {
++        Found = TRUE;
++        break;
++      }
++    }
++    if (Found && Probe != Start) {
++      DEBUG ((DEBUG_ERROR, "UNIXNURAMDISK: volume found 0x%lx into the initrd 0x%lx-0x%lx\n", Probe - Start, Start, End));
++      Start = Probe;
++    }
++  }
+   mRamBase = (UINT8 *)(UINTN)Start;
+   mSourceBytes = (UINTN)(End - Start);
+   mLogicalBytes = End - Start;
+diff --git a/scripts/build-xnu-4k-baseline.sh b/scripts/build-xnu-4k-baseline.sh
+index 394299b..b8c1d58 100755
+--- a/scripts/build-xnu-4k-baseline.sh
++++ b/scripts/build-xnu-4k-baseline.sh
+@@ -744,7 +744,9 @@ import hashlib
+ records = [json.loads(Path(p).with_name('bindings.json').read_text()) for p in sys.argv[1:]]
+ for archive, record in zip(sys.argv[1:], records):
+     path = Path(archive)
+-    obj = path.with_name(path.stem.removeprefix('lib') + '.o')
++    # build-storage-bindings.py records the object's own name: libVirtioMmioBlock.a holds NativeVirtioBlock.o
++    # (FFT-infra/UniXNU 279ed14 carries the same fix).
++    obj = path.with_name(record.get('component', path.stem.removeprefix('lib')) + '.o')
+     if hashlib.sha256(obj.read_bytes()).hexdigest() != record['compiled_object_sha256']:
+         raise SystemExit('Re-audit the actual compiled storage object before linking')
+ first, second = [record['bindings'] for record in records]
+diff --git a/scripts/patch-xnu-entry-probe.py b/scripts/patch-xnu-entry-probe.py
+index ca4dc4e..82d4a6b 100644
+--- a/scripts/patch-xnu-entry-probe.py
++++ b/scripts/patch-xnu-entry-probe.py
+@@ -218,6 +218,14 @@ def assemble_c(source, va, workdir, symbols):
+         if not any(base <= text and text + 256 <= base + size for base, size, _, _ in SEGMENTS):
+             raise SystemExit('Invalid _boot_progress_panic_text')
+         definitions.append(f'-DPANIC_TEXT={text:#x}UL')
++    # Optional: a board's restart-into-recovery after a panic (gts8wifi gts8-panic-twrp.patch): the mapped IMEM page and the
++    # seconds to keep the screen. Kernels without them get 0 (park forever).
++    for macro, name, width in (('PANIC_IMEM', '_gts8_panic_imem', 8), ('PANIC_SECONDS', '_gts8_panic_seconds', 4)):
++        address = symbols.get(name)
++        if address is not None and address % width == 0 and any(
++                base <= address and address + width <= base + size for base, size, _, _ in SEGMENTS):
++            definitions.append(f'-D{macro}={address:#x}UL')
++    print('panic screen defines:', ' '.join(d for d in definitions if 'PANIC_' in d))
+     subprocess.run([clang, '--target=aarch64-none-elf', '-ffreestanding', '-fno-builtin', '-fno-stack-protector',
+                     '-mgeneral-regs-only', '-fno-pic', '-mcmodel=tiny', '-Oz', f'-DVINFO={VINFO_VA:#x}UL',
+                     *definitions, f'-I{font_dir}', '-c', source, '-o', obj], check=True)
+diff --git a/scripts/xnu-panic-screen.c b/scripts/xnu-panic-screen.c
+index 188a2c8..9682959 100644
+--- a/scripts/xnu-panic-screen.c
++++ b/scripts/xnu-panic-screen.c
+@@ -38,7 +38,13 @@ struct ctx {
+ #ifndef PANIC_TEXT
+ #define PANIC_TEXT 0UL
+ #endif
+-#define PANIC_TEXT_BYTES 2048   /* boot_progress_panic_text: a data abort's message with every register, then the frames */
++#define PANIC_TEXT_BYTES 2048
++#ifndef PANIC_IMEM
++#define PANIC_IMEM 0UL
++#endif
++#ifndef PANIC_SECONDS
++#define PANIC_SECONDS 0UL
++#endif   /* boot_progress_panic_text: a data abort's message with every register, then the frames */
+ 
+ __attribute__((noreturn)) static void park (void)
+ {
+@@ -273,12 +279,32 @@ __attribute__((noreturn, used, section(".text.b_main"))) void panic_screen_main
+   /* Resolved from this candidate's symbols by the patcher, never fixed addresses.
+    * Values are sampled at panic time and need not form an atomic VM snapshot. */
+   (void)MAX_MEM;
++#if !PANIC_IMEM
+   hex (&g, "\npages=", *(volatile const u32 *)PAGE_TOTAL);
+   hex (&g, "\nfree=", *(volatile const u32 *)PAGE_FREE);
++#endif   /* a board with the recovery restart needs the room: the padding is fixed */
+   /* The raw argument slots are not dumped: the formatted message above already carries them (room for the PANIC_TEXT copy). */
+   mark[0] = 0xC0FFEE11u;
+   mark[1] = 0x5CEEDA7Au;
+   __asm__ volatile ("dsb sy");
++  /* A board that found its PMIC's restart-reason channel (PANIC_IMEM holds the channel's mapped address: SPMI arbiter write
++   * channel of PMK8350 SDAM 0x7100, gts8wifi Gts8TouchProbe.cpp) restarts into recovery after PANIC_SECONDS: restart reason 1
++   * ("recovery", qcom-reboot-reason, bits 7:1 of SDAM 0x48), then PSCI SYSTEM_RESET. */
++  if (PANIC_IMEM != 0 && PANIC_SECONDS != 0) {
++    const u64 ch = *(volatile const u64 *)PANIC_IMEM;
++    const u32 seconds = *(volatile const u32 *)PANIC_SECONDS;
++    if (ch && seconds) {
++      u64 freq, now;
++      __asm__ volatile ("mrs %0, cntfrq_el0" : "=r" (freq));
++      __asm__ volatile ("isb; mrs %0, cntvct_el0" : "=r" (now));
++      const u64 end = now + (u64)seconds * freq;
++      do { __asm__ volatile ("isb; mrs %0, cntvct_el0" : "=r" (now)); } while (now < end);
++      *(volatile u32 *)(ch + 0x10) = 0x02u;    /* WDATA0 */
++      *(volatile u32 *)(ch + 0x00) = 0x480u;   /* CMD: EXT_WRITEL, offset 0x48, one byte */
++      for (u32 i = 0; i < 1000000u && !(*(volatile u32 *)(ch + 0x08) & 1u); i++) { }
++      __asm__ volatile ("mov x0, #9\n\tmovk x0, #0x8400, lsl #16\n\tsmc #0" ::: "x0", "memory");   /* PSCI SYSTEM_RESET */
++    }
++  }
+   park ();
+ }
+ 
