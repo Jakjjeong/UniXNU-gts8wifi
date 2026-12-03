@@ -1,3 +1,4 @@
 # macOS 27.3 (xnu-12377) on SM8450 (gts8wifi), stage 0. Gunyah traps the EL1 physical timer: use the virtual one
-# (cupid's iOS 27 patch, same xnu version).
+# (cupid's iOS 27 patch, same xnu version). stack-shift: the 26C5035r prelink fixture reads unixnu_kernel_stack_shift.
 timers-avoid-trapped-physical-timer.patch
+stack-shift.patch
