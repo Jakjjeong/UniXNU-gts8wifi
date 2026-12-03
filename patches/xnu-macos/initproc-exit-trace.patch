@@ -1,0 +1,40 @@
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -2039,4 +2039,37 @@
+ 
++	if (p == initproc) {
++		/*
++		 * gts8wifi bring-up: where launchd stopped, printed before proc_handle_critical_exit panics: the exiting
++		 * thread's user pc, lr and frame chain, and the shared cache's first mapping (its slide gives the unslid
++		 * cache addresses). ARM_THREAD_STATE64 (flavor 6, 68 words): x0-x28, fp, lr, sp, pc, cpsr, flags.
++		 */
++		extern kern_return_t thread_getstatus(thread_t, int, thread_state_t, mach_msg_type_number_t *);
++		extern struct vm_shared_region *vm_shared_region_get(task_t);
++		extern void vm_shared_region_deallocate(struct vm_shared_region *);
++		extern kern_return_t vm_shared_region_start_address(struct vm_shared_region *, mach_vm_offset_t *);
++		uint64_t gts8_st[34] = {0};
++		mach_msg_type_number_t gts8_count = 68;
++		mach_vm_offset_t gts8_start = 0;
++		struct vm_shared_region *gts8_sr = task ? vm_shared_region_get(task) : NULL;
++		if (gts8_sr) {
++			(void)vm_shared_region_start_address(gts8_sr, &gts8_start);
++			vm_shared_region_deallocate(gts8_sr);
++		}
++		kern_return_t gts8_kr = thread_getstatus(current_thread(), 6, (thread_state_t)gts8_st, &gts8_count);
++		uint64_t gts8_fp = gts8_st[29];
++		printf("gts8 initproc exit rv=0x%x kr=%d sc=0x%llx pc=0x%llx lr=0x%llx frames:", rv, gts8_kr,
++		    (unsigned long long)gts8_start, (unsigned long long)(gts8_st[32] & 0x00007fffffffffffULL),
++		    (unsigned long long)(gts8_st[30] & 0x00007fffffffffffULL));
++		for (int i = 0; i < 16 && gts8_fp && !(gts8_fp & 7); ++i) {
++			uint64_t gts8_frame[2] = {0, 0};
++			if (copyin((user_addr_t)gts8_fp, gts8_frame, sizeof(gts8_frame)) || !gts8_frame[1]) break;
++			printf(" 0x%llx", (unsigned long long)(gts8_frame[1] & 0x00007fffffffffffULL));
++			if (gts8_frame[0] <= gts8_fp) break;
++			gts8_fp = gts8_frame[0];
++		}
++		printf("\n");
++	}
++
+ 	if (p->p_crash_behavior != 0 || p == initproc) {
+ 		proc_handle_critical_exit(p, rv);
+ 	}
