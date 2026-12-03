@@ -10,3 +10,5 @@ CONFIG_XNU_ARMVIRT_PLATFORM=n
 CONFIG_XNU_KERNEL_CHAINED_FIXUPS=y
 # CONFIG_XNU_NATIVE_UFS is not set
 # CONFIG_XNU_NATIVE_ADRENO is not set
+# Stage-0 definitions for hooks no selected component provides (scripts/build-macos-stubs.py).
+CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/gts8-macos-stubs/libGts8MacosStubs.a"
