@@ -175,6 +175,9 @@ struct NativeAdrenoClientRecord native_adreno_client_log[8];
 /* The last text line (the plugin's failure reason) each process other than the render server streamed: process name and a 64-byte line. */
 struct NativeAdrenoClientText {char name[20]; char text[64];};
 struct NativeAdrenoClientText native_adreno_client_text[8];
+volatile uint32_t gts8_uc_fail[5];
+char native_adreno_server_lines[8][64];
+volatile uint32_t native_adreno_server_line_count;
 /* Why the latest mount of a connection failed: [0] 1 no address space, 2 the core's open, 3 the window scope; [1] its IOReturn; [2] the queue base; [3] failures so far. */
 volatile uint32_t native_adreno_mount_fail[4];
 /* Processes that read MetalPluginName (the Metal discovery), first twelve names, with counts. */
@@ -1033,6 +1036,11 @@ IOReturn AGXDeviceUserClient::run(uint32_t method,const void *input,size_t input
     uint64_t lockClock[LockClockWords]={};
     const uint64_t entered=mach_absolute_time();
     const IOReturn status=runTimed(method,input,input_size,output,output_size,lockClock);
+    /* gts8: calls that failed (other than a fence wait's timeout): [0] count, [1] last method, [2] its status, [3] the first method, [4] its status. */
+    if(status!=kIOReturnSuccess && status!=kIOReturnTimeout) {
+        if(!gts8_uc_fail[0]){gts8_uc_fail[3]=method;gts8_uc_fail[4]=uint32_t(status);}
+        gts8_uc_fail[0]=gts8_uc_fail[0]+1;gts8_uc_fail[1]=method;gts8_uc_fail[2]=uint32_t(status);
+    }
     if(NativeAdrenoCallRec *ring=native_adreno_call_ring) {
         const uint32_t held=microseconds(0,lockClock[LockHeld])/16;
         const uint32_t n=__atomic_fetch_add(&native_adreno_call_count,1,__ATOMIC_RELAXED);
@@ -1263,6 +1271,10 @@ extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t own
                         if(!entry.name[0]) strlcpy(entry.name,who,sizeof entry.name);
                         if(!strncmp(entry.name,who,sizeof entry.name)) {line=entry.text;break;}
                     }
+                } else if(value==0x7fff) {
+                    /* gts8: the render server's lines also go to a ring of the last eight (a problem's text comes in several rows). */
+                    line=native_adreno_server_lines[native_adreno_server_line_count&7];
+                    native_adreno_server_line_count=native_adreno_server_line_count+1;
                 }
                 memset(line,0,sizeof(native_adreno_metal_diag.report2));length=0;
             }

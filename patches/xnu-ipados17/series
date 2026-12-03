@@ -4,3 +4,4 @@ platform-sleep-hook.patch
 gunyah-no-physical-timer.patch
 systemos-mount-diag.patch
 gts8-panic-twrp.patch
+gts8-exit-desc.patch

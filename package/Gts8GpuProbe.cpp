@@ -30,10 +30,13 @@
 #include "adreno/NativeAdrenoSubmit.h"
 #include "adreno/NativeAdrenoTimer.h"
 #include "adreno/NativeAdrenoABI.h"
+#include "adreno/NativeAdrenoMemory.h"
+#include "adreno/NativeAdrenoVm.h"
 #include <libkern/c++/OSKext.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <kern/sched_prim.h>
+#include <kern/thread.h>
 extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
 extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *, NativeAdrenoSubmit *, NativeAdrenoRing *, const NativeAdrenoRingClock *,
                                           NativeAdrenoTimer *, const NativeAdrenoAbiDeviceInfo *, unsigned, unsigned);
@@ -54,6 +57,7 @@ extern "C" AdrenoHfiStartupStatus Gts8GmuBuildStartup(const ShengGmuVoteInputs *
 extern "C" const uint8_t gts8_gmu_firmware[];
 extern "C" const uint32_t gts8_gmu_firmware_size;
 extern "C" unsigned gts8_gmu_stop;   // adreno/Gts8Gmu.c
+extern "C" uint32_t ArmSmmu4KSmrMask;   // ArmSmmu4K/ArmSmmu4KStreams.c (board copy)
 extern "C" uint32_t gts8_gmu_rsc[5];
 
 extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
@@ -295,11 +299,98 @@ NativeAdrenoSubmit *gSubmit;
 NativeAdrenoTimer *gTimer;
 int timerRead(void *, uint32_t reg, uint32_t *value) { *value = gpuRd(reg); return 0; }
 NativeAdrenoTimeIo gTimerIo{nullptr, timerRead};
+
+// IO coherence (sheng's coherenceProbe, data directions only): the A730 is ADRENO_QUIRK_HAS_CACHED_COHERENT (Linux a6xx_catalog.c)
+// behind the GPU SMMU. A kernel page set is imported and mapped write-back; the GPU must read values that only the CPU's caches
+// hold, and the CPU's cached loads must see what the GPU wrote. Only then native_adreno_io_coherent = 1, which with
+// gpu-owned-coherent=1 gives clients the cached-coherent memory type (NativeAdrenoParamsOwnedCoherent) that metal2vulkan's
+// runtime floor requires for Shared storage (HOST_VISIBLE | HOST_COHERENT | HOST_CACHED).
+extern "C" {
+extern volatile uint32_t native_adreno_io_coherent, native_adreno_owned_coherent;
+vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
+void ml_io_unmap(vm_offset_t addr, vm_size_t sz);
+}
+uint32_t gCoh[8];
+bool dramPage(uint64_t pa, uint32_t *out) {
+  const vm_offset_t page = ml_io_map_unmappable(vm_offset_t(pa), 0x1000, 0x7 /* VM_WIMG_IO */);
+  if (!page) return false;
+  for (unsigned i = 0; i < 1024; ++i) out[i] = reinterpret_cast<const volatile uint32_t *>(page)[i];
+  ml_io_unmap(page, 0x1000);
+  return true;
+}
+bool gpuCopyPage(uint64_t src, uint64_t dst) {
+  uint32_t words[8] = {};
+  if (AdrenoPM4Type7(0x75, 5, &words[0]) != AdrenoPM4Success || AdrenoPM4Type7(0x12, 0, &words[6]) != AdrenoPM4Success) return false;
+  words[1] = 1024; words[2] = uint32_t(src); words[3] = uint32_t(src >> 32); words[4] = uint32_t(dst); words[5] = uint32_t(dst >> 32);
+  uint32_t fence = 0, seen = 0;
+  const NativeAdrenoRingClock clock{nullptr, ringNow, ringIdle};
+  return !gRing.submit(words, 7, &fence) && !gRing.wait(fence, &clock, 200000, &seen);
+}
+void coherenceProbe(NativeAdrenoVm *vm) {
+  uint32_t *k = gCoh;
+  constexpr uint64_t kIova = 0x18000000;
+  constexpr size_t kBytes = 4 * 4096;
+  uint8_t *buf = static_cast<uint8_t *>(IOMallocAligned(kBytes, 4096));
+  NativeAdrenoMemory mem;
+  uint64_t handle = 0;
+  IOReturn st = buf ? mem.importTask(kernel_task, uint64_t(uintptr_t(buf)), kBytes, 40, kBytes) : kIOReturnNoMemory;
+  k[0] = 1;
+  if (!st) { k[0] = 2; st = vm->map(&mem, 0, kIova, 3, 1, 3, &handle); }
+  uint64_t phys[4] = {};
+  for (size_t j = 0; !st && j < mem.spanCount(); ++j)
+    for (size_t at = 0; at < mem.spans()[j].bytes; at += 4096) phys[(mem.spans()[j].offset + at) / 4096] = mem.spans()[j].physical + at;
+  static uint32_t words[1024];
+  bool pass = false;
+  if (!st && phys[0] && phys[1] && phys[2] && phys[3]) {
+    k[0] = 3;
+    volatile uint32_t *S = reinterpret_cast<volatile uint32_t *>(buf), *D = S + 1024, *R = S + 2048, *T = S + 3072;
+    bool dirty = false;
+    for (unsigned attempt = 0; attempt < 8 && !st && !dirty; ++attempt) {
+      for (unsigned i = 0; i < 1024; ++i) { S[i] = 0x11110000u | i; D[i] = 0; R[i] = 0x33330000u | i; T[i] = 0x44440000u | i; }
+      st = NativeAdrenoMaintainOwnedPages(buf, kBytes, NativeAdrenoCleanInvalidate);
+      for (unsigned i = 0; i < 1024; ++i) S[i] = 0x22220000u | i;
+      __asm__ volatile("dsb sy" ::: "memory");
+      k[1] = 0;
+      if (!st && dramPage(phys[0], words)) for (unsigned i = 0; i < 1024; i += 16) k[1] += words[i] == (0x11110000u | i);
+      dirty = k[1] >= 48;
+    }
+    if (!st && dirty) {
+      k[0] = 4;
+      if (gpuCopyPage(kIova, kIova + 4096) && dramPage(phys[1], words)) {
+        k[0] = 5;
+        for (unsigned i = 0; i < 1024; ++i) { k[2] += words[i] == (0x22220000u | i); k[3] += words[i] == (0x11110000u | i); }
+      }
+    }
+    if (!st && k[0] == 5) st = NativeAdrenoMaintainOwnedPages(const_cast<uint32_t *>(T), 4096, NativeAdrenoClean);
+    uint32_t touch = 0;
+    for (unsigned i = 0; i < 1024; ++i) touch += T[i];
+    __asm__ volatile("dsb sy" ::: "memory");
+    if (!st && k[0] == 5 && gpuCopyPage(kIova + 8192, kIova + 12288)) {
+      k[0] = 6;
+      for (unsigned i = 0; i < 1024; ++i) k[4] += T[i] == (0x33330000u | i);
+      if (dramPage(phys[3], words)) for (unsigned i = 0; i < 1024; ++i) k[5] += words[i] == (0x33330000u | i);
+    }
+    (void)touch;
+    pass = k[0] == 6 && k[1] >= 48 && k[2] == 1024 && k[4] == 1024 && k[5] == 1024;
+  }
+  k[6] = uint32_t(st);
+  if (handle) (void)vm->unmap(handle);
+  if (buf) (void)NativeAdrenoMaintainOwnedPages(buf, kBytes, NativeAdrenoCleanInvalidate);
+  (void)mem.release();
+  if (buf) IOFreeAligned(buf, kBytes);
+  k[7] = pass;
+  native_adreno_io_coherent = pass ? 1 : 0;
+  unsigned owned = 0;
+  PE_parse_boot_argn("gpu-owned-coherent", &owned, sizeof owned);
+  native_adreno_owned_coherent = owned ? 1 : 0;
+}
+
 uint32_t gPub[8];   // submit attach, timer attach, publish, metal stage, metal status
 void gpuPublish(unsigned outputBits) {
   NativeAdrenoVm *vm = NativeAdrenoGpuContextVm();
   gSubmit = new NativeAdrenoSubmit; gTimer = new NativeAdrenoTimer;
   if (!vm || !gSubmit || !gTimer) { gPub[0] = 0xdead; return; }
+  coherenceProbe(vm);
   const unsigned ias = NativeAdrenoGpuContextInputBits();
   gDeviceInfo.va_size = (1ull << ias) - GpuClientVaStart;
   static const NativeAdrenoRingClock clock{nullptr, ringNow, ringIdle};
@@ -333,6 +424,75 @@ void gpuPublish(unsigned outputBits) {
   if (!accelerator->attach(IOService::getPlatform())) { gPub[4] = kIOReturnNotAttached; return; }
   accelerator->registerService();
   gPub[3] = 5;
+}
+
+// gts8-gpu-report=<seconds>: a thread that waits that long after publication, then stops the boot with what the GPU path saw:
+// the addon writer (kern_exec.c), which processes asked for the Metal plugin, who opened the accelerator and with what result,
+// the clients' last plugin text and the driver's call count.
+extern "C" {
+extern volatile int native_gpu_addon_stage, native_gpu_addon_status, native_gpu_addon_files, native_gpu_addon_written,
+    native_gpu_addon_same, native_gpu_addon_failed, native_gpu_addon_error;
+struct NativeAdrenoAskerRecord {char name[20]; uint32_t reads;};
+extern struct NativeAdrenoAskerRecord native_adreno_metal_askers[12];
+struct NativeAdrenoOpenRecord {char name[20]; uint32_t type, macf, res, attach, foreign;};
+extern struct NativeAdrenoOpenRecord native_adreno_open_log[8];
+extern volatile uint32_t native_adreno_open_log_count;
+struct NativeAdrenoClientRecord {char name[20]; uint32_t opens, refused, closes, slot, peak_mib, last_refusal;};
+extern struct NativeAdrenoClientRecord native_adreno_client_log[8];
+struct NativeAdrenoClientText {char name[20]; char text[64];};
+extern struct NativeAdrenoClientText native_adreno_client_text[8];
+extern volatile uint32_t native_adreno_mount_fail[4];
+extern volatile uint32_t native_adreno_call_count;
+extern volatile uint32_t native_adreno_table_switches[8];
+extern char native_adreno_metal_rows[48][96];
+struct NativeAdrenoMetalDiag {
+  uint32_t opens, busy, bad, closes, reports, property_reads, foreign_opens, foreign_type, name_reads, calls, last_selector, last_status, ext_entries, ext_selector, ext_status, ext_in, ext_out, tunnel_calls, probes, sel_bits[8], mb_maps, mb_calls, marks_total, marks[16], chk_macf, chk_res, chk_type, type_pass_lo, type_pass_hi, attach_status, inflight, inflight_since_calls, forced_unmaps;
+  char opener[3][17], reader[3][17], name_reader[17], starter[3][17], report[64], report2[64];
+  uint32_t grants;
+};
+extern struct NativeAdrenoMetalDiag native_adreno_metal_diag;
+struct gts8_death { char name[16]; uint32_t exits, aborts, brks; int status; uint32_t ns; uint64_t code; uint32_t esr; uint64_t far, pc, lr; uint32_t besr; uint64_t bpc, blr; };
+extern struct gts8_death gts8_deaths[3];
+extern volatile uint32_t native_legacy_formats[10];
+extern volatile uint32_t native_legacy_swapstat[16];
+extern volatile uint32_t native_adreno_stall[2+22];
+extern volatile uint32_t gts8_uc_fail[5];
+void gts8_peek_threads(const char *name, char *out, size_t size);
+void gts8_peek_user(const char *name, unsigned want, char *out, size_t size);
+void gts8_peek_cpu(char *out, size_t size);
+extern volatile uint64_t native_legacy_swap_timeouts, native_legacy_c2_stats[8];
+extern volatile uint32_t native_adreno_submit_ibs[4], native_adreno_fence_wait[8], native_adreno_stall_mem[4+3*17+4], native_adreno_unstick[15],
+    native_adreno_stall_ring[10];
+extern char gts8_exit_desc[3][120];
+extern char native_adreno_server_lines[8][64];
+extern volatile uint32_t native_adreno_server_line_count;
+}
+unsigned gReportSeconds;
+void gpuReportThread(void *, wait_result_t) {
+  IOSleep(gReportSeconds * 1000);
+  char clients[260] = {}, texts[300] = {};
+  size_t n = 0;
+  for (auto &c : native_adreno_client_log) if (c.name[0] && n < sizeof clients - 50) n += snprintf(clients + n, sizeof clients - n, "%.12s o%u r%u c%u f%x ", c.name, c.opens, c.refused, c.closes, c.last_refusal);
+  n = 0;
+  for (auto &t : native_adreno_client_text) if (t.name[0] && n < sizeof texts - 80) n += snprintf(texts + n, sizeof texts - n, "%.10s:%.60s | ", t.name, t.text);
+  char rows[640] = {};
+  n = 0;
+  for (unsigned i = 0; i < 3; ++i) {
+    auto &r = gts8_deaths[i];
+    if (r.name[0] && n < sizeof rows - 200) n += snprintf(rows + n, sizeof rows - n, "%.6s x%u st%x ns%u c%llx ab%u e%x f%llx pc%llx bk%u pc%llx [%.118s] || ",
+        r.name, r.exits, r.status, r.ns, (unsigned long long)r.code, r.aborts, r.esr, (unsigned long long)r.far, (unsigned long long)r.pc,
+        r.brks, (unsigned long long)r.bpc, gts8_exit_desc[i]);
+  }
+  char server[560] = {};
+  n = 0;
+  for (uint32_t k = native_adreno_server_line_count > 8 ? native_adreno_server_line_count - 8 : 0; k < native_adreno_server_line_count; ++k)
+    if (n < sizeof server - 70) n += snprintf(server + n, sizeof server - n, "%.63s / ", native_adreno_server_lines[k & 7]);
+  auto &d = native_adreno_metal_diag;
+  static char cpu[700];
+  gts8_peek_cpu(cpu, sizeof cpu);
+  panic("gts8 gpu report %us: D calls %u | SW v%u re%u | SUB %u | FW c%u to%u f%x had%x | BB %.60s | CPU %s", gReportSeconds, d.calls,
+        native_legacy_swapstat[0], native_legacy_swapstat[11], native_adreno_submit_ibs[0], native_adreno_fence_wait[0], native_adreno_fence_wait[1],
+        native_adreno_fence_wait[2], native_adreno_fence_wait[3], server, cpu);
 }
 }  // namespace
 
@@ -447,16 +607,16 @@ extern "C" void gts8_gpu_probe(unsigned mode) {
     PE_parse_boot_argn("gts8-gpu-stop", &stop, sizeof(stop));
     if (stop == 1) panic("gts8 gpu stop1: step %u cx %08x smmu clk %08x gmu clk %08x", step, cx, smmuv, cxgmu);
     volatile uint8_t *smmuWin = mapDev(kSmmu, 0x40000, keep[0], kIOMapInhibitCache);
+    // Every route of the GPU SMMU carries mask 0x400 (the X700 DT's iommus <... SID 0x400> for the GMU and the GPU): the GMU also
+    // issues 0x405, and an unmatched stream resets the board the moment the CM3 starts. The kit writes and verifies routes with it.
+    ArmSmmu4KSmrMask = 0x400;
     if (smmuWin) ctxStatus = NativeAdrenoGmuContextBringup(smmuWin, 0x40000, 1, 1, 2, 5, nullptr, &ctx);
     // The X700's gmu node is iommus = <&kgsl_smmu 0x05 0x400>: stream 5 with mask 0x400, so the GMU also issues 0x405. An
     // unmatched stream is a global fault (sCR0 USFCFG=1), and the board resets the moment the CM3 starts. Widen the
     // stream-match entry the context bring-up wrote (slot 2: VALID | MASK 0x400 << 16 | ID 5).
     if (!ctxStatus) {
       volatile uint32_t *smr = reinterpret_cast<volatile uint32_t *>(smmuWin + 0x800 + 4 * 2);
-      smrBefore = *smr;
-      *smr = 0x80000000u | (0x400u << 16) | 5u;
-      __asm__ volatile("dsb sy" ::: "memory");
-      smrAfter = *smr;
+      smrBefore = smrAfter = *smr;   // written by the kit with ArmSmmu4KSmrMask (0x84000005)
     }
     NativeAdrenoGmuPayload pay[5] = {};
     if (!ctxStatus) payStatus = NativeAdrenoGmuContextPayloads(pay);
@@ -557,10 +717,7 @@ extern "C" void gts8_gpu_probe(unsigned mode) {
               gpuCtx = NativeAdrenoGpuContextBringup(smmuWin, 0x40000, 0, 2, 0, 0, 1, 1, nullptr, &gq);
               if (!gpuCtx) {
                 volatile uint32_t *smr = reinterpret_cast<volatile uint32_t *>(smmuWin + 0x800);
-                smr[0] = 0x80000000u | (0x400u << 16) | 0u;
-                smr[1] = 0x80000000u | (0x400u << 16) | 1u;
-                __asm__ volatile("dsb sy" ::: "memory");
-                cp[8] = smr[0]; cp[9] = smr[1];
+                cp[8] = smr[0]; cp[9] = smr[1];   // with ArmSmmu4KSmrMask: 0x84000000 / 0x84000001
               }
               bool go = !gpuCtx && !NativeAdrenoGpuContextBuffers(gBuf);
               for (unsigned i = 0; go && i < GpuBufferCount; ++i) {
@@ -630,7 +787,13 @@ extern "C" void gts8_gpu_probe(unsigned mode) {
       dev.io.read32(dev.io.cookie, ShengGmuRscc, 0x101 * 4, &after[2]);
     }
   }
-  if (mode == 10 && gPub[3] == 5) return;   // published: let the boot go on
+  if (mode == 10 && gPub[3] == 5) {   // published: let the boot go on
+    if (PE_parse_boot_argn("gts8-gpu-report", &gReportSeconds, sizeof(gReportSeconds)) && gReportSeconds) {
+      thread_t th;
+      if (kernel_thread_start(gpuReportThread, nullptr, &th) == KERN_SUCCESS) thread_deallocate(th);
+    }
+    return;
+  }
   if (mode >= 8) {
     panic("gts8 gpu m%u: ZAP %d | IRQ attach %x rb %x count %u>%u nop %u seen %x masked %u | PUB submit %x timer %x publish %x "
           "metal %u/%x ias %u oas %u", mode, gZap[0], gIrq[0], gIrq[1], gIrq[2], gIrq[3], gIrq[4], gIrq[5], gIrqMasked, gPub[0],

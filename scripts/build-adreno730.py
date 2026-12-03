@@ -12,6 +12,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 c_recipe = json.loads((ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/bsd_init.o.json').read_text().strip().rstrip(','))
+osfmk_recipe = json.loads((ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT/thread.o.json').read_text().strip().rstrip(','))
 cxx_recipe = json.loads((ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json').read_text().strip().rstrip(','))
 out = ROOT / 'build/adreno740'
 out.mkdir(parents=True, exist_ok=True)
@@ -35,7 +36,9 @@ fw_c.write_text('/* Generated from the tablet\'s gmu_gen70000.bin and a730_sqe.f
                 '#include <stdint.h>\n' + array('gts8_gmu_firmware', gmu_image.read_bytes()) + array('gts8_sqe_firmware', sqe_image.read_bytes())
                 + array('gts8_zap_firmware', (firmware_dir / 'a730_zap.elf').read_bytes()))
 
-sources = sorted(KITS.joinpath('ArmSmmu4K').glob('ArmSmmu4K*.c'))
+# ArmSmmu4K: the board's copy (package/ArmSmmu4K) with the SM8450 stream-match mask (ArmSmmu4KSmrMask).
+SMMU = BOARD / 'ArmSmmu4K'
+sources = sorted(SMMU.glob('ArmSmmu4K*.c'))
 sources += [KITS / 'AdrenoFirmware' / (n + '.c') for n in ('AdrenoFirmware', 'AdrenoHfi', 'AdrenoHfiStartup', 'AdrenoHfiVotes')]
 sources += [ADRENO / (n + '.cpp') for n in ('NativeAdrenoGmuContext', 'NativeAdrenoGmuMemory', 'NativeAdrenoMemory', 'NativeAdrenoPool', 'NativeAdrenoCpu',
                                             'NativeAdrenoVm', 'NativeAdrenoSmmuContext', 'NativeAdrenoSmmuMemory',
@@ -43,14 +46,14 @@ sources += [ADRENO / (n + '.cpp') for n in ('NativeAdrenoGmuContext', 'NativeAdr
                                             'NativeAdrenoSubmit', 'NativeAdrenoTimer', 'NativeAdrenoUserClient', 'NativeAdrenoPublish',
                                             'NativeAdrenoIrq')]
 sources += [KITS / 'AdrenoPM4' / 'AdrenoPM4.c']
-sources += [ADRENO / 'Gts8Gmu.c', ADRENO / 'ShengGmuCommandDb.c', ADRENO / 'Gts8GmuVotes.c', BOARD / 'Gts8GpuProbe.cpp', fw_c]
+sources += [ADRENO / 'Gts8ThreadPeek.c', ADRENO / 'Gts8Gmu.c', ADRENO / 'ShengGmuCommandDb.c', ADRENO / 'Gts8GmuVotes.c', BOARD / 'Gts8GpuProbe.cpp', fw_c]
 missing = [str(s) for s in sources if not s.is_file()]
 if missing:
     sys.exit('missing sources: ' + ', '.join(missing))
 
 objects = []
 for source in sources:
-    recipe = c_recipe if source.suffix == '.c' else cxx_recipe
+    recipe = osfmk_recipe if source.name == 'Gts8ThreadPeek.c' else c_recipe if source.suffix == '.c' else cxx_recipe
     obj = out / (source.stem + ('.kit.o' if source.suffix == '.c' else '.o'))
     command, i = [], 0
     args = recipe['arguments']
@@ -68,7 +71,7 @@ for source in sources:
         elif not value.startswith('-W') and value not in ('-MD', '-MP'):
             command.append(value)
         i += 1
-    command += ['-I', str(KITS / 'ArmSmmu4K'), '-I', str(KITS / 'AdrenoFirmware'), '-I', str(KITS / 'AdrenoPM4'), '-I', str(ADRENO), '-I', str(BOARD),
+    command += ['-I', str(SMMU), '-I', str(KITS / 'AdrenoFirmware'), '-I', str(KITS / 'AdrenoPM4'), '-I', str(ADRENO), '-I', str(BOARD),
                 '-I', str(ROOT / '.cache/xnu-work/osfmk'),
                 '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-incompatible-sysroot', '-Wno-c99-designator',
                 '-Wno-missing-field-initializers', '-Wno-missing-designated-field-initializers', '-Wno-reorder-init-list',
@@ -125,7 +128,7 @@ subprocess.run(['llvm-ar', 'rcs', str(archive), str(late), str(bind_obj)], check
 nm = subprocess.run(['xcrun', 'nm', '-gP', archive], capture_output=True, text=True, check=True).stdout.splitlines()
 defined = {f.split()[0] for f in nm if len(f.split()) > 1 and f.split()[1] in 'TSDBC'}
 undefined = {f.split()[0] for f in nm if len(f.split()) > 1 and f.split()[1] == 'U'}
-gaps = sorted(s for s in undefined - defined if re.search(r'NativeAdreno|native_adreno|ArmSmmu4K|AdrenoHfi|AdrenoFirmware|ShengGmu|gts8_', s) and 'native_gop' not in s)
+gaps = sorted(s for s in undefined - defined if re.search(r'NativeAdreno|native_adreno|ArmSmmu4K|AdrenoHfi|AdrenoFirmware|ShengGmu|gts8_', s) and 'native_gop' not in s and s not in ('_gts8_deaths', '_gts8_exit_desc', '_gts8_panic_imem', '_gts8_panic_seconds'))
 if gaps:
     sys.exit('symbols used but not built here: ' + ', '.join(gaps))
 for need in ('_gts8_gpu_probe', '_NativeAdrenoGmuContextBringup', '_ShengGmuLoadAndStartHfi', '_gts8_gmu_firmware'):

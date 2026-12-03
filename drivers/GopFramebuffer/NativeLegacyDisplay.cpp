@@ -380,7 +380,10 @@ static inline bool nativeBgra(uint32_t format,uint32_t planes) {
 // 64-bit RGBA half float ('RGhA', one plane): iPadOS 27's render server picks it for this panel's framebuffer once a Metal device renders
 // (every Metal frame was refused while only BGRA was taken). The copy converts it to the scanout's BGRA (convertHalfRows below).
 static inline bool nativeHalf(uint32_t format,uint32_t planes) {return format==0x52476841 && !planes;}
-static inline bool nativeScanoutFormat(uint32_t format,uint32_t planes) {return nativeBgra(format,planes) || nativeHalf(format,planes);}
+// gts8: 32-bit BGR10_XR ('w30r', one plane), the render server's framebuffer on iPadOS 17 once a Metal device renders (QuartzCore's deep
+// framebuffer): blue, green and red in 10-bit fields from the lowest, value (code - 384) / 510. The copy converts it to BGRA (convertXrRows).
+static inline bool nativeXr(uint32_t format,uint32_t planes) {return format==0x77333072 && !planes;}
+static inline bool nativeScanoutFormat(uint32_t format,uint32_t planes) {return nativeBgra(format,planes) || nativeHalf(format,planes) || nativeXr(format,planes);}
 // One byte per positive half bit pattern (32768); negative values and NaNs give 0, values of 1.0 and above 255.
 static uint8_t *halfTable() {
     static uint8_t *table;
@@ -411,6 +414,26 @@ static bool convertHalfRows(volatile void *dst,uint64_t dstLength,uint64_t dstSt
             const uint32_t r=uint32_t(p)&0xffff,g=uint32_t(p>>16)&0xffff,b=uint32_t(p>>32)&0xffff;
             const uint32_t rv=(r&0x8000)?0:table[r],gv=(g&0x8000)?0:table[g],bv=(b&0x8000)?0:table[b];
             out[x]=0xff000000u|(rv<<16)|(gv<<8)|bv;
+        }
+    }
+    return true;
+}
+static bool convertXrRows(volatile void *dst,uint64_t dstLength,uint64_t dstStride,const void *src,uint64_t srcLength,uint64_t srcStride,
+                          uint32_t width,uint32_t height) {
+    if(dstStride<uint64_t(width)*4 || srcStride<uint64_t(width)*4 || !height ||
+       dstStride*(height-1)+uint64_t(width)*4>dstLength || srcStride*(height-1)+uint64_t(width)*4>srcLength)return false;
+    static uint8_t table[1024];
+    static bool made;
+    if(!made) {
+        for(unsigned c=0;c<1024;++c)table[c]=uint8_t(c<=384?0:c>=894?255:((c-384)*255+255)/510);
+        made=true;
+    }
+    for(uint32_t y=0;y<height;++y) {
+        const uint32_t *in=reinterpret_cast<const uint32_t *>(static_cast<const uint8_t *>(src)+srcStride*y);
+        volatile uint32_t *out=reinterpret_cast<volatile uint32_t *>(static_cast<volatile uint8_t *>(dst)+dstStride*y);
+        for(uint32_t x=0;x<width;++x) {
+            const uint32_t p=in[x];
+            out[x]=0xff000000u|(uint32_t(table[(p>>20)&0x3ff])<<16)|(uint32_t(table[(p>>10)&0x3ff])<<8)|table[p&0x3ff];
         }
     }
     return true;
@@ -1582,8 +1605,9 @@ public:
         }
         noteSurface(surface,memory);
         const uint32_t format=native_legacy_surface_format(surface),planes=native_legacy_surface_planes(surface);
-        const bool half=nativeHalf(format,planes);
-        if(half) {
+        const bool xr=nativeXr(format,planes);
+        const bool half=nativeHalf(format,planes) || xr;
+        if(half && !xr) {
             // Every 32nd half-float frame: the centre pixel's four raw components and the sample count, for the boot log. They tell
             // whether a compositor writes linear or encoded values (a mid grey is 0.214 linear and 0.5 encoded).
             static uint32_t tick;
@@ -1640,7 +1664,7 @@ public:
         directToBoot();
         noteScanTaken(request,&scanBlank);
         stat(7);note(7,-1,request);
-        if(!gpuBypass && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {
+        if(!gpuBypass && !xr && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {
             // The GPU writes the scanout memory behind the CPU's back: the differential copy's picture of it is stale from now on.
             native_legacy_swap_stage(1);countFormat(half?7:6);
             obsPath(half?3:2);
@@ -1665,7 +1689,7 @@ public:
         if(half) {
             if(!native_legacy_prepare_scanout()) {OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
             uint64_t copyStart;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyStart));
-            if(!convertHalfRows(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),bootMapping->getLength(),video.v_rowBytes,
+            if(!(xr ? convertXrRows : convertHalfRows)(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),bootMapping->getLength(),video.v_rowBytes,
                 reinterpret_cast<const void *>(source->getVirtualAddress()),source->getLength(),sourceStride,width,height)) {
                 OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
             }

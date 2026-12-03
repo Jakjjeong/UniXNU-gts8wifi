@@ -253,19 +253,43 @@ boot_progress_start(void)
 	    "monitor armed: idle 30s / total 120s");
 }
 
+/* What made a GPU client die (gts8 gpu report): per watched process, its exits (status, reason namespace/code), the last
+ * user abort that was not a plain translation/access/permission fault, and the last breakpoint (a trap in user code). */
+extern void proc_selfname(char *, int);
+struct gts8_death { char name[16]; uint32_t exits, aborts, brks; int status; uint32_t ns; uint64_t code; uint32_t esr; uint64_t far, pc, lr; uint32_t besr; uint64_t bpc, blr; };
+struct gts8_death gts8_deaths[3];
+char gts8_exit_desc[3][120];
+static struct gts8_death *gts8_death_slot(const char *name)
+{
+	static const char *const watched[3] = {"backboardd", "mediaserverd", "SpringBoard"};
+	for (unsigned i = 0; i < 3; ++i) {
+		if (name && !strncmp(name, watched[i], 16)) {
+			if (!gts8_deaths[i].name[0]) strlcpy(gts8_deaths[i].name, watched[i], sizeof gts8_deaths[i].name);
+			return &gts8_deaths[i];
+		}
+	}
+	return NULL;
+}
+static uint64_t gts8_ss(void *statep, unsigned index) { return statep ? ((const uint64_t *)((const char *)statep + 8))[index] : 0; }
+
 void
 boot_progress_user_breakpoint(void *statep, unsigned esr)
 {
-	(void)statep;
-	(void)esr;
+	char who[20] = {};
+	proc_selfname(who, sizeof who);
+	struct gts8_death *d = gts8_death_slot(who);
+	if (d) { d->brks++; d->besr = esr; d->bpc = gts8_ss(statep, 32); d->blr = gts8_ss(statep, 30); }
 }
 
 void
 boot_progress_user_abort(void *statep, unsigned esr, uint64_t fault)
 {
-	(void)statep;
-	(void)esr;
-	(void)fault;
+	const unsigned fsc = esr & 0x3f;
+	if (fsc >= 0x04 && fsc <= 0x0f) return;   /* translation, access flag, permission: ordinary faults the VM resolves */
+	char who[20] = {};
+	proc_selfname(who, sizeof who);
+	struct gts8_death *d = gts8_death_slot(who);
+	if (d) { d->aborts++; d->esr = esr; d->far = fault; d->pc = gts8_ss(statep, 32); d->lr = gts8_ss(statep, 30); }
 }
 
 void
@@ -296,7 +320,9 @@ void
 boot_progress_exit(int pid, const char *name, int status, unsigned ns, uint64_t code)
 {
 	char row[BP_COLS];
+	struct gts8_death *d = gts8_death_slot(name);
 
+	if (d) { d->exits++; d->status = status; d->ns = ns; d->code = code; }
 	if (!enabled) {
 		return;
 	}
