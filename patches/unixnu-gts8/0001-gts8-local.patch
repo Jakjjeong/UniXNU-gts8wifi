@@ -258,7 +258,7 @@ index ca4dc4e..82d4a6b 100644
                      '-mgeneral-regs-only', '-fno-pic', '-mcmodel=tiny', '-Oz', f'-DVINFO={VINFO_VA:#x}UL',
                      *definitions, f'-I{font_dir}', '-c', source, '-o', obj], check=True)
 diff --git a/scripts/xnu-panic-screen.c b/scripts/xnu-panic-screen.c
-index 188a2c8..9682959 100644
+index 188a2c8..cec82c0 100644
 --- a/scripts/xnu-panic-screen.c
 +++ b/scripts/xnu-panic-screen.c
 @@ -38,7 +38,13 @@ struct ctx {
@@ -276,12 +276,14 @@ index 188a2c8..9682959 100644
  
  __attribute__((noreturn)) static void park (void)
  {
-@@ -273,12 +279,32 @@ __attribute__((noreturn, used, section(".text.b_main"))) void panic_screen_main
+@@ -273,12 +279,33 @@ __attribute__((noreturn, used, section(".text.b_main"))) void panic_screen_main
    /* Resolved from this candidate's symbols by the patcher, never fixed addresses.
     * Values are sampled at panic time and need not form an atomic VM snapshot. */
    (void)MAX_MEM;
+-  hex (&g, "\npages=", *(volatile const u32 *)PAGE_TOTAL);
 +#if !PANIC_IMEM
-   hex (&g, "\npages=", *(volatile const u32 *)PAGE_TOTAL);
++  /* The total page count is left out: the macOS 26C5035r kernel's padding is 7 bytes short of the screen with it. */
++  (void)PAGE_TOTAL;
    hex (&g, "\nfree=", *(volatile const u32 *)PAGE_FREE);
 +#endif   /* a board with the recovery restart needs the room: the padding is fixed */
    /* The raw argument slots are not dumped: the formatted message above already carries them (room for the PANIC_TEXT copy). */
