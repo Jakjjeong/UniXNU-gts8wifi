@@ -98,9 +98,10 @@ jobs:
           from unixnu.config import Context
           from unixnu.ipsw import Ipsw
           ctx = Context(parser().parse_args(['build', 'kernel', '-D', '../device', '--os', 'macos-27']))
-          print(Ipsw(ctx).disk_image('OS'))
+          print('OS-IMAGE=' + str(Ipsw(ctx).disk_image('OS')))
           PY
           )
+          os_image=$(printf '%s\n' "$os_image" | sed -n 's/^OS-IMAGE=//p' | tail -1)
           echo "OS image: $os_image"
           mkdir -p "$RUNNER_TEMP/seed"
           python3 -c 'import json, os; print(json.dumps({"name": "admin", "password": os.environ["UNIXNU_LAB_PASSWORD"], "real_name": "Admin"}))' \
