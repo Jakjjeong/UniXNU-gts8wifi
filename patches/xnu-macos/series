@@ -3,3 +3,5 @@
 timers-avoid-trapped-physical-timer.patch
 stack-shift.patch
 source-storage-runtime.patch
+# The 47-bit user VA (T0SZ_USER 17) of sheng zzzz-sheng-ipados27-bringup.patch: arm64e macOS processes map above the iOS 36-bit range.
+user-va-47bit.patch
