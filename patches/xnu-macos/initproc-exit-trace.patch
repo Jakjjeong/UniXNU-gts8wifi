@@ -1,12 +1,27 @@
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+index b5633e4..c2d9356 100644
 --- a/bsd/kern/kern_exit.c
 +++ b/bsd/kern/kern_exit.c
-@@ -2039,4 +2039,37 @@
+@@ -1997,3 +1997,4 @@ proc_handle_critical_exit(proc_t p, int rv)
+ 		} else if (initproc_spawned) {
+-			prefix_str = "initproc exited";
++			extern char gts8_initproc_trace[];
++			prefix_str = gts8_initproc_trace[0] ? gts8_initproc_trace : "initproc exited";
+ 		} else {
+@@ -2023,2 +2024,6 @@ proc_handle_critical_exit(proc_t p, int rv)
+ 
++/* gts8wifi bring-up: launchd's user call chain, shown in the initproc panic string. */
++extern char gts8_initproc_trace[400];
++char gts8_initproc_trace[400];
++
+ void
+@@ -2039,2 +2044,36 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
  
 +	if (p == initproc) {
 +		/*
-+		 * gts8wifi bring-up: where launchd stopped, printed before proc_handle_critical_exit panics: the exiting
-+		 * thread's user pc, lr and frame chain, and the shared cache's first mapping (its slide gives the unslid
-+		 * cache addresses). ARM_THREAD_STATE64 (flavor 6, 68 words): x0-x28, fp, lr, sp, pc, cpsr, flags.
++		 * gts8wifi bring-up: where launchd stopped, put in the initproc panic string: the exiting thread's user pc,
++		 * lr and frame chain, and the shared cache's first mapping (its slide gives the unslid cache addresses).
++		 * ARM_THREAD_STATE64 (flavor 6, 68 words): x0-x28, fp, lr, sp, pc, cpsr, flags.
 +		 */
 +		extern kern_return_t thread_getstatus(thread_t, int, thread_state_t, mach_msg_type_number_t *);
 +		extern struct vm_shared_region *vm_shared_region_get(task_t);
@@ -22,19 +37,18 @@
 +		}
 +		kern_return_t gts8_kr = thread_getstatus(current_thread(), 6, (thread_state_t)gts8_st, &gts8_count);
 +		uint64_t gts8_fp = gts8_st[29];
-+		printf("gts8 initproc exit rv=0x%x kr=%d sc=0x%llx pc=0x%llx lr=0x%llx frames:", rv, gts8_kr,
-+		    (unsigned long long)gts8_start, (unsigned long long)(gts8_st[32] & 0x00007fffffffffffULL),
-+		    (unsigned long long)(gts8_st[30] & 0x00007fffffffffffULL));
-+		for (int i = 0; i < 16 && gts8_fp && !(gts8_fp & 7); ++i) {
++		size_t gts8_n = (size_t)snprintf(gts8_initproc_trace, sizeof(gts8_initproc_trace),
++		    "initproc exited kr=%d sc=%llx pc=%llx lr=%llx f:", gts8_kr, (unsigned long long)gts8_start,
++		    (unsigned long long)(gts8_st[32] & 0x00007fffffffffffULL), (unsigned long long)(gts8_st[30] & 0x00007fffffffffffULL));
++		for (int i = 0; i < 16 && gts8_fp && !(gts8_fp & 7) && gts8_n < sizeof(gts8_initproc_trace) - 16; ++i) {
 +			uint64_t gts8_frame[2] = {0, 0};
 +			if (copyin((user_addr_t)gts8_fp, gts8_frame, sizeof(gts8_frame)) || !gts8_frame[1]) break;
-+			printf(" 0x%llx", (unsigned long long)(gts8_frame[1] & 0x00007fffffffffffULL));
++			gts8_n += (size_t)snprintf(gts8_initproc_trace + gts8_n, sizeof(gts8_initproc_trace) - gts8_n, " %llx",
++			    (unsigned long long)(gts8_frame[1] & 0x00007fffffffffffULL));
 +			if (gts8_frame[0] <= gts8_fp) break;
 +			gts8_fp = gts8_frame[0];
 +		}
-+		printf("\n");
++		printf("gts8 %s\n", gts8_initproc_trace);
 +	}
 +
  	if (p->p_crash_behavior != 0 || p == initproc) {
- 		proc_handle_critical_exit(p, rv);
- 	}
