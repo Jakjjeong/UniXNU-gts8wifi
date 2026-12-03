@@ -156,7 +156,7 @@ archives = ["build-corecrypto-14.py", "build-corecrypto-14.py --namespace", "com
 size_mib = 192
 # vc-text=1: the kernel console as text on the boot framebuffer (macOS series). smp=1 cpus=4: the four A510 cores only
 # (no frequency or thermal control); armcpu-spi-ipi/self-ipi reset this board.
-kernel_args = ["debug=0x14e", "kt_fixed_zones=120", "-no_slto_panic", "vc-text=1", "smp=1", "cpus=4", "armcpu-diagnostics=1"]
+kernel_args = ["debug=0x14e", "kt_fixed_zones=120", "-no_slto_panic", "use_contiguous_hint=0", "vc-text=1", "smp=1", "cpus=4", "armcpu-diagnostics=1"]
 
 [os_overrides."macos-27.3-26C5035r".payload.adt]
 # T6050, the chip of Mac17,11 (the profile's identity).
