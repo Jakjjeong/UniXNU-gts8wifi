@@ -5,7 +5,7 @@
 #if defined(NATIVE_VERIFIED_BLOCK)
 #undef NATIVE_VERIFIED_BLOCK
 #endif
-#define NATIVE_VERIFIED_BLOCK 0
+#define NATIVE_VERIFIED_BLOCK 1   /* gts8wifi: owner-signed policies exist (macOS 26C5035r windows) */
 
 #include <IOKit/IOService.h>
 #include <IOKit/IODeviceTreeSupport.h>
@@ -26,7 +26,7 @@ NativeVerifiedBlockPolicy verified_root_policies[16];
 uint64_t verified_root_policy_count;
 }
 
-#if 1   /* gts8wifi: always (the cupid guard on NATIVE_VERIFIED_BLOCK compiled the loader out: a 12-byte "return true") */
+#if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
 static uint64_t read64(const uint8_t *p)
 {
     uint64_t n = 0;
@@ -37,7 +37,8 @@ static uint64_t read64(const uint8_t *p)
 
 extern "C" bool native_source_root_policies_load(void)
 {
-#if 0   /* gts8wifi: the policy handoff is always loaded (cupid returned true here before its headers existed) */
+#if !defined(NATIVE_VERIFIED_BLOCK) || !NATIVE_VERIFIED_BLOCK
+    /* Cupid bring-up: the owner-signed cupid policy headers are not built yet. */
     return true;
 #else
     if (verified_root_policy_count) return true;

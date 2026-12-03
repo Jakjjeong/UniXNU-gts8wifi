@@ -10,7 +10,7 @@
 #if defined(NATIVE_VERIFIED_BLOCK)
 #undef NATIVE_VERIFIED_BLOCK
 #endif
-#define NATIVE_VERIFIED_BLOCK 0
+#define NATIVE_VERIFIED_BLOCK 1   /* gts8wifi: owner-signed policies exist (macOS 26C5035r windows) */
 
 #include <IOKit/IOService.h>
 #include <IOKit/IOBSD.h>
