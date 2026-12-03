@@ -21,7 +21,7 @@ extern "C" IOReturn unixnu_armcpu_spi_mask_refuse(uint32_t, bool)
 {
     return kIOReturnUnsupported;
 }
-extern "C" bool ml_static_mfree_prepare(vm_offset_t, vm_size_t)
+extern "C" __attribute__((weak)) bool ml_static_mfree_prepare(vm_offset_t, vm_size_t)   // macOS: the profile defines it
 {
     return false;
 }
