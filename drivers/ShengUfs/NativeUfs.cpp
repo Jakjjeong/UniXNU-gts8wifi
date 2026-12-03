@@ -2245,8 +2245,19 @@ bool NativeUfsBlock::configureCachedTable (const uint8_t *manifest, uint64_t has
   return true;
 }
 
+extern "C" bool native_source_root_policies_load (void) __attribute__((weak_import));
+
 bool NativeUfsBlock::configureVerification ()
 {
+  // gts8wifi macOS: the UFS root can be prepared before the source storage start has loaded the policy handoff
+  // (/chosen/memory-map/RootPolicies); load it here first. Idempotent: the loader returns at once once loaded.
+  if (!verified_root_policy_count && &native_source_root_policies_load) {
+    gRootDiagnostic.stage = "policy handoff load";
+    if (!native_source_root_policies_load ()) {
+      gRootDiagnostic.stage = "policy handoff or authentication failed";
+      return false;
+    }
+  }
   gRootDiagnostic.stage = "policy selection";
   gRootDiagnostic.windowBytes = bytes;
   gRootDiagnostic.policyCount = verified_root_policy_count;
