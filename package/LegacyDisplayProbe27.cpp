@@ -633,7 +633,14 @@ extern "C" void gts8_gpu_probe(unsigned mode);
 extern "C" void gts8_gpu_firmware_preload(void);
 extern "C" volatile uint32_t armcpu_smp_running;   // ArmCpu.cpp
 static unsigned gts8GpuMode;
+extern "C" struct vnode *rootvnode;
+extern "C" volatile uint32_t gts8_gpu_wait_root_ms;
+volatile uint32_t gts8_gpu_wait_root_ms;
 static void gts8GpuThread(void *, wait_result_t) {
+    // gts8wifi macOS v28: started here in bsd_autoconf, the GPU bring-up overlapped the root media's publication and the root wait
+    // timed out (Waiting on IOMedia ...). Start it once the root is mounted (at most 120 s), then 2 s later.
+    for (unsigned i = 0; i < 1200 && !rootvnode; ++i) { IOSleep(100); gts8_gpu_wait_root_ms = (i + 1) * 100; }
+    IOSleep(2000);
     // As on iPadOS (Gts8TouchProbe.cpp): with smp=1 the GMU cold start timed out while the secondary cores were still coming up;
     // wait for them (cpus-1, ArmCpu's count), at most 3 s.
     unsigned smp = 0;
