@@ -5,8 +5,8 @@
 // threadgroup and threadgroup memory for a kernel); and every texture made, by where (device, automatic heap, placement heap). The render
 // server sends it as the first rows of its telemetry table (the kernel's gts8-metal: row lines), the busiest entries first after the
 // rescued ones.
-// gpu-census-skip=<text> (NATIVE_METAL_CENSUS_SKIP): draws of a pipeline whose fragment (or vertex) function name holds <text> are left
-// out, so one run shows which pipeline puts a block on the screen.
+// gpu-census-skip=<text> (NATIVE_METAL_CENSUS_SKIP): draws of a pipeline whose fragment (or vertex) function name holds <text>, and
+// dispatches of a kernel whose name holds it, are left out, so one run shows which pipeline puts a block on the screen.
 // gpu-poison=N (NATIVE_METAL_POISON), each new texture filled once it is made:
 //   1  magenta into textures of the device and of automatic heaps (the runtime zeroes the device's; a heap's start as its memory was);
 //   2  zero (transparent black) into automatic heaps' textures alone: Metal does not zero them; the candidate fix if 1 shows magenta;
@@ -65,8 +65,9 @@ static void censusRender(const void *handle,MTLRenderPipelineDescriptor *d,uint3
 }
 static void censusCompute(const void *handle,NSString *name,uint32_t width) {
  gGcCompute++;
+ const uint32_t flags=(censusSkip() && name && strstr(name.UTF8String?:"",censusSkip()))?kGcSkip:0;
  std::lock_guard<std::mutex> lock(gGcLock);
- const unsigned at=censusEntry('K',name,0,0,0,width);
+ const unsigned at=censusEntry('K',name,0,0,flags,width);
  gGc[at].pipelines++;
  gGcByHandle[handle]=at;
 }
@@ -89,12 +90,15 @@ static bool censusDraw() {
  if(e.flags&kGcSkip){gGcSkipped++;return true;}
  return false;
 }
-static void censusDispatch(uint64_t threads) {
- if(tGcCompute<0)return;
+// A dispatch of the bound kernel (threads: its threadgroup's, 0 for an indirect one): true where gpu-census-skip= names it.
+static bool censusDispatch(uint64_t threads) {
+ if(tGcCompute<0)return false;
  GcEntry &e=gGc[tGcCompute];
  e.work++;
  uint32_t seen=e.group.load();
  while(threads>seen && !e.group.compare_exchange_weak(seen,(uint32_t)threads)) {}
+ if(e.flags&kGcSkip){gGcSkipped++;return true;}
+ return false;
 }
 static void censusThreadgroupMemory(uint64_t length) {
  if(tGcCompute<0)return;
@@ -184,7 +188,7 @@ static void censusTable(const std::function<void(const char *)> &emit) {
  for(unsigned i=0;i<count && i<44;i++) {
   const GcEntry &e=gGc[order[i]];
   if(e.kind=='K')
-   snprintf(text,sizeof text,"GK %.40s w%u tg%u tm%u d%llu b%llu p%llu",e.name,e.width,e.group.load(),e.memory.load(),
+   snprintf(text,sizeof text,"GK %.40s%s w%u tg%u tm%u d%llu b%llu p%llu",e.name,(e.flags&kGcSkip)?" S":"",e.width,e.group.load(),e.memory.load(),
             (unsigned long long)e.work.load(),(unsigned long long)e.binds.load(),(unsigned long long)e.pipelines.load());
   else {
    char flags[8]={};unsigned n=0;

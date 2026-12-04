@@ -10,7 +10,8 @@ recorded after UniXNU's own translator patches; the glass-noise instrumentation 
 (every pipeline by function, format and rescue, its binds and draws, as the render server's first telemetry rows), gpu-census-skip=<text>
 (that pipeline's draws left out), gpu-poison=N (new textures filled: 1 magenta, 2 zero into automatic heaps' textures, 3 magenta into
 those alone), m2v-safe=1 (every runtime optimisation with a kill switch off) and tu-linear=N (Turnip's colour images linear instead of tiled,
-turnip-gts8-linear-switch.patch)."""
+turnip-gts8-linear-switch.patch); m2v-emu-simd=1 (metal2vulkan's emulated 32-lane simdgroups for every kernel, 0016-*.patch beside
+this script)."""
 import shutil
 import sys
 from pathlib import Path
@@ -93,7 +94,9 @@ replace(frontend, old, old + " if(censusOn())censusBind(((NBComputePipeline *)st
 old = "- (BOOL)skipDraw {\n"
 replace(frontend, old, old + " if(censusOn() && censusDraw())return YES;\n")
 old = "- (void)dispatch:(MTLSize)size group:(MTLSize)group threads:(bool)threads {\n"
-replace(frontend, old, old + " if(censusOn())censusDispatch((uint64_t)group.width*group.height*group.depth);\n")
+replace(frontend, old, old + " if(censusOn() && censusDispatch((uint64_t)group.width*group.height*group.depth))return;\n")
+old = " [self.commandBuffer own:buffer];\n gDispatches++;self.commandBuffer->encodedWork.dispatches++;"
+replace(frontend, old, " [self.commandBuffer own:buffer];\n if(censusOn() && censusDispatch(0))return;\n" + old[len(" [self.commandBuffer own:buffer];\n"):])
 old = "- (void)setThreadgroupMemoryLength:(NSUInteger)n atIndex:(NSUInteger)i {\n"
 replace(frontend, old, old + " if(censusOn())censusThreadgroupMemory(n);\n")
 old = " if(isPvrtc(d.pixelFormat))texture.pvrtc=(uint32_t)d.pixelFormat;\n return (id<MTLTexture>)texture;"
@@ -119,6 +122,8 @@ replace(plugin, old, old + (
     "        {char v[48] = {}; if (bootArgValue(\"gpu-census-skip=\", v, sizeof v) && v[0]) setenv(\"NATIVE_METAL_CENSUS_SKIP\", v, 1); else unsetenv(\"NATIVE_METAL_CENSUS_SKIP\");}\n"
     "        {char v[16] = {}; if (bootArgValue(\"gpu-poison=\", v, sizeof v) && v[0]) setenv(\"NATIVE_METAL_POISON\", v, 1); else unsetenv(\"NATIVE_METAL_POISON\");}\n"
     "        {char v[16] = {}; if (bootArgValue(\"tu-linear=\", v, sizeof v) && v[0]) setenv(\"TU_GTS8_LINEAR\", v, 1); else unsetenv(\"TU_GTS8_LINEAR\");}\n"
+    "        // m2v-emu-simd=1: every kernel with SIMD-group operations runs metal2vulkan's emulated simdgroups (0016-*.patch).\n"
+    "        if (bootArgSet(\"m2v-emu-simd=1\")) setenv(\"METAL2VULKAN_FORCE_EMULATED_SIMD\", \"1\", 1); else unsetenv(\"METAL2VULKAN_FORCE_EMULATED_SIMD\");\n"
     "        // gts8 m2v-safe=1: every runtime optimisation with a kill switch off at once (pass fusion, in-pass feedback barriers, dynamic\n"
     "        // feedback loops, state dedup, DONT_CARE stores, Over upload/readback skips, inline encoding, lazy staging, reserve trim, the\n"
     "        // profiled autotuner); a change with it is then bisected with the single switches.\n"
@@ -133,8 +138,10 @@ old = '        if (getenv("SHENG_DIAG")) {\n            pthread_t telemetry;'
 replace(plugin, old, old.replace('getenv("SHENG_DIAG")', 'getenv("SHENG_DIAG") || getenv("NATIVE_METAL_CENSUS")'))
 
 old = "    '0014-runtime-m65-compact-descriptor-pool-and-slabs.patch',\n"
-replace('scripts/build-adreno-metal-bridge.py', old, old + "    '0015-gts8-extended-range-color-fetch.patch',\n")
-shutil.copy(here / '0015-gts8-extended-range-color-fetch.patch', root / 'drivers/AdrenoMetal/bridge/patches/')
+replace('scripts/build-adreno-metal-bridge.py', old, old + "    '0015-gts8-extended-range-color-fetch.patch',\n"
+        "    '0016-gts8-force-emulated-simdgroups.patch',\n")
+for name in ('0015-gts8-extended-range-color-fetch.patch', '0016-gts8-force-emulated-simdgroups.patch'):
+    shutil.copy(here / name, root / 'drivers/AdrenoMetal/bridge/patches/')
 
 # gts8-rotate (NativeLegacyDisplay.cpp, the kernel side): the display the OS sees is the panel turned a quarter; an offered BGRA frame
 # carries the rotation in bits 8-9 of its format (1: frame (x, y) to panel column H-1-y of panel row x; 3: to panel column y of panel row

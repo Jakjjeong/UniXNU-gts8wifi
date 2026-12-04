@@ -1,0 +1,37 @@
+diff --git a/crates/metal2vulkan-runtime/src/encoder.rs b/crates/metal2vulkan-runtime/src/encoder.rs
+index 05ac717..b12476e 100644
+--- a/crates/metal2vulkan-runtime/src/encoder.rs
++++ b/crates/metal2vulkan-runtime/src/encoder.rs
+@@ -1513,6 +1513,19 @@ pub(crate) fn decide(
+         _ => &compiled.whole,
+     };
+     match short(kernel) {
++        // gts8 (METAL2VULKAN_FORCE_EMULATED_SIMD=1, boot argument m2v-emu-simd=1): every dispatch of whole SIMD groups runs the
++        // emulated-simdgroups variant where the kernel has one (simdgroup k the linear threads [32k, 32k + 32), its exchanges
++        // through workgroup memory), in place of the subgroup tiers (a 32-lane cluster of Adreno's 64- or 128-lane wave). A
++        // kernel without the variant runs its own module as before.
++        None if choice.module != Module::Partial && force_emulated_simdgroups() => {
++            match compiled.variant_kernel(Which::Emulated, |_| Error::Unsupported(Gap::PartialSimdgroups {
++                threads_per_threadgroup: size,
++                width: 32,
++            })) {
++                Ok(emulated) => Ok((choice, Module::Emulated, emulated)),
++                Err(_) => Ok((choice, choice.module, kernel)),
++            }
++        }
+         None => Ok((choice, choice.module, kernel)),
+         Some(width) if choice.module == Module::Partial => {
+             Err(partial_threadgroups(PartialThreadgroupsSite::SimdGroups {
+@@ -1532,6 +1545,12 @@ pub(crate) fn decide(
+     }
+ }
+ 
++/// gts8: `METAL2VULKAN_FORCE_EMULATED_SIMD=1` ([`decide`]).
++fn force_emulated_simdgroups() -> bool {
++    static FORCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *FORCE.get_or_init(|| std::env::var("METAL2VULKAN_FORCE_EMULATED_SIMD").is_ok_and(|v| v != "0"))
++}
++
+ /// What an encoder sets that sizes its dispatches' threadgroup memory: the threadgroup memory
+ /// lengths by index (`setThreadgroupMemoryLength:atIndex:`), and the imageblock size
+ /// (`setImageblockWidth:height:`).
