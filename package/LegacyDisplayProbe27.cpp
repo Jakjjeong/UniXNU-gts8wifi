@@ -536,6 +536,7 @@ extern volatile unsigned int boot_log_state __attribute__((weak_import));
 extern volatile unsigned int boot_log_rounds __attribute__((weak_import));
 extern const char *volatile boot_log_open_refusal __attribute__((weak_import));
 void gts8_log_start(void);
+extern void gts8_sample_process(const char *) __attribute__((weak_import));
 }
 namespace {
 struct Gts8MsgBuf { int magic, size, bufx, bufr; char *bufc; };
@@ -606,6 +607,10 @@ void gts8LogThread(void *, wait_result_t)
                    native_legacy_presented_generation, native_legacy_retired_frames, native_legacy_prepare_calls,
                    native_legacy_prepare_reason, native_legacy_prepare_failures, native_legacy_frame_count,
                    (unsigned long long)native_legacy_copy_n, native_legacy_vsync_count);
+            if (gts8_sample_process) {
+                gts8_sample_process("WindowServer");
+                gts8_sample_process("loginwindow");
+            }
         }
         IOSleep(2000);
     }

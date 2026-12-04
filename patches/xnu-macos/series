@@ -9,3 +9,5 @@ user-va-47bit.patch
 initproc-exit-trace.patch
 # Darwin 26 userland reads security.mac.lockdown_mode_state_public (os_lockdown_mode_enabled aborts launchd without it).
 lockdown-mode-state-public.patch
+# Bring-up: the user pc/lr of a named process's threads for the boot log (gts8_sample_process).
+gts8-proc-sample.patch

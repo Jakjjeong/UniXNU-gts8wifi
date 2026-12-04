@@ -1,0 +1,61 @@
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+index c2d9356..4f2e680 100644
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -2027,4 +2027,56 @@ extern char gts8_initproc_trace[400];
+ char gts8_initproc_trace[400];
+ 
++/*
++ * gts8wifi bring-up: the user pc and lr of every thread of the processes with a given name, and the shared cache's first mapping,
++ * for the boot log (where a daemon such as WindowServer waits). Read without stopping the threads: a sample, not a snapshot.
++ */
++#include <mach/thread_status.h>
++extern struct arm_saved_state *get_user_regs(thread_t);
++extern void task_act_iterate_wth_args(task_t, void (*)(thread_t, void *), void *);
++extern struct vm_shared_region *vm_shared_region_get(task_t);
++extern void vm_shared_region_deallocate(struct vm_shared_region *);
++extern kern_return_t vm_shared_region_start_address(struct vm_shared_region *, mach_vm_offset_t *);
++void gts8_sample_process(const char *name);
++
++static void
++gts8_sample_thread(thread_t thread, void *arg)
++{
++	int *n = arg;
++	struct arm_saved_state *ss = get_user_regs(thread);
++	if (ss == NULL || *n >= 32) {
++		return;
++	}
++	printf(" %llx/%llx", (unsigned long long)(get_saved_state_pc(ss) & 0x00007fffffffffffULL),
++	    (unsigned long long)(get_saved_state_lr(ss) & 0x00007fffffffffffULL));
++	(*n)++;
++}
++
++void
++gts8_sample_process(const char *name)
++{
++	for (pid_t pid = 1; pid < 3000; pid++) {
++		proc_t p = proc_find(pid);
++		if (p == PROC_NULL) {
++			continue;
++		}
++		if (strncmp(proc_best_name(p), name, 32) == 0) {
++			task_t t = proc_task(p);
++			mach_vm_offset_t start = 0;
++			struct vm_shared_region *sr = t ? vm_shared_region_get(t) : NULL;
++			if (sr) {
++				(void)vm_shared_region_start_address(sr, &start);
++				vm_shared_region_deallocate(sr);
++			}
++			int n = 0;
++			printf("gts8-sample %s[%d] sc=%llx pc/lr:", name, pid, (unsigned long long)start);
++			if (t) {
++				task_act_iterate_wth_args(t, gts8_sample_thread, &n);
++			}
++			printf("\n");
++		}
++		proc_rele(p);
++	}
++}
++
+ void
+ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
