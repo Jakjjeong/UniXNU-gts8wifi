@@ -626,8 +626,11 @@ extern "C" void gts8_log_start(void)
     if (kernel_thread_start(gts8LogThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
 }
 void native_legacy_display_late_probe(void);
+// en0 (Gts8Ethernet.cpp, ethernet=1): the MAC TimeSync's clock identifier is made from; clocksyncd, and WindowServer behind it, wait for it.
+extern "C" void gts8_ethernet_probe(void);
 void native_legacy_display_late_probe(void) {
     gts8_log_start();
+    gts8_ethernet_probe();
     // gts8wifi: no board drivers start here. The key store (native_keystore_probe) is published by BootWatchdogPolicy.c on macOS;
     // touch, HID, buttons, CPU frequency, GPU, Wi-Fi, Bluetooth, USB and audio are not built for macOS yet.
     // gts8wifi: gts8-late-graphics=1 loads IOMobileGraphicsFamily and registers the display here, after the root media are published,

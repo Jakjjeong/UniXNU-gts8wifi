@@ -11,8 +11,9 @@ bound at its fileset address plus the collection slide; no original instruction 
   drivers/GopFramebuffer/NativeGOPPresenter.cpp            the owned presenter
   package/LegacyDisplayProbe27.cpp                         the board half (hooks and the two entries), kits/<kit>/ in the tree
   build/native-legacy-display/LegacyDisplaySupport27.cpp   generated support (default surface, absent boot progress)
+  package/Gts8Ethernet.cpp                                 en0 (IOEthernetController, net-ether-26C5035r.json), ethernet=1
 
-sheng's HID, touch, keyboard, USB, Wi-Fi, Bluetooth, video, Ethernet, audio DSP, battery, backlight, GPU power and AES objects are
+sheng's HID, touch, keyboard, USB, Wi-Fi, Bluetooth, video, audio DSP, battery, backlight, GPU power and AES objects are
 not built. The key store (KeyStoreProbe.cpp, NativeKeyStoreEvents) stays in scripts/build-macos-stubs.py, whose KeyStoreProbe.cpp
 also defines boot_progress_ext. The iPadOS 17 build keeps scripts/build-gop-legacy-display.py and package/LegacyDisplayProbe.cpp.
 """
@@ -381,14 +382,131 @@ gop = ROOT / 'build/native-gop-presenter'
 gop_late = gop / 'NativeGOPPresenter.late.o'
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_NativeGOPPresenter.cpp',
      gop / 'NativeGOPPresenter.o', gop_late])
+def object_symbols(data):
+    commands = macho(data)['commands']
+    st = next(p for c, p, _ in commands if c == 2)
+    sy, count, strings, _ = struct.unpack_from('<4I', data, st + 8)
+    found = []
+    for i in range(count):
+        ix, kind, _, _, va = struct.unpack_from('<IBBHQ', data, sy + i * 16)
+        found.append((data[strings + ix:data.index(b'\0', strings + ix)].decode(), va, kind))
+    return found
+
+
+def object_vtable(data, found, name, count):
+    """[(symbol, signed word)] of the first count entries of vtable name (authenticated pointer relocations)."""
+    va = next(v for n, v, _ in found if n == name)
+    entries = {}
+    for segment in macho(data)['segments']:
+        for sec in segment['sections']:
+            if sec['va'] <= va < sec['va'] + sec['size']:
+                ro, rc = struct.unpack_from('<2I', data, sec['command_offset'] + 56)
+                for i in range(rc):
+                    offset, bits = struct.unpack_from('<2I', data, ro + i * 8)
+                    if bits >> 27 & 1 and bits >> 25 & 3 == 3 and bits >> 28 == 11:
+                        entries[sec['va'] + offset] = (found[bits & 0xffffff][0],
+                                                       struct.unpack_from('<Q', data, sec['fileoff'] + offset)[0])
+    return [entries.get(va + 16 + i * 8) for i in range(count)]
+
+
+# en0 (sheng's ETH section): the board's Ethernet controller (Gts8Ethernet.cpp), an IOEthernetController of the original
+# IONetworkingFamily compiled with the macOS SDK's public family headers (after the kernel's own, so only IOKit/network comes from
+# there). Its vtable must be the collection's slot for slot (net-ether-<build>.json, copied from UniXNU-sheng): every entry signed
+# with the original diversity, every inherited entry bound to the original target, every family import bound to the collection's
+# symbol. It gives IOTimeSyncFamily the MAC that clocksyncd's clock identifier needs.
+ETH_OUT = OUT / 'ethernet'
+ETH_OUT.mkdir(parents=True, exist_ok=True)
+eth_abi_path = Path(__file__).resolve().with_name(f'net-ether-{BUILD}.json')
+eth_abi = json.loads(eth_abi_path.read_text())
+require(eth_abi['kernelcache_sha256'] == abi['kernelcache_sha256'], 'Ethernet fixture of the same collection')
+eth_sources = sorted(ROOT.glob('kits/*/Gts8Ethernet.cpp'))
+require(len(eth_sources) == 1, f'Expected one device package with Gts8Ethernet.cpp, found {eth_sources}')
+eth_source = eth_sources[0]
+macsdk = run(['xcrun', '--sdk', 'macosx', '--show-sdk-path'], text=True).strip()
+# The SDK declares IONetworkController's reserved slots 2-5 unused; the shipped family uses them (outputStart,
+# setInputPacketPollingEnable, pollInputPackets, networkInterfaceNotification). Apple's published IONetworkingFamily headers
+# declare them under __PRIVATE_SPI__, so those headers, as IOKit/network, come first.
+ionet = ROOT / '.cache/IONetworkingFamily-188'
+if not (ionet / 'IONetworkController.h').is_file():
+    subprocess.run(['git', 'clone', '-q', '--depth', '1', '--branch', 'IONetworkingFamily-188',
+                    'https://github.com/apple-oss-distributions/IONetworkingFamily.git', str(ionet)], check=True)
+ionet_include = ETH_OUT / 'include/IOKit'
+ionet_include.mkdir(parents=True, exist_ok=True)
+if not (ionet_include / 'network').exists():
+    (ionet_include / 'network').symlink_to(ionet)
+# The family's instance sizes as the collection has them: the source asserts the SDK headers give the same.
+compile_cpp(eth_source, ETH_OUT / 'Gts8Ethernet.o',
+            ('-I', str(ETH_OUT / 'include'), '-idirafter', f'{macsdk}/System/Library/Frameworks/Kernel.framework/Headers',
+             f'-DGTS8_ETHERNET_CONTROLLER_SIZE={eth_abi["instance_size"]}',
+             f'-DGTS8_ETHERNET_INTERFACE_SIZE={eth_abi["interface_instance_size"]}'))
+eth_raw = (ETH_OUT / 'Gts8Ethernet.o').read_bytes()
+eth_found = object_symbols(eth_raw)
+eth_pure = int(eth_abi['pure_target'], 16)
+eth_bindings = {n: int(v, 16) + slide for n, v in eth_abi['bindings'].items()}
+eth_family = tuple(f'{len(c)}{c}' for c in ('IONetworkController', 'IOEthernetController', 'IONetworkMedium', 'IONetworkInterface',
+                                           'IOEthernetInterface', 'IOOutputQueue'))
+eth_used = {n for n, _, k in eth_found if k == 1 and any(c in n for c in eth_family)}
+
+
+def family_vtable(cls, base, family_slots):
+    """Check the vtable of cls, a subclass of the family's class base, against base's slots in the collection."""
+    vt = f'__ZTV{len(cls)}{cls}'
+    own = (f'__ZN{len(cls)}{cls}', f'__ZNK{len(cls)}{cls}')
+    entries = object_vtable(eth_raw, eth_found, vt, len(family_slots) + 1)
+    require(all(entries[:len(family_slots)]) and not entries[len(family_slots)], f'{vt}: exactly the {len(family_slots)} {base} entries')
+    override_slot = {}
+    for i, (name, word) in enumerate(entries[:len(family_slots)]):
+        require(word >> 63 and word >> 48 & 1 and word >> 49 & 3 == 0 and (word >> 32) & 0xffff == family_slots[i][1],
+                f'{vt} slot {i} ({name}) signed with the original diversity {family_slots[i][1]:#x}')
+        if name.startswith(own):
+            override_slot[name[len(own[0]) if name.startswith(own[0]) else len(own[1]):]] = i
+        elif any(c in name for c in eth_family):
+            require(family_slots[i][0] != eth_pure, f'{vt} slot {i}: the abstract original slot is implemented')
+            require(eth_bindings.setdefault(name, family_slots[i][0] + slide) == family_slots[i][0] + slide,
+                    f'{vt} slot {i} ({name}) is the original entry')
+        else:
+            # The kernel's own classes (OSObject, IOService): the kernel defines these, the link resolves them.
+            require(i < BASE, f'{vt} slot {i} ({name}) is a kernel method within the IOService slots')
+    for name in sorted(eth_used - set(eth_bindings)):
+        # A qualified call of a base method the family class does not override itself (IOEthernetController::start is
+        # IONetworkController's): the original entry of the slot this class overrides with the same method.
+        tail = next((name[len(q):] for q in (f'__ZN{len(base)}{base}', f'__ZNK{len(base)}{base}') if name.startswith(q)), None)
+        if tail in override_slot:
+            eth_bindings[name] = family_slots[override_slot[tail]][0] + slide
+    eth_used.update(e[0] for e in entries[:len(family_slots)] if not e[0].startswith(own) and any(c in e[0] for c in eth_family))
+    return vt
+
+
+eth_slots = [(int(t, 16), int(d, 16)) for t, d in eth_abi['slots']]
+eth_vt = family_vtable('Gts8Ethernet', 'IOEthernetController', eth_slots)
+missing = sorted(eth_used - set(eth_bindings))
+require(not missing, 'Ethernet imports bound to the collection: ' + ', '.join(missing))
+eth_text, eth_addresses = '.text\n.p2align 2\n', ''
+for name in sorted(eth_used):
+    va = eth_bindings[name]
+    if name.endswith('10gMetaClassE') or name.startswith('__ZTV'):
+        eth_addresses += f'.globl {name}\n.set {name}, {va:#x}\n'
+    else:
+        eth_addresses += f'.globl {name}.original\n.set {name}.original, {va:#x}\n'
+        eth_text += f'.globl {name}\n{name}:\n bti c\n b {name}.original\n'
+(ETH_OUT / 'eth-bindings.S').write_text(eth_text)
+(ETH_OUT / 'eth-addresses.S').write_text(eth_addresses)
+for stem in ('eth-bindings', 'eth-addresses'):
+    run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', ETH_OUT / (stem + '.S'), '-o', ETH_OUT / (stem + '.o')])
+eth_late = ETH_OUT / 'Gts8Ethernet.late.o'
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_Gts8Ethernet.cpp',
+     ETH_OUT / 'Gts8Ethernet.o', eth_late])
+eth_objects = [eth_late, ETH_OUT / 'eth-bindings.o', ETH_OUT / 'eth-addresses.o']
+print(f'Ethernet: {len(eth_used)} original bindings, {eth_vt} matches the original {len(eth_slots)} diversities')
+
 archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
 run(['xcrun', 'ar', 'rcs', archive, late, OUT / 'original-bindings.o', OUT / 'original-addresses.o', OUT / 'LegacyDisplayProbe27.o',
-     OUT / 'LegacyDisplaySupport27.o', gop_late])
+     OUT / 'LegacyDisplaySupport27.o', gop_late, *eth_objects])
 sources = [ROOT / 'drivers/GopFramebuffer' / name for name in (
     'NativeLegacyDisplay.cpp', 'NativeLegacyRequest.h', 'NativeGOPPresenter.cpp', 'NativeGOPWire.h', 'NativeGpuTrace.h',
     'NativeHalfCodes.h', 'NativeLatchSchedule.h', 'NativeScanReturn.h', 'NativeSnapshotPin.h', 'NativeTimedPresent.h')]
-sources += [source, ROOT / 'scripts' / ABI_PATH.name]
+sources += [source, ROOT / 'scripts' / ABI_PATH.name, eth_source, eth_abi_path]
 
 
 def source_name(path):
