@@ -675,7 +675,8 @@ for source in bt_c_sources:
     compile_c(source, BT_OUT / (source.stem + '.o'), bt_includes)
     bt_objects.append(BT_OUT / (source.stem + '.o'))
 compile_cpp(bt_sources['Gts8BluetoothProbe.cpp'][0], BT_OUT / 'Gts8BluetoothProbe.o',
-            ('-mgeneral-regs-only', '-Wno-missing-designated-field-initializers', '-Wno-missing-field-initializers', *bt_includes))
+            ('-mgeneral-regs-only', '-Wno-missing-designated-field-initializers', '-Wno-missing-field-initializers',
+             '-Wno-deprecated-anon-enum-enum-conversion', *bt_includes))
 bt_objects.append(BT_OUT / 'Gts8BluetoothProbe.o')
 print(f'Bluetooth: QcaBluetooth {bt_head[:12]} from {bt_component}, {len(bt_objects)} objects')
 
