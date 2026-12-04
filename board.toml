@@ -169,6 +169,11 @@ root_match_volume_uuid = "84581E99-85BE-4957-AC53-2947E887B3E4"
 # SM8450 has no CTRR.
 "kernel-ctrr-to-be-enabled" = 0
 
+[os_overrides."macos-27.3-26C5035r".adt.defaults.u32]
+# The arm64 kernel config is <xsmall>: CONFIG_VNODES 1024, and launchd's daemons were jetsammed for vnodes (reason 1:3).
+# PE_get_default("kern.maxvnodes") replaces it; (4.5 GiB / 64 KiB) + 1024 rounded down, as XNU sizes a Mac.
+"kern.maxvnodes" = 65536
+
 [os_overrides."ipados-17.7.11-21H461".kernel.prelink]
 # alioth's root set (the profile's plus IOUSBDeviceFamily): build-gop-legacy-display.py checks the prelinked
 # IOMobileFramebufferLegacy / IOSurface addresses of exactly this layout.
