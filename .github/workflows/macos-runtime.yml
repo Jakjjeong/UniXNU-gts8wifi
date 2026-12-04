@@ -1,9 +1,11 @@
 name: macOS runtime
 
-# Builds the macOS boot runtime addon for gts8wifi on a macOS runner (the macOS SDK and codesign): UniXNU's owner
-# apfs_boot_util (shown over the system's for launchd's mount boot tasks with apfs-boot-shim=1) and the user template's
-# .skipbuddy marker. Everything is built from UniXNU sources: no Apple file is uploaded. The build host appends the listed
-# CDHashes to the owner trust bundle, adds the GPU firmware and makes the payload.
+# Builds the macOS 27.3 boot runtime addon for gts8wifi on a macOS runner (the macOS SDK and codesign): the Adreno Metal plugin for
+# macos27 (Turnip and the metal2vulkan bridge with the Tab S8's changes, scripts/gpu-patches) under GPUBundles/, UniXNU's owner
+# apfs_boot_util (shown over the system's for launchd's mount boot tasks with apfs-boot-shim=1) and the user template's .skipbuddy
+# marker. Everything is built from public sources; no GPU firmware (scripts/addon-add-firmware.py on the build host). The addon is
+# linked against the macOS SDK and this repository is public: the artifact is encrypted with the ARTIFACT_KEY secret and only the
+# build host decrypts it. The build host appends the listed CDHashes to the owner trust bundle and makes the payload.
 
 on:
   workflow_dispatch:
@@ -22,9 +24,11 @@ defaults:
 jobs:
   runtime:
     runs-on: macos-26
-    timeout-minutes: 60
+    timeout-minutes: 240
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
     steps:
       - name: Check out the device repository
         uses: actions/checkout@v4
@@ -37,11 +41,30 @@ jobs:
           set -euo pipefail
           git clone -q --filter=blob:none https://github.com/UniXNU/UniXNU.git UniXNU
           git -C UniXNU checkout -q "${{ inputs.unixnu_ref }}"
+          git -C UniXNU submodule update --init --depth 1 --jobs 8
+          git -C UniXNU log --oneline -1
           for patch in device/patches/unixnu-gts8/*.patch; do git -C UniXNU apply "../$patch"; done
+          python3 device/scripts/gpu-patches/apply.py UniXNU
 
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
+
+      - name: Tools
+        run: |
+          set -euo pipefail
+          brew install glslang bison ninja llvm shaderc spirv-tools
+          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+          # LLVM's IR tools only (the build asks for llvm-as 21+); Homebrew's clang stays off PATH so Xcode's is used.
+          mkdir -p "$RUNNER_TEMP/llvm-tools"
+          for t in llvm-as llvm-dis llvm-link opt llvm-objcopy llvm-nm llvm-ar llvm-config; do
+            [ -x "$(brew --prefix llvm)/bin/$t" ] && ln -sf "$(brew --prefix llvm)/bin/$t" "$RUNNER_TEMP/llvm-tools/$t"
+          done
+          echo "$RUNNER_TEMP/llvm-tools" >> "$GITHUB_PATH"
+          # arm64e-apple-darwin has no prebuilt std: the bridge builds it from rust-src.
+          rustup toolchain install 1.98.0 --profile minimal --component rust-src
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-path
 
       - name: Build the addon
         working-directory: UniXNU
@@ -49,7 +72,7 @@ jobs:
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/out"
           python3 - "$RUNNER_TEMP/out" <<'PY'
-          import importlib.util, json, shutil, subprocess, sys, tempfile
+          import importlib.util, json, os, shutil, subprocess, sys, tempfile
           from pathlib import Path
           sys.path.insert(0, 'scripts')
           spec = importlib.util.spec_from_file_location('runtime', 'scripts/build-boot-runtime.py')
@@ -58,7 +81,15 @@ jobs:
           out = Path(sys.argv[1])
           with tempfile.TemporaryDirectory() as td:
               work = Path(td)
-              addon = runtime.build_boot_shims(work)
+              plugin = runtime.build_plugin('macos27')
+              gpu = work / 'gpuaddon.bin'
+              subprocess.run([sys.executable, 'scripts/make-gpu-addon.py', '--publish', '--no-daemon', '--prefix', 'GPUBundles', gpu],
+                             check=True, env=dict(os.environ, ADRENO_PLUGIN_DIR=str(plugin)))
+              for name in ('trust.json', 'gpu-build.json'):
+                  found = next(Path(plugin).rglob(name), None)
+                  if found:
+                      shutil.copy(found, out / name)
+              addon = runtime.build_boot_shims(work, gpu)
               template = work / 'user-template'
               template.mkdir()
               (template / '.skipbuddy').write_bytes(b'\n')
@@ -69,11 +100,36 @@ jobs:
           (out / 'runtime-hashes.json').write_text(json.dumps(sorted(hashes), indent=2) + '\n')
           print('addon', final.stat().st_size, 'bytes;', len(hashes), 'cdhashes')
           PY
-          ls -la "$RUNNER_TEMP/out"; cat "$RUNNER_TEMP/out/runtime-hashes.json"
+          ls -la "$RUNNER_TEMP/out"; cat "$RUNNER_TEMP/out/runtime-hashes.json"; shasum -a 256 "$RUNNER_TEMP/out/"*
 
-      - name: Upload
+      # Decrypt on the build host: openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:ARTIFACT_KEY -in runtime.tgz.enc | tar -xzf -
+      - name: Encrypt the addon
+        env:
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${ARTIFACT_KEY:-}" ]; then echo "::error::ARTIFACT_KEY secret is not set"; exit 1; fi
+          mkdir -p "$RUNNER_TEMP/upload"
+          tar -C "$RUNNER_TEMP/out" -czf - . \
+            | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:ARTIFACT_KEY -out "$RUNNER_TEMP/upload/runtime.tgz.enc"
+          ls -la "$RUNNER_TEMP/upload"
+
+      - name: Upload the encrypted addon
         uses: actions/upload-artifact@v4
         with:
           name: gts8wifi-macos-runtime
-          path: ${{ runner.temp }}/out/
+          path: ${{ runner.temp }}/upload/
           retention-days: 7
+
+      # Build logs only (plain text from the open-source build), never the built files.
+      - name: Build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gts8wifi-macos-runtime-logs
+          path: |
+            UniXNU/.cache/*.log
+            UniXNU/build/adreno-metal-bridge/*.log
+            UniXNU/build/mesa-tu-macos27/meson-logs/
+          retention-days: 3
+          if-no-files-found: ignore
