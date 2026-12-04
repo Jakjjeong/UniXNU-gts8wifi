@@ -11,3 +11,7 @@ initproc-exit-trace.patch
 lockdown-mode-state-public.patch
 # Bring-up: the user pc/lr of a named process's threads for the boot log (gts8_sample_process).
 gts8-proc-sample.patch
+# No core takes the start-up self-IPI here (it resets the board), so every core keeps SIGPdisabled and the debugger cross-call
+# parks none: a stackshot ran while the other cores ran (pmap_tt1_deallocate assert(not_in_kdp)). Refuse it instead
+# (stackshot-unparked=1 restores the stock behaviour).
+gts8-stackshot-unparked-cpus.patch

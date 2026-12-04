@@ -1,0 +1,64 @@
+diff --git a/osfmk/arm/model_dep.c b/osfmk/arm/model_dep.c
+--- a/osfmk/arm/model_dep.c
++++ b/osfmk/arm/model_dep.c
+@@ -184,6 +184,41 @@
+ /* Timeout for all processors responding to debug crosscall */
+ MACHINE_TIMEOUT_ALWAYS_ENABLED(debug_ack_timeout, "debug-ack", 240000, MACHINE_TIMEOUT_UNIT_TIMEBASE);
+ 
++/*
++ * gts8wifi (UniXNU): a core leaves SIGPdisabled only when it takes its first IPI (cpu_signal_handler), and the CPU
++ * driver provokes that with a start-up self-IPI. On this board (Gunyah) the self-IPI resets the device, so ArmCpu
++ * sends none: every core keeps SIGPdisabled and cpu_signal() refuses every target. DebuggerXCallEnter then counts no
++ * core to wait for and returns at once, and a stackshot runs in the debugger context (not_in_kdp = 0, pmap locks
++ * skipped) while the other cores keep running: pmap_tt1_deallocate's assert(not_in_kdp) fired on a core destroying
++ * a failed spawn's map. A stackshot is refused (KERN_NOT_SUPPORTED, ENOTSUP to its caller) when a core that runs or
++ * idles cannot be signalled. Panics and other debugger entries are unchanged. stackshot-unparked=1 restores the
++ * stock behaviour; gts8_stackshot_refused counts the refusals.
++ */
++static TUNABLE(bool, gts8_stackshot_unparked, "stackshot-unparked", false);
++volatile uint32_t gts8_stackshot_refused;
++
++static int
++gts8_debugger_unsignallable_cpu(cpu_data_t *self)
++{
++	const int max_cpu = ml_get_max_cpu_number();
++
++	for (int cpu = 0; cpu <= max_cpu; cpu++) {
++		cpu_data_t *target = (cpu_data_t *)CpuDataEntries[cpu].cpu_data_vaddr;
++
++		if (target == NULL || target == self || processor_array[cpu] == PROCESSOR_NULL) {
++			continue;
++		}
++		/* Off line, being started or going off line: such a core spins on mp_kdp_trap itself (processor_cpu_reinit). */
++		if (processor_array[cpu]->state <= PROCESSOR_PENDING_OFFLINE) {
++			continue;
++		}
++		if (target->cpu_signal & SIGPdisabled) {
++			return cpu;
++		}
++	}
++	return -1;
++}
++
+ /* Forward functions definitions */
+ void panic_display_times(void);
+ void panic_print_symbol_name(vm_address_t search);
+@@ -1111,6 +1146,18 @@
+ 		return KERN_SUCCESS;
+ 	}
+ 
++	/* gts8wifi: no stackshot while a running core cannot be parked (see gts8_debugger_unsignallable_cpu). */
++	if (is_stackshot && !proceed_on_sync_failure && !gts8_stackshot_unparked) {
++		int unsignallable = gts8_debugger_unsignallable_cpu(cpu_data_ptr);
++		if (unsignallable >= 0) {
++			if (os_atomic_inc_orig(&gts8_stackshot_refused, relaxed) == 0) {
++				kprintf("%s: stackshot refused: cpu %d cannot be signalled (SIGPdisabled)\n", __func__, unsignallable);
++			}
++			cpu_data_ptr->debugger_active--;
++			return KERN_NOT_SUPPORTED;
++		}
++	}
++
+ 	/*
+ 	 * If debugger_sync is not 0, someone responded excessively late to the last
+ 	 * debug request (we zero the sync variable in the return function).  Zero it
