@@ -73,3 +73,92 @@ replace('drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm', old, old + (
 old = "    '0014-runtime-m65-compact-descriptor-pool-and-slabs.patch',\n"
 replace('scripts/build-adreno-metal-bridge.py', old, old + "    '0015-gts8-extended-range-color-fetch.patch',\n")
 shutil.copy(here / '0015-gts8-extended-range-color-fetch.patch', root / 'drivers/AdrenoMetal/bridge/patches/')
+
+# gts8-rotate (NativeLegacyDisplay.cpp, the kernel side): the display the OS sees is the panel turned a quarter; an offered BGRA frame
+# carries the rotation in bits 8-9 of its format (1: frame (x, y) to panel column H-1-y of panel row x; 3: to panel column y of panel row
+# W-1-x, for a W x H frame on an H x W panel). The one GPU copy writes it turned: scanout_opaque takes the rotation in bits 30-31 of its
+# height word. Without these the plugin refuses such a frame and the display driver's CPU copy (also turned) takes over.
+old = "        if (!ready()) return kBadScanout;\n"
+replace('drivers/AdrenoMetal/GpuScanoutPresenter.h', old, old + "        if ((frame.format >> 8) & 3) return rotated(frame, (frame.format >> 8) & 3);\n")
+old = "    // A half-float frame: one thread per pixel, 16 x 8 threads a group (the kernel skips threads past the edges).\n"
+replace('drivers/AdrenoMetal/GpuScanoutPresenter.h', old, (
+    "    // gts8-rotate: a BGRA frame W x H onto the H x W scanout, turned by the kernel scanout_opaque (one thread per frame pixel).\n"
+    "    Result rotated(const Frame &frame, uint32_t rotation) {\n"
+    "        const size_t page = (size_t)getpagesize(), row = (size_t)frame.width * 4;\n"
+    "        if ((rotation != 1 && rotation != 3) || (frame.format & 0xff) != NGP_BGRX8888 || (frame.format >> 10) || !frame.base ||\n"
+    "            ((uintptr_t)frame.base & (page - 1)) || !frame.bytes || (frame.bytes & (page - 1)) ||\n"
+    "            frame.width != scanout_.height || frame.height != scanout_.width || frame.stride < row || (frame.stride & 3) ||\n"
+    "            (scanout_.stride & 3) || frame.height >= (1u << 30) || frame.stride * (frame.height - 1) + row > frame.bytes) return kBadFrame;\n"
+    "        if (!pipeline(opaque_, opaqueFailed_, @\"scanout_opaque\")) return kNoResource;\n"
+    "        id<MTLBuffer> source = sourceFor(frame);\n"
+    "        if (!source) return kNoResource;\n"
+    "        id<MTLCommandBuffer> commands = [queue_ commandBuffer];\n"
+    "        id<MTLComputeCommandEncoder> encoder = commands ? [commands computeCommandEncoder] : nil;\n"
+    "        if (!encoder) return kNoResource;\n"
+    "        const uint32_t params[4] = {frame.width, frame.height | (rotation << 30), (uint32_t)(frame.stride / 4), (uint32_t)(scanout_.stride / 4)};\n"
+    "        [encoder setComputePipelineState:opaque_];\n"
+    "        [encoder setBuffer:source offset:0 atIndex:0];\n"
+    "        [encoder setBuffer:target_ offset:0 atIndex:1];\n"
+    "        [encoder setBytes:params length:sizeof params atIndex:3];\n"
+    "        [encoder dispatchThreadgroups:MTLSizeMake((frame.width + 15) / 16, (frame.height + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];\n"
+    "        [encoder endEncoding];\n"
+    "        [commands commit];\n"
+    "        [commands waitUntilCompleted];\n"
+    "        return commands.status == MTLCommandBufferStatusCompleted ? kOk : kGpuFailed;\n"
+    "    }\n") + old)
+ll = root / 'drivers/AdrenoMetal/shaders/scanout_convert.ll'
+s = ll.read_text()
+begin = s.index('define void @scanout_opaque(')
+end = s.index('ret void\n}\n', begin) + len('ret void\n}\n')
+ll.write_text(s[:begin] + '''define void @scanout_opaque(ptr addrspace(1) noundef readonly "air-buffer-no-alias" %src, ptr addrspace(1) noundef "air-buffer-no-alias" %dst, ptr addrspace(2) noundef readonly align 16 dereferenceable(16) "air-buffer-no-alias" %p, <2 x i32> noundef %gid) local_unnamed_addr #0 {
+entry:
+  %w = load i32, ptr addrspace(2) %p, align 16
+  %ph = getelementptr inbounds i32, ptr addrspace(2) %p, i64 1
+  %hr = load i32, ptr addrspace(2) %ph, align 4
+  %h = and i32 %hr, 1073741823
+  %rot = lshr i32 %hr, 30
+  %pss = getelementptr inbounds i32, ptr addrspace(2) %p, i64 2
+  %ss = load i32, ptr addrspace(2) %pss, align 8
+  %pds = getelementptr inbounds i32, ptr addrspace(2) %p, i64 3
+  %ds = load i32, ptr addrspace(2) %pds, align 4
+  %x = extractelement <2 x i32> %gid, i64 0
+  %y = extractelement <2 x i32> %gid, i64 1
+  %inx = icmp ult i32 %x, %w
+  %iny = icmp ult i32 %y, %h
+  %in = and i1 %inx, %iny
+  br i1 %in, label %body, label %done
+
+body:
+  %x64 = zext i32 %x to i64
+  %y64 = zext i32 %y to i64
+  %ss64 = zext i32 %ss to i64
+  %srow = mul i64 %y64, %ss64
+  %si = add i64 %srow, %x64
+  %sp = getelementptr inbounds i32, ptr addrspace(1) %src, i64 %si
+  %v = load i32, ptr addrspace(1) %sp, align 4
+  %px = or i32 %v, -16777216
+  ; rotation 0: (row y, column x); 1: (row x, column h-1-y); 3: (row w-1-x, column y)
+  %r1 = icmp eq i32 %rot, 1
+  %r3 = icmp eq i32 %rot, 3
+  %h1 = add i32 %h, -1
+  %ty = sub i32 %h1, %y
+  %w1 = add i32 %w, -1
+  %tx = sub i32 %w1, %x
+  %row3 = select i1 %r3, i32 %tx, i32 %y
+  %row = select i1 %r1, i32 %x, i32 %row3
+  %col3 = select i1 %r3, i32 %y, i32 %x
+  %col = select i1 %r1, i32 %ty, i32 %col3
+  %ds64 = zext i32 %ds to i64
+  %row64 = zext i32 %row to i64
+  %col64 = zext i32 %col to i64
+  %drow = mul i64 %row64, %ds64
+  %di = add i64 %drow, %col64
+  %dp = getelementptr inbounds i32, ptr addrspace(1) %dst, i64 %di
+  store i32 %px, ptr addrspace(1) %dp, align 4
+  br label %done
+
+done:
+  ret void
+}
+''' + s[end:])
+print('patched drivers/AdrenoMetal/shaders/scanout_convert.ll')

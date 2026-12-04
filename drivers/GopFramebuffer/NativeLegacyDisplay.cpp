@@ -438,6 +438,58 @@ static bool convertXrRows(volatile void *dst,uint64_t dstLength,uint64_t dstStri
     }
     return true;
 }
+// gts8wifi: a fixed rotation between the display the OS sees and the GOP panel (boot-arg gts8-rotate). 0: none. 1: the panel turned a
+// quarter counterclockwise under the image, so the panel's top edge is on the viewer's left: frame (x, y) of a W x H frame lands on
+// panel column H-1-y of panel row x (panel W' = H, H' = W). 3: the other way, panel's top edge on the right: frame (x, y) lands on panel
+// column y of panel row W-1-x. The OS is given the rotated size (DisplayAttributes, dimensions, default surface); the copy turns it.
+static unsigned gts8RotationArg() {
+    unsigned r=0;PE_parse_boot_argn("gts8-rotate",&r,sizeof(r));return r==1 || r==3?r:0;
+}
+// Frame pixel (x, y) to the scanout, one panel row at a time: stores run along the panel's rows (the scanout is device memory), loads
+// walk a frame column (cached memory). pixel(row pointer, x) returns the BGRA word. width/height are the frame's.
+template<typename Pixel>
+static bool rotateRows(volatile void *dst,uint64_t dstLength,uint64_t dstStride,const void *src,uint64_t srcLength,uint64_t srcStride,
+                       uint32_t width,uint32_t height,unsigned bytesPerPixel,unsigned rotation,Pixel pixel) {
+    const uint32_t panelWidth=height,panelHeight=width;
+    if((rotation!=1 && rotation!=3) || !width || !height || width>16384 || height>16384 || (dstStride&3) ||
+       dstStride<uint64_t(panelWidth)*4 || srcStride<uint64_t(width)*bytesPerPixel ||
+       dstStride*(panelHeight-1)+uint64_t(panelWidth)*4>dstLength || srcStride*(height-1)+uint64_t(width)*bytesPerPixel>srcLength)return false;
+    const uint8_t *in=static_cast<const uint8_t *>(src);
+    for(uint32_t py=0;py<panelHeight;++py) {
+        const uint32_t x=rotation==1?py:width-1-py;
+        volatile uint32_t *out=reinterpret_cast<volatile uint32_t *>(static_cast<volatile uint8_t *>(dst)+dstStride*py);
+        for(uint32_t px=0;px<panelWidth;++px) {
+            const uint32_t y=rotation==1?height-1-px:px;
+            out[px]=pixel(in+srcStride*y,x);
+        }
+    }
+    return true;
+}
+static bool rotateFrame(volatile void *dst,uint64_t dstLength,uint64_t dstStride,const void *src,uint64_t srcLength,uint64_t srcStride,
+                        uint32_t width,uint32_t height,unsigned rotation,bool half,bool xr) {
+    if(xr) {
+        static uint8_t table[1024];
+        static bool made;
+        if(!made){for(unsigned c=0;c<1024;++c)table[c]=uint8_t(c<=384?0:c>=894?255:((c-384)*255+255)/510);made=true;}
+        return rotateRows(dst,dstLength,dstStride,src,srcLength,srcStride,width,height,4,rotation,[](const uint8_t *row,uint32_t x)->uint32_t {
+            uint32_t p;memcpy(&p,row+uint64_t(x)*4,4);
+            return 0xff000000u|(uint32_t(table[(p>>20)&0x3ff])<<16)|(uint32_t(table[(p>>10)&0x3ff])<<8)|table[p&0x3ff];
+        });
+    }
+    if(half) {
+        const uint8_t *table=halfTable();
+        if(!table)return false;
+        return rotateRows(dst,dstLength,dstStride,src,srcLength,srcStride,width,height,8,rotation,[table](const uint8_t *row,uint32_t x)->uint32_t {
+            uint64_t p;memcpy(&p,row+uint64_t(x)*8,8);
+            const uint32_t r=uint32_t(p)&0xffff,g=uint32_t(p>>16)&0xffff,b=uint32_t(p>>32)&0xffff;
+            const uint32_t rv=(r&0x8000)?0:table[r],gv=(g&0x8000)?0:table[g],bv=(b&0x8000)?0:table[b];
+            return 0xff000000u|(rv<<16)|(gv<<8)|bv;
+        });
+    }
+    return rotateRows(dst,dstLength,dstStride,src,srcLength,srcStride,width,height,4,rotation,[](const uint8_t *row,uint32_t x)->uint32_t {
+        uint32_t p;memcpy(&p,row+uint64_t(x)*4,4);return p;
+    });
+}
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
 // macOS: the family's swap-info sender (swap_info_notify_dispatch_gated, bound by the build) and this kernel's own async result
 // sender (protected in IOUserClient.h).
@@ -547,6 +599,11 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     uint64_t gpuTraceRequest=0;
     uint64_t gpuLength=0;
     bool gpuBypass=false;
+    unsigned rotation=0;   // gts8-rotate, fixed at startHardware
+    // The panel (PE video) is the display (width x height) as the OS sees it, turned by the rotation.
+    bool panelIs(const PE_Video &video,uint32_t width,uint32_t height) const {
+        return rotation?(video.v_width==height && video.v_height==width):(video.v_width==width && video.v_height==height);
+    }
     // The swap of the frame the GPU client is copying already retired (boot-arg early-retire, default 1). Retiring the offered
     // swap releases the frame shown before it, whose copy has finished (transferred held this one back); the offered frame itself stays
     // in use until the next swap retires, so the compositor never writes a frame the GPU is still reading.
@@ -739,7 +796,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     }
     void startDirect() {
         unsigned mode=0;PE_parse_boot_argn("dpu-scanout",&mode,sizeof(mode));
-        if(mode<2 || !&native_ufs_dpu_map || !&native_ufs_dpu_state || !(native_ufs_dpu_state>>31) || !primary)return;
+        if(mode<2 || rotation || !&native_ufs_dpu_map || !&native_ufs_dpu_state || !(native_ufs_dpu_state>>31) || !primary)return;
         IODeviceMemory *memory=IODeviceMemory::withRange(0xae01000,0x8f000);
         mdpMap=memory?memory->map(kIOMapAnywhere|kIOMapInhibitCache):nullptr;
         if(memory)memory->release();
@@ -1565,6 +1622,7 @@ public:
             PE_Video blank={};
             uint32_t bw=0,bh=0;getDisplayDimensions(&bw,&bh);
             uint64_t blankLength=(uint64_t)bw*bh*4;
+            if(rotation){const uint32_t swapped=bw;bw=bh;bh=swapped;}   // the panel's own size
             if(PE_current_console(&blank) || blank.v_baseAddr!=bootMapping->getPhysicalAddress() ||
                blank.v_width!=bw || blank.v_height!=bh || blank.v_depth!=32 || blank.v_rotate ||
                !native_legacy_surface_bounds(bw,bh,blank.v_rowBytes,bootMapping->getLength(),bootMapping->getLength())) {
@@ -1599,8 +1657,8 @@ public:
            native_legacy_surface_width(surface)<width || native_legacy_surface_height(surface)<height ||
            !nativeScanoutFormat(native_legacy_surface_format(surface),native_legacy_surface_planes(surface)) ||
            PE_current_console(&video) || video.v_baseAddr!=bootMapping->getPhysicalAddress() ||
-           video.v_width!=width || video.v_height!=height || video.v_depth!=32 || video.v_rotate ||
-           !native_legacy_surface_bounds(width,height,video.v_rowBytes,bootMapping->getLength(),bootMapping->getLength())) {
+           !panelIs(video,width,height) || video.v_depth!=32 || video.v_rotate ||
+           !native_legacy_surface_bounds((uint32_t)video.v_width,(uint32_t)video.v_height,video.v_rowBytes,bootMapping->getLength(),bootMapping->getLength())) {
             native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;
         }
         // The diagnostic renderer repaints the page over the scanout until it is told the system owns the display; the GPU path needs that as much
@@ -1669,7 +1727,8 @@ public:
         directToBoot();
         noteScanTaken(request,&scanBlank);
         stat(7);note(7,-1,request);
-        if(!gpuBypass && !xr && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {
+        if(!gpuBypass && !xr && !(rotation && half) &&
+           native_legacy_gpu_offer(this,memory,sourceStride,width,height,(half?halfOfferFormat():NGP_BGRX8888)|(rotation<<8))) {
             // The GPU writes the scanout memory behind the CPU's back: the differential copy's picture of it is stale from now on.
             native_legacy_swap_stage(1);countFormat(half?7:6);
             obsPath(half?3:2);
@@ -1691,6 +1750,22 @@ public:
             OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNoMemory,request,0);return;
         }
         flush_dcache64((addr64_t)source->getVirtualAddress(),(unsigned)source->getLength(),false);
+        if(rotation) {
+            // gts8-rotate: one turned copy into the panel (no differential copy, no plain row copy).
+            if(!native_legacy_prepare_scanout()) {OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
+            uint64_t copyStart;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyStart));
+            if(!rotateFrame(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),bootMapping->getLength(),video.v_rowBytes,
+                reinterpret_cast<const void *>(source->getVirtualAddress()),source->getLength(),sourceStride,width,height,rotation,half && !xr,xr)) {
+                OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
+            }
+            __asm__ volatile("dsb sy" ::: "memory");
+            {uint64_t copyEnd;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyEnd));native_legacy_copy_timing_observed(copyEnd-copyStart,length);}
+            shadowValid=false;OSSafeReleaseNULL(source);transferred=true;countFormat(half?9:8);
+            obsPath(half?5:4);
+            native_legacy_transfer_observed(kIOReturnSuccess,request,length);
+            finishTransfer(request,false,mach_absolute_time());
+            return;
+        }
         if(half) {
             if(!native_legacy_prepare_scanout()) {OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
             uint64_t copyStart;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyStart));
@@ -2077,12 +2152,16 @@ public:
         bool valid=mapping->getVirtualAddress() && mapping->getPhysicalAddress()==video.v_baseAddr &&
                    mapping->getLength()==video.v_rowBytes*video.v_height;
         if(valid) {
-            installBootDimensions((uint32_t)video.v_width,(uint32_t)video.v_height);
+            // gts8-rotate: the OS sees the panel turned (a 1600 x 2560 portrait panel as a 2560 x 1600 display).
+            rotation=gts8RotationArg();
+            if(rotation)installBootDimensions((uint32_t)video.v_height,(uint32_t)video.v_width);
+            else installBootDimensions((uint32_t)video.v_width,(uint32_t)video.v_height);
             uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
-            valid=width==video.v_width && height==video.v_height;
+            valid=panelIs(video,width,height);
             if(valid) {
                 OSSafeReleaseNULL(bootMapping);bootMapping=mapping;mapping=nullptr;primary=video.v_display==1;
-                valid=native_legacy_gop_mapping_observed(this,bootMapping,width,height);
+                // The board's mapping hook checks the panel's own size against the firmware's.
+                valid=native_legacy_gop_mapping_observed(this,bootMapping,(uint32_t)video.v_width,(uint32_t)video.v_height);
 #if defined(NATIVE_LEGACY_DEFAULT_SURFACE) && NATIVE_LEGACY_DEFAULT_SURFACE
                 // The family calls its void slot 316 after startHardware. Our backend supplies the client's default surface.
                 if(valid)valid=installDefaultSurface(width,height);
