@@ -521,8 +521,79 @@ void native_legacy_display_probe(void) {
     native_legacy_stage=7;display->release();native_legacy_released=1;native_legacy_stage=8;
     native_legacy_display_checkpoint();
 }
+
+// gts8wifi bring-up log (log=1): every 2 s the kernel message buffer (msgbuf=<bytes>, up to 1 MiB) goes to the 32 MiB diagnostic
+// window at the end of userdata (ShengUfs native_ufs_log_*), block 0 a header ("GTS8LOG1", sequence, size, write index), then
+// the ring from block 1. Read back from TWRP: the last 32 MiB of userdata.
+extern "C" {
+extern void *msgbufp;
+extern int native_ufs_log_open(uint64_t *, uint64_t *, const char **) __attribute__((weak_import));
+extern int native_ufs_log_write(uint64_t, uint32_t, const void *) __attribute__((weak_import));
+extern int native_ufs_log_sync(void) __attribute__((weak_import));
+volatile int gts8_log_state = -1;
+volatile uint64_t gts8_log_sequence;
+}
+namespace {
+struct Gts8MsgBuf { int magic, size, bufx, bufr; char *bufc; };
+void gts8LogThread(void *, wait_result_t)
+{
+    uint64_t first = 0, blocks = 0;
+    const char *why = "absent";
+    if (!native_ufs_log_open || !native_ufs_log_write || !native_ufs_log_sync || !native_ufs_log_open(&first, &blocks, &why)) {
+        printf("gts8-log: log window refused: %s\n", why);
+        gts8_log_state = 1;
+        return;
+    }
+    uint8_t *header = static_cast<uint8_t *>(IOMallocZero(4096));
+    if (!header) { gts8_log_state = 2; return; }
+    printf("gts8-log: writing the message buffer to userdata block %llu (%llu blocks)\n", first, blocks);
+    gts8_log_state = 0;
+    for (;;) {
+        const Gts8MsgBuf *m = static_cast<const Gts8MsgBuf *>(msgbufp);
+        if (m && m->bufc && m->size > 0) {
+            uint32_t size = static_cast<uint32_t>(m->size);
+            uint32_t count = (size + 4095) / 4096;
+            if (count > blocks - 1) count = static_cast<uint32_t>(blocks - 1);
+            uint64_t seq = ++gts8_log_sequence;
+            uint64_t now = mach_absolute_time();
+            int32_t index = m->bufx;
+            memset(header, 0, 4096);
+            memcpy(header, "GTS8LOG1", 8);
+            memcpy(header + 8, &seq, 8);
+            memcpy(header + 16, &size, 4);
+            memcpy(header + 20, &index, 4);
+            memcpy(header + 24, &now, 8);
+            if (size % 4096) {
+                // The ring's last partial block goes through a full page.
+                uint8_t *tail = static_cast<uint8_t *>(IOMallocZero(4096));
+                if (tail) {
+                    if (count > 1) native_ufs_log_write(1, count - 1, m->bufc);
+                    memcpy(tail, m->bufc + (uint64_t)(count - 1) * 4096, size - (count - 1) * 4096);
+                    native_ufs_log_write(count, 1, tail);
+                    IOFree(tail, 4096);
+                }
+            } else {
+                native_ufs_log_write(1, count, m->bufc);
+            }
+            native_ufs_log_write(0, 1, header);
+            native_ufs_log_sync();
+        }
+        IOSleep(2000);
+    }
+}
+void gts8LogStart()
+{
+    static bool started;
+    unsigned enabled = 0;
+    if (started || !PE_parse_boot_argn("log", &enabled, sizeof enabled) || enabled != 1) return;
+    started = true;
+    thread_t thread = THREAD_NULL;
+    if (kernel_thread_start(gts8LogThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+}
+}
 void native_legacy_display_late_probe(void);
 void native_legacy_display_late_probe(void) {
+    gts8LogStart();
     // gts8wifi: no board drivers start here. The key store (native_keystore_probe) is published by BootWatchdogPolicy.c on macOS;
     // touch, HID, buttons, CPU frequency, GPU, Wi-Fi, Bluetooth, USB and audio are not built for macOS yet.
     // gts8wifi: gts8-late-graphics=1 loads IOMobileGraphicsFamily and registers the display here, after the root media are published,
