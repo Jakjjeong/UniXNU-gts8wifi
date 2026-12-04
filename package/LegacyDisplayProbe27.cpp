@@ -766,7 +766,7 @@ void native_legacy_display_late_probe(void) {
                             // prevents display sleep, as caffeinate -d does.
                             unsigned awake=0;
                             if(PE_parse_boot_argn("gts8-display-awake",&awake,sizeof(awake)) && awake==1) {
-                                IOPMrootDomain *root=getPMRootDomain();
+                                IOPMrootDomain *root=IOService::getPMRootDomain();
                                 IOPMDriverAssertionID id=root?root->createPMAssertion(kIOPMDriverAssertionPreventDisplaySleepBit,
                                     kIOPMDriverAssertionLevelOn,display,"gts8wifi: no input devices yet"):0;
                                 printf("gts8-fb: display sleep assertion %llu\n",(unsigned long long)id);
