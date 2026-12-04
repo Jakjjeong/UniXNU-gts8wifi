@@ -525,6 +525,15 @@ void native_legacy_display_late_probe(void);
 void native_legacy_display_late_probe(void) {
     // gts8wifi: no board drivers start here. The key store (native_keystore_probe) is published by BootWatchdogPolicy.c on macOS;
     // touch, HID, buttons, CPU frequency, GPU, Wi-Fi, Bluetooth, USB and audio are not built for macOS yet.
+    // gts8wifi: gts8-late-graphics=1 loads IOMobileGraphicsFamily and registers the display here, after the root media are published,
+    // instead of in bsd_init (offline-mobile-graphics-load=1): loaded that early, the family's start-up left the UFS media unmatched
+    // (IOMedia busy, the root wait timed out at stage=media publication, display stage 3).
+    {
+        unsigned late=0;PE_parse_boot_argn("gts8-late-graphics",&late,sizeof(late));
+        if(late==1 && !pendingLegacyDisplay && !native_legacy_stage) {
+            if(OSKextLoadKextWithIdentifier("com.apple.iokit.IOMobileGraphicsFamily")==KERN_SUCCESS)native_legacy_display_probe();
+        }
+    }
     IOService *display=pendingLegacyDisplay;if(!display){native_legacy_display_checkpoint();return;}pendingLegacyDisplay=nullptr;
     native_legacy_surface_status=OSKextLoadKextWithIdentifier("com.apple.iokit.IOSurface");
     // The IOSurface root service: iOS and iPadOS name it IOCoreSurfaceRoot; macOS leaves it unnamed, so its name is its class,
