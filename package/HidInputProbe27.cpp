@@ -92,12 +92,20 @@ static bool hasDigitizerPair(IORegistryEntry *driver) {
 }
 // The event service (and its interface) as a built-in touch screen of the display: Digitizer/Touch Screen usage pair, Built-In,
 // DisplayIntegrated, and the display's UUID.
+// touch-pointer=1 (NativeHidInput.cpp): the device is a Generic Desktop/Mouse first; its usage pair stays the driver's own and only the
+// display's UUID is added.
+static bool pointerMode(void) {
+    unsigned pointer = 0;
+    return PE_parse_boot_argn("touch-pointer", &pointer, sizeof(pointer)) && pointer == 1;
+}
 static void publishDigitizer(IORegistryEntry *driver) {
     char uuid[37];
     displayUuid(uuid);
     IORegistryEntry *entries[2] = {driver, driver->getParentEntry(gIOServicePlane)};
+    const bool pointer = pointerMode();
     for (IORegistryEntry *entry : entries) {
         if (!entry) continue;
+        if (pointer) { entry->setProperty("displayUUID", uuid); continue; }
         entry->setProperty("Built-In", kOSBooleanTrue);
         entry->setProperty("DisplayIntegrated", kOSBooleanTrue);
         entry->setProperty("PrimaryUsagePage", (unsigned long long)0x0d, 32);
@@ -113,7 +121,7 @@ static void digitizerPairGuard(void *context, wait_result_t) {
     unsigned stopAt = 180000;
     for (unsigned ms = 0; ms < stopAt; ms += 2) {
         if (IORegistryEntry *driver = findEventDriver(device, 4)) {
-            if (device->getProperty("Built-In") && (!hasDigitizerPair(driver) || !driver->getProperty("displayUUID"))) {
+            if (device->getProperty("Built-In") && ((!pointerMode() && !hasDigitizerPair(driver)) || !driver->getProperty("displayUUID"))) {
                 publishDigitizer(driver);
                 IOLog("[hid] digitizer usage pair and displayUUID published at +%u ms\n", ms);
             }
@@ -130,7 +138,7 @@ void native_hid_live_checkpoint(IORegistryEntry *entry) {
     if (!entry) return;
     IORegistryEntry *driver = entry->metaCast("IOHIDEventDriver") ? entry : findEventDriver(entry, 4);
     static IORegistryEntry *publishedFor;
-    if (driver && (publishedFor != driver || !hasDigitizerPair(driver))) {
+    if (driver && (publishedFor != driver || (!pointerMode() && !hasDigitizerPair(driver)))) {
         publishedFor = driver;
         publishDigitizer(driver);
     }

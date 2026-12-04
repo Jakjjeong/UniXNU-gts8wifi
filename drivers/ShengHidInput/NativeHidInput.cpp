@@ -59,6 +59,16 @@ static const unsigned char touchDescriptor[]={
     0x09,0x54,0x75,0x08,0x95,0x01,0x15,0x00,0x26,0xff,0x00,0x81,0x02,0xc0
 };
 #define TOUCH_FINGERS 10
+// gts8wifi (touch-pointer=1, with touch-hid=1): macOS's desktop takes no touch screen, so the contacts also drive an absolute pointer.
+// Report 4: Generic Desktop Mouse, buttons 1-3, X and Y absolute in the digitizer's 0..32767, a relative wheel. It comes first in the
+// descriptor, so the device's primary usage is Generic Desktop/Mouse.
+static const unsigned char pointerDescriptor[]={
+    0x05,0x01,0x09,0x02,0xa1,0x01,0x85,0x04, 0x09,0x01,0xa1,0x00,
+    0x05,0x09,0x19,0x01,0x29,0x03,0x15,0x00,0x25,0x01,0x75,0x01,0x95,0x03,0x81,0x02, 0x75,0x05,0x95,0x01,0x81,0x03,
+    0x05,0x01,0x09,0x30,0x09,0x31,0x15,0x00,0x26,0xff,0x7f,0x75,0x10,0x95,0x02,0x81,0x02,
+    0x09,0x38,0x15,0x81,0x25,0x7f,0x75,0x08,0x95,0x01,0x81,0x06,
+    0xc0,0xc0
+};
 // Edge contacts (int-163). A contact that starts within ~3 mm of a panel edge carries kIOHIDDigitizerEventFromEdgeTip (0x800) in its
 // finger events' event mask for its whole life, as Apple's multitouch stack reports it (MultitouchHID). UIKit derives UITouch's edge
 // type from that bit alone (_UIEventHIDTouchEdgeTypeForHIDEvent: 0x800/0x1000/0x2000/0x40000 -> 1..4), and every screen-edge
@@ -320,6 +330,47 @@ class NativeHidInput : public IOHIDDevice {
     // (Digitizer/Touch Screen) and the Built-In flag, which a combined keyboard-first descriptor would not provide.
     bool touchOnly=false;
     bool eventDriverFound=false;
+    // touch-pointer=1: one contact is button 1 at its position; two or more scroll (vertical motion of the first contact, wheel
+    // units), and the press is not made again until every finger has lifted. No digitizer reports are sent then: a system that handles
+    // both would see each touch twice.
+    bool pointerMode=false,pointerDown=false,pointerScrolling=false;
+    int pointerId=-1;
+    unsigned pointerX=0,pointerY=0;
+    int scrollLastY=-1,scrollRest=0;
+    void pointerSend(unsigned buttons,unsigned x,unsigned y,int wheel) {
+        unsigned char report[7]={4,(unsigned char)buttons,(unsigned char)x,(unsigned char)(x>>8),(unsigned char)y,(unsigned char)(y>>8),
+                                 (unsigned char)(signed char)wheel};
+        IOBufferMemoryDescriptor *buffer=IOBufferMemoryDescriptor::withBytes(report,sizeof(report),kIODirectionNone);
+        IOReturn result=buffer?submitReport(buffer):kIOReturnNoMemory;
+        OSSafeReleaseNULL(buffer);
+        native_hid_input_observed(6,result);
+        native_touch_hid_reports=native_touch_hid_reports+1;
+    }
+    void pointerFrame(unsigned count,const int *ids,const int *xs,const int *ys) {
+        if(!count) {
+            if(pointerDown)pointerSend(0,pointerX,pointerY,0);
+            pointerDown=false;pointerScrolling=false;pointerId=-1;scrollLastY=-1;scrollRest=0;return;
+        }
+        // The first contact: the one followed so far while it stays down, else the first of the frame.
+        unsigned at=0;
+        for(unsigned i=0;i<count;++i)if(ids[i]==pointerId){at=i;break;}
+        pointerId=ids[at];
+        const unsigned x=transformCoordinate(xs[at],30480),y=transformCoordinate(ys[at],20320);
+        if(count>=2 || pointerScrolling) {
+            if(!pointerScrolling) {
+                if(pointerDown){pointerSend(0,pointerX,pointerY,0);pointerDown=false;}
+                pointerScrolling=true;scrollLastY=(int)y;scrollRest=0;return;
+            }
+            // About 20 panel pixels (400 of the 0..32767 range) per wheel unit; finger down gives a positive wheel value.
+            scrollRest+=(int)y-scrollLastY;scrollLastY=(int)y;
+            int wheel=scrollRest/400;
+            if(wheel>127)wheel=127;if(wheel<-127)wheel=-127;
+            if(wheel){scrollRest-=wheel*400;pointerSend(0,pointerX,pointerY,wheel);}
+            return;
+        }
+        pointerX=x;pointerY=y;pointerDown=true;
+        pointerSend(1,x,y,0);
+    }
     IOReturn submitReport(IOMemoryDescriptor *report) {
 #if defined(NATIVE_HID_SOURCE_API) && NATIVE_HID_SOURCE_API
         return handleReport(report,kIOHIDReportTypeInput,0);
@@ -358,6 +409,7 @@ class NativeHidInput : public IOHIDDevice {
         __asm__ volatile("dmb ish":::"memory");
         if(native_touch_seq!=before)return;      // torn read: retry on the next tick
         self->lastSeq=before;
+        if(self->pointerMode){self->pointerFrame(count,ids,xs,ys);return;}
         // Sizes follow the axis maxima of the touch core: 30480 long, 20320 short, mapped to the same 0..32767 range.
         unsigned char report[1+TOUCH_FINGERS*6+1]={3};
         /* The Contact Identifier of every finger transducer, whether it carries a contact or not.
@@ -501,6 +553,17 @@ public:
         unsigned char combined[sizeof(descriptor)+sizeof(touchDescriptor)];
         size_t size;
         if(touchOnly){size=sizeof(touchDescriptor);memcpy(combined,touchDescriptor,size);}
+        else if(pointerMode) {
+            unsigned char *with=static_cast<unsigned char *>(IOMalloc(sizeof(pointerDescriptor)+sizeof(descriptor)+sizeof(touchDescriptor)));
+            if(!with)return kIOReturnNoMemory;
+            size=0;
+            memcpy(with,pointerDescriptor,sizeof(pointerDescriptor));size+=sizeof(pointerDescriptor);
+            memcpy(with+size,descriptor,sizeof(descriptor));size+=sizeof(descriptor);
+            memcpy(with+size,touchDescriptor,sizeof(touchDescriptor));size+=sizeof(touchDescriptor);
+            *out=IOBufferMemoryDescriptor::withBytes(with,size,kIODirectionNone);
+            IOFree(with,sizeof(pointerDescriptor)+sizeof(descriptor)+sizeof(touchDescriptor));
+            return *out?kIOReturnSuccess:kIOReturnNoMemory;
+        }
         else{
             size=sizeof(descriptor);memcpy(combined,descriptor,size);
             // Default: one device, keyboard collection first, digitizer second (the arrangement whose event driver
@@ -517,6 +580,8 @@ public:
         if(!setProperty("HIDDefaultBehavior",true))return false;
         unsigned touch=0;
         touchEnabled=PE_parse_boot_argn("touch-hid",&touch,sizeof(touch)) && touch==1;
+        {unsigned pointer=0;pointerMode=!touchOnly && touchEnabled && PE_parse_boot_argn("touch-pointer",&pointer,sizeof(pointer)) && pointer==1;}
+        if(pointerMode)setProperty("TouchPointer",true);
         // DigitizerCollectionDispatch: IOHIDEventDriver (setDigitizerProperties) reads it up the service plane and then sends each
         // report's fingers as one digitizer collection with a child per finger. Without it a touch screen gets one event per finger,
         // and backboardd takes each as the whole touch set, so no two fingers are ever down together for UIKit (no pinch, no
