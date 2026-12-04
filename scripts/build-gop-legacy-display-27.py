@@ -617,6 +617,7 @@ for stem, found in touch_sources.items():
     require(len(found) == 1, f'Expected one device package with {stem}.cpp, found {found}')
 compile_cpp(touch_sources['Gts8TouchProbe'][0], HID_OUT / 'Gts8TouchProbe.o',
             ('-mgeneral-regs-only', '-DGTS8_TOUCH_MACOS=1', '-Wno-missing-designated-field-initializers', '-Wno-missing-field-initializers',
+             '-Wno-deprecated-anon-enum-enum-conversion',
              '-I', str(touch_sources['Gts8TouchProbe'][0].parent)))
 compile_cpp(touch_sources['HidInputProbe27'][0], HID_OUT / 'HidInputProbe27.o')
 hid_objects = [hid_late, HID_OUT / 'hid-bindings.o', HID_OUT / 'hid-addresses.o', HID_OUT / 'Gts8TouchProbe.o', HID_OUT / 'HidInputProbe27.o']
