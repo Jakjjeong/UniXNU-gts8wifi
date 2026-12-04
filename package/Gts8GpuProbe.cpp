@@ -638,8 +638,12 @@ extern "C" void gts8_gpu_probe(unsigned mode) {
     vm_offset_t s = ml_io_map(kSmmu, 0x1000);
     if (s) {
       scr0 = rd(s, 0); id0 = rd(s, 0x20); id1 = rd(s, 0x24); id2 = rd(s, 0x28); gfsr = rd(s, 0x48);
+      // The valid-SMR count reads every stream match register. On macOS that read took a synchronous external abort
+      // (esr 0x96000010 in this loop, modes 3 and 5, v31/v33): the count is a report only, so it is left out there.
+#if !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
       unsigned n = id0 & 0xff; if (n > 128) n = 128;
       for (unsigned i = 0; i < n; ++i) if (rd(s, 0x800 + 4 * i) & 0x80000000u) ++smrValid;
+#endif
     }
   }
   // GMU: needs CX power and the CX GMU clock.
