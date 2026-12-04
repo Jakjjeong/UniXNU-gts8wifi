@@ -84,6 +84,8 @@ jobs:
         run: python3 device/scripts/export-macos-roots.py "$RUNNER_TEMP/roots" --os macos-27
 
       - name: Make the Data seed
+        # scripts/make-gts8-data-seed.py: make-macos-data-seed.py plus no screen lock or screen saver, the Accessibility
+        # Keyboard and no display sleep (touch only, no keyboard yet).
         if: inputs.seed
         working-directory: UniXNU
         env:
@@ -105,10 +107,11 @@ jobs:
           echo "OS image: $os_image"
           mkdir -p "$RUNNER_TEMP/seed"
           python3 -c 'import json, os; print(json.dumps({"name": "admin", "password": os.environ["UNIXNU_LAB_PASSWORD"], "real_name": "Admin"}))' \
-            | sudo python3 scripts/make-macos-data-seed.py "$os_image" "$RUNNER_TEMP/seed/data.dbr" --gib "$DATA_GIB" \
+            | sudo python3 ../device/scripts/make-gts8-data-seed.py "$os_image" "$RUNNER_TEMP/seed/data.dbr" --gib "$DATA_GIB" \
                 --skip-setup --user-stdin --auto-login --volume-uuid "$DATA_VOLUME_UUID"
           sudo chown -R "$(id -u)" "$RUNNER_TEMP/seed"
           ls -la "$RUNNER_TEMP/seed"
+          shasum -a 256 "$RUNNER_TEMP/seed/data.dbr"
           mkdir -p "$RUNNER_TEMP/roots"
           tar -C "$RUNNER_TEMP/seed" -czf - . \
             | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:ARTIFACT_KEY -out "$RUNNER_TEMP/roots/data-seed.tgz.enc"
