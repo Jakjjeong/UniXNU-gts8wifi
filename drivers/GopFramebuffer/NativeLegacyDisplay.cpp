@@ -1296,6 +1296,11 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         native_legacy_direct[8]=native_legacy_direct[8]+1;
     }
     bool vsyncWanted() const {
+        // gts8wifi macOS: vsync-always=1 keeps the tick running without a registered vsync client. The macOS window server
+        // registers none, and the tick is what latches and retires its swaps (without it six swaps went out and none retired).
+        static int always=-1;
+        if(always<0){unsigned v=0;always=PE_parse_boot_argn("vsync-always",&v,sizeof(v)) && v==1;}
+        if(always)return true;
         const void *head=nullptr;memcpy(&head,reinterpret_cast<const unsigned char *>(this)+kLegacyVsyncClients,sizeof(head));return head;
     }
     // Selector 72's registration of a vsync client ends in kickSwapQueue (slot 290), which arms the tick; the tick stops by itself once
