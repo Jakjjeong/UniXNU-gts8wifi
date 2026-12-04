@@ -14,8 +14,9 @@ bound at its fileset address plus the collection slide; no original instruction 
   package/Gts8Ethernet.cpp                                 en0 (IOEthernetController, net-ether-26C5035r.json), ethernet=1
   drivers/ShengHidInput/NativeHidInput.cpp                 the touch screen's HID device (hid-device-26C5035r.json)
   package/Gts8TouchProbe.cpp, package/HidInputProbe27.cpp the touch controller and the HID start
+  package/Gts8BluetoothProbe.cpp, package/Gts8QbtBoot.c    Bluetooth M0 (bluetooth=1) over UniXNU/QcaBluetooth (qbt_core, qbt_geni, btqca)
 
-sheng's keyboard, USB, Wi-Fi, Bluetooth, video, audio DSP, battery, backlight, GPU power and AES objects are
+sheng's keyboard, USB, Wi-Fi, sheng's Bluetooth, video, audio DSP, battery, backlight, GPU power and AES objects are
 not built. The key store (KeyStoreProbe.cpp, NativeKeyStoreEvents) stays in scripts/build-macos-stubs.py, whose KeyStoreProbe.cpp
 also defines boot_progress_ext. The iPadOS 17 build keeps scripts/build-gop-legacy-display.py and package/LegacyDisplayProbe.cpp.
 """
@@ -623,15 +624,71 @@ compile_cpp(touch_sources['HidInputProbe27'][0], HID_OUT / 'HidInputProbe27.o')
 hid_objects = [hid_late, HID_OUT / 'hid-bindings.o', HID_OUT / 'hid-addresses.o', HID_OUT / 'Gts8TouchProbe.o', HID_OUT / 'HidInputProbe27.o']
 print(f'HID: {len(hid_bindings)} original IOHIDDevice bindings, vtables {hid_vtables} match the original diversities')
 
+# Bluetooth M0 (bluetooth=1): the board probe (Gts8BluetoothProbe.cpp: QCA6490 power, QUP wrapper 2 SE5 UART, firmware from the payload
+# addon) over UniXNU/QcaBluetooth at its pin (not a UniXNU submodule: QCA_BLUETOOTH_DIR, the device's drivers/QcaBluetooth, or a
+# clone under .cache): qbt_core.c, qbt_geni.c, the Linux btqca.c its tools/prepare-linux.py stages (hash-locked) and, in place of
+# qbt_linux.c, Gts8QbtBoot.c (the same adapter with a WCN6855 start). The C sources take the kernel's C flags (bsd_init.o).
+BT_OUT = OUT / 'bluetooth'
+BT_OUT.mkdir(exist_ok=True)
+QBT_PIN = 'a47409377c4f'
+bt_component = Path(os.environ['QCA_BLUETOOTH_DIR']) if os.environ.get('QCA_BLUETOOTH_DIR') else next(
+    (d / 'drivers/QcaBluetooth' for d in _device_roots if (d / 'drivers/QcaBluetooth/include/qbt.h').is_file()), ROOT / f'.cache/QcaBluetooth-{QBT_PIN}')
+if not (bt_component / 'include/qbt.h').is_file():
+    subprocess.run(['git', 'clone', '-q', 'https://github.com/UniXNU/QcaBluetooth.git', str(bt_component)], check=True)
+    subprocess.run(['git', '-C', str(bt_component), 'checkout', '-q', QBT_PIN], check=True)
+bt_head = subprocess.run(['git', '-C', str(bt_component), 'rev-parse', 'HEAD'], capture_output=True, text=True).stdout.strip()
+require(bt_head.startswith(QBT_PIN), f'QcaBluetooth {bt_component} is {bt_head}, not the pin {QBT_PIN}')
+subprocess.run([sys.executable, str(bt_component / 'tools/prepare-linux.py')], check=True)
+bt_sources = {stem: sorted(ROOT.glob(f'kits/*/{stem}')) for stem in ('Gts8BluetoothProbe.cpp', 'Gts8QbtBoot.c', 'Gts8QbtBoot.h')}
+for stem, found in bt_sources.items():
+    require(len(found) == 1, f'Expected one device package with {stem}, found {found}')
+bt_board = bt_sources['Gts8BluetoothProbe.cpp'][0].parent
+bt_includes = [x for d in (bt_component / 'include', bt_component / 'src', bt_component / 'shim', bt_component / 'out/linux', bt_board)
+               for x in ('-I', str(d))]
+bt_c = json.loads((ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/bsd_init.o.json').read_text().strip().rstrip(','))
+
+
+def compile_c(src, dst, extra=()):
+    cmd, args, i = [], bt_c['arguments'], 0
+    while i < len(args):
+        value = args[i]
+        if value == bt_c['file']:
+            cmd.append(str(src))
+        elif value == '-o':
+            cmd += ['-o', str(dst)]
+            i += 1
+        elif value in ('-MF', '-MT', '-MJ'):
+            i += 1
+        elif value == '-Xclang' and args[i + 1].startswith('-W'):
+            i += 1
+        elif not value.startswith('-W') and value not in ('-MD', '-MP'):
+            cmd.append(value)
+        i += 1
+    # The locked Linux and component sources are built as they are: no warnings as errors.
+    run(cmd + ['-w', *extra], cwd=bt_c['directory'])
+
+
+bt_c_sources = [bt_component / 'src/qbt_core.c', bt_component / 'src/qbt_geni.c', bt_component / 'out/linux/btqca.c',
+                bt_sources['Gts8QbtBoot.c'][0]]
+bt_objects = []
+for source in bt_c_sources:
+    compile_c(source, BT_OUT / (source.stem + '.o'), bt_includes)
+    bt_objects.append(BT_OUT / (source.stem + '.o'))
+compile_cpp(bt_sources['Gts8BluetoothProbe.cpp'][0], BT_OUT / 'Gts8BluetoothProbe.o',
+            ('-mgeneral-regs-only', '-Wno-missing-designated-field-initializers', '-Wno-missing-field-initializers', *bt_includes))
+bt_objects.append(BT_OUT / 'Gts8BluetoothProbe.o')
+print(f'Bluetooth: QcaBluetooth {bt_head[:12]} from {bt_component}, {len(bt_objects)} objects')
+
 archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
 run(['xcrun', 'ar', 'rcs', archive, late, OUT / 'original-bindings.o', OUT / 'original-addresses.o', OUT / 'LegacyDisplayProbe27.o',
-     OUT / 'LegacyDisplaySupport27.o', gop_late, *eth_objects, *hid_objects])
+     OUT / 'LegacyDisplaySupport27.o', gop_late, *eth_objects, *hid_objects, *bt_objects])
 sources = [ROOT / 'drivers/GopFramebuffer' / name for name in (
     'NativeLegacyDisplay.cpp', 'NativeLegacyRequest.h', 'NativeGOPPresenter.cpp', 'NativeGOPWire.h', 'NativeGpuTrace.h',
     'NativeHalfCodes.h', 'NativeLatchSchedule.h', 'NativeScanReturn.h', 'NativeSnapshotPin.h', 'NativeTimedPresent.h')]
 sources += [source, ROOT / 'scripts' / ABI_PATH.name, eth_source, eth_abi_path]
 sources += [hid_device_source, hid_abi_path, *touch_sources['Gts8TouchProbe'], *touch_sources['HidInputProbe27']]
+sources += [*bt_sources['Gts8BluetoothProbe.cpp'], *bt_sources['Gts8QbtBoot.c'], *bt_sources['Gts8QbtBoot.h'], *bt_c_sources[:3]]
 
 
 def source_name(path):

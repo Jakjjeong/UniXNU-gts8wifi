@@ -1,0 +1,485 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Galaxy Tab S8 (SM-X700) Bluetooth, milestone M0: the Bluetooth side of the QCA6490 (WCN6855 family) brought up on the GENI UART
+// and its firmware downloaded, with every step in the kernel log ("gts8-bt: ..."). No host stack, no /dev/cu.BLTH yet.
+//
+// Hardware (vendor DTS gts8wifi-rev8.dts): bt_qca6490 (qcom,qca6490): BT_EN GPIO81, WL_EN GPIO80 (left alone), SW_CTRL GPIO82,
+// XO clock request GPIO204; supplies pm8350 s11 (aon/dig), pm8350c s1 (rfa1), pm8350 s12 (rfa2), pmr735a l7 (asd), all RPMh.
+// UART: qcom,qup_uart@894000 (msm-geni-serial-hs, QUP wrapper 2 SE5, wrapper qupv3_2_geni_se@8c0000, apps SMMU stream 0x483),
+// SPI 0x24b (not used: this file polls), pins GPIO76-79 CTS/RTS/TX/RX function qup20 (function 1, pinctrl-sm8450.c).
+//
+// Power: the RPMh rails are only read (PMIC registers through the SPMI observer channel); nothing here votes RPMh. A required rail
+// that reads off stops the bring-up unless bluetooth=2. The sequence of BT_EN/XO follows Samsung's btpower.c (sm8450 kernel):
+// BT_EN low 50 ms, 100 ms for AON to discharge (WLAN off), XO high 100-200 us before BT_EN, kept 4-6 ms after, SW_CTRL checked 50 ms
+// later. The UART pins stay GPIOs (the "default" state) until the controller is out of reset, then take qup20 ("active" state).
+//
+// Protocol: UniXNU/QcaBluetooth (qbt_core.c H4 framing, qbt_geni.c GENI SE DMA, qbt_linux.c + Linux btqca.c) through
+// Gts8QbtBoot.c (the WCN6855 start). The firmware (qca/hpbtfw<rom>.tlv, qca/hpnv<rom>[g].bin) comes from the boot payload's GPU
+// addon, entries gts8-firmware/bt/<name> (scripts/addon-add-firmware.py --bt on the build host), copied before
+// boot-payload-release frees the addon.
+//
+// Boot arguments: bluetooth=1 (on), bluetooth=2 (also with a required rail reading off), bt-baud=<3200000|3000000|115200>.
+#include <stdint.h>
+#include <stddef.h>
+#include <IOKit/IOLib.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#include <pexpert/pexpert.h>
+#include <kern/thread.h>
+#include <kern/clock.h>
+#include <mach/mach_time.h>
+#include <sys/errno.h>
+#include "SmmuBypass.h"
+#include "qbt.h"
+#include "qbt_geni.h"
+#include "Gts8QbtBoot.h"
+
+extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+// NativeRamBlock.cpp: the boot payload's GPU addon (NGPUADD2) while it is still mapped.
+extern "C" int native_ram_block_gpu_addon(const uint8_t **data, uint64_t *bytes);
+// LegacyDisplayProbe27.cpp: set when the touch start (which configures the apps SMMU for wrapper 1) has returned.
+extern "C" volatile uint32_t gts8_input_done;
+
+#define LOG(fmt, ...) printf("gts8-bt: " fmt "\n", ##__VA_ARGS__)
+
+namespace {
+constexpr uint64_t kGcc = 0x00100000, kTlmm = 0x0f100000, kSe = 0x00894000, kWrapper = 0x008c0000, kSmmu = 0x15000000,
+                   kSpmiCore = 0x0c400000, kSpmiObs = 0x0c440000;
+constexpr uint16_t kStream = 0x483;   // qupv3_2_geni_se@8c0000: iommus = <&apps_smmu 0x483 0x0>
+constexpr unsigned kCts = 76, kRts = 77, kTx = 78, kRx = 79, kWlEn = 80, kBtEn = 81, kSwCtrl = 82, kXo = 204;
+// GCC (gcc-sm8450.c): wrapper 2 votes in 0x62010 (core 0, s_ahb 1, m_ahb 2, core_2x 3, s5 9), their halt registers, the SE5 RCG
+// (cmd_rcgr 0x2e618, 16-bit M/N, parent map 0: TCXO 0, GPLL0 1, GPLL0 even 6) and the GPLL0 vote (0x62018 bit 0, mode at 0).
+constexpr uint32_t kVote2 = 0x62010, kVoteCore = 1u << 0, kVoteSAhb = 1u << 1, kVoteMAhb = 1u << 2, kVoteCore2x = 1u << 3,
+                   kVoteS5 = 1u << 9, kCbcrS5 = 0x2e610, kCbcrMAhb = 0x2e004, kCbcrSAhb = 0x2e008, kCbcrCore = 0x33280,
+                   kCbcrCore2x = 0x3328c, kRcg = 0x2e618, kGpll0Vote = 0x62018;
+constexpr size_t kDmaBytes = 16384;
+
+vm_offset_t gcc, se, wrapper, tlmmUart, tlmmXo, smmuBase, spmiCore, spmiObs;
+inline uint32_t rd(vm_offset_t base, uint32_t off) { return *reinterpret_cast<volatile uint32_t *>(base + off); }
+inline void wr(vm_offset_t base, uint32_t off, uint32_t value) {
+  *reinterpret_cast<volatile uint32_t *>(base + off) = value;
+  __asm__ volatile("dsb sy" ::: "memory");
+}
+uint64_t nowNs(void *) { uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns; }
+
+// ---- PMIC rails, read only: the SPMI arbiter v7 observer channel of EE 0 (spmi-pmic-arb.c: APID map at core 0x2000 + 4n, PPID in
+// bits 19:8; observer at 0x20 * apid; EXT_READL = opcode 1; STATUS 0x08 bit 0 done, bits 3:1 errors; RDATA0 0x18). PMIC5
+// regulator peripherals (qcom_spmi-regulator.c, pm6125/pm8150 layout): S<n> at 0x1400 + 0x300 (n - 1), L<n> at 0x4000 + 0x100 (n - 1);
+// TYPE 0x04 (3 buck, 4 LDO, 0x1c FTS), SUBTYPE 0x05, STATUS1 0x08, VOLTAGE 0x40/0x41 (mV), MODE 0x45, EN_CTL 0x46 (bit 7).
+int spmiApid(uint8_t sid, uint8_t periph) {
+  const uint32_t count = rd(spmiCore, 4) & 0x7ff;
+  for (uint32_t apid = 0; apid < count && 0x2000 + 4 * apid < 0x3000; ++apid)
+    if (((rd(spmiCore, 0x2000 + 4 * apid) >> 8) & 0xfff) == ((uint32_t(sid) << 8) | periph)) return int(apid);
+  return -1;
+}
+int spmiRead(int apid, uint8_t reg) {
+  const vm_offset_t ch = spmiObs + 0x20u * unsigned(apid);
+  wr(ch, 0x00, (1u << 27) | (uint32_t(reg) << 4));
+  uint32_t st = 0;
+  for (unsigned i = 0; i < 1000; ++i) {
+    st = rd(ch, 0x08);
+    if (st & 1u) break;
+    IODelay(1);
+  }
+  if (!(st & 1u) || (st & 0xeu)) return -1;
+  return int(rd(ch, 0x18) & 0xff);
+}
+struct Rail { const char *name; uint8_t sid; uint16_t base; bool required; };
+const Rail kRails[] = {
+    {"pm8350 s11 (vdd-aon/dig, 0.966 V)", 1, 0x3200, true},
+    {"pm8350c s1 (vdd-rfa1, 1.9-2.1 V)", 2, 0x1400, true},
+    {"pm8350 s12 (vdd-rfa2, 1.35 V)", 1, 0x3500, true},
+    {"pmr735a l7 (vdd-asd, 2.8 V)", 4, 0x4600, false},
+};
+// Returns the number of required rails that read off.
+unsigned readRails() {
+  spmiCore = ml_io_map(kSpmiCore, 0x3000);
+  spmiObs = ml_io_map(kSpmiObs, 0x8000);
+  if (!spmiCore || !spmiObs) { LOG("rails: SPMI arbiter not mapped, rails not read"); return 0; }
+  const uint32_t version = rd(spmiCore, 0);
+  if (version < 0x70000000u) { LOG("rails: SPMI arbiter version %08x is not v7, rails not read", version); return 0; }
+  unsigned off = 0;
+  for (const Rail &rail : kRails) {
+    const int apid = spmiApid(rail.sid, uint8_t(rail.base >> 8));
+    if (apid < 0) { LOG("rails: %s: SID %u peripheral %04x not in the APID map (unknown)", rail.name, rail.sid, rail.base); continue; }
+    const int type = spmiRead(apid, 0x04), subtype = spmiRead(apid, 0x05), status = spmiRead(apid, 0x08),
+              lsb = spmiRead(apid, 0x40), msb = spmiRead(apid, 0x41), mode = spmiRead(apid, 0x45), en = spmiRead(apid, 0x46);
+    const bool known = type == 0x03 || type == 0x04 || type == 0x1c;
+    const bool on = known && en >= 0 && status >= 0 && ((en & 0x80) || (status & 0x80));
+    const unsigned mv = lsb >= 0 && msb >= 0 ? unsigned(lsb) | (unsigned(msb) << 8) : 0;
+    LOG("rails: %s: SID %u %04x apid %d type %02x/%02x status %02x en %02x mode %02x %u mV: %s", rail.name, rail.sid, rail.base,
+        apid, type & 0xff, subtype & 0xff, status & 0xff, en & 0xff, mode & 0xff, mv,
+        !known ? "unknown (not a regulator peripheral)" : on ? "on" : "OFF");
+    if (known && !on && rail.required) ++off;
+  }
+  return off;
+}
+
+// ---- TLMM (pinctrl-sm8450.c: 0x1000 per GPIO; CTL: pull 1:0, function 5:2, drive 8:6, OE 9, egpio present 11 / enable 12;
+// IO: in 0, out 1).
+vm_offset_t pinBase(unsigned gpio) { return gpio == kXo ? tlmmXo : tlmmUart + (gpio - kCts) * 0x1000u; }
+void logPin(unsigned gpio, const char *name) {
+  const uint32_t ctl = rd(pinBase(gpio), 0), io = rd(pinBase(gpio), 4);
+  LOG("gpio %u (%s): ctl %08x (function %u pull %u %u mA oe %u) in %u out %u", gpio, name, ctl, (ctl >> 2) & 15, ctl & 3,
+      ((ctl >> 6) & 7) * 2 + 2, (ctl >> 9) & 1, io & 1, (io >> 1) & 1);
+}
+void pinCtl(unsigned gpio, uint32_t ctl) {
+  uint32_t keep = 0;
+  if (gpio == kXo) {
+    // An eGPIO (PINGROUP 204 ... egpio): with the eGPIO present, a TLMM function also sets EGPIO_ENABLE (msm_pinmux_set_mux).
+    const uint32_t old = rd(pinBase(gpio), 0);
+    if (old & (1u << 11)) keep = (1u << 11) | (1u << 12);
+  }
+  wr(pinBase(gpio), 0, ctl | keep);
+}
+void pinOut(unsigned gpio, bool high) { wr(pinBase(gpio), 4, high ? 2u : 0u); }
+bool pinIn(unsigned gpio) { return rd(pinBase(gpio), 4) & 1u; }
+
+// ---- The SE5 serial clock: GPLL0 even (300 MHz) through M/N. 115200 x 16: 7.3728 MHz = 300 x 384/15625 (ftbl_gcc_qupv3_wrap0_s0);
+// 3.2 M x 16: 51.2 MHz = 300 x 64/375; 3 M x 16: 48 MHz = 300 x 4/25 (the table's entry).
+bool rcgSet(uint32_t m, uint32_t n, uint32_t *hz) {
+  const uint32_t mask = 0xffff;
+  wr(gcc, kRcg + 8, (rd(gcc, kRcg + 8) & ~mask) | m);
+  wr(gcc, kRcg + 12, (rd(gcc, kRcg + 12) & ~mask) | (~(n - m) & mask));
+  uint32_t d = n;
+  if (d < m) d = m;
+  if (d > 2 * (n - m)) d = 2 * (n - m);
+  wr(gcc, kRcg + 16, (rd(gcc, kRcg + 16) & ~mask) | (~d & mask));
+  // clk-rcg2.c: SRC_DIV 4:0 (1 = divide by 1), SRC_SEL 10:8 (6 = GPLL0 even), MODE 13:12 (2 = dual edge), HW_CLK_CTRL 20.
+  uint32_t cfg = rd(gcc, kRcg + 4) & ~(0x1fu | (7u << 8) | (3u << 12) | (1u << 20));
+  cfg |= 1u | (6u << 8) | (m != n ? 2u << 12 : 0) | (1u << 20);
+  wr(gcc, kRcg + 4, cfg);
+  wr(gcc, kRcg, rd(gcc, kRcg) | 1u);
+  unsigned i = 0;
+  for (; i < 1000 && (rd(gcc, kRcg) & 1u); ++i) IODelay(1);
+  if (rd(gcc, kRcg) & 1u) {
+    // The update latches only with the root on: force it on for the update (clk_rcg2_shared's force_on), then release it.
+    wr(gcc, kRcg, rd(gcc, kRcg) | 2u | 1u);
+    for (i = 0; i < 1000 && (rd(gcc, kRcg) & 1u); ++i) IODelay(1);
+    wr(gcc, kRcg, rd(gcc, kRcg) & ~2u);
+  }
+  const bool ok = !(rd(gcc, kRcg) & 1u);
+  *hz = uint32_t(300000000ull * m / n);
+  LOG("clock: SE5 source %u Hz (GPLL0 even x %u/%u): cmd %08x cfg %08x m %08x n %08x d %08x %s", *hz, m, n, rd(gcc, kRcg),
+      rd(gcc, kRcg + 4), rd(gcc, kRcg + 8), rd(gcc, kRcg + 12), rd(gcc, kRcg + 16), ok ? "updated" : "UPDATE PENDING");
+  return ok;
+}
+int sourceFor(uint32_t baud, uint32_t *hz) {
+  switch (baud) {
+  case 115200: return rcgSet(384, 15625, hz) ? 0 : -EIO;
+  case 3000000: return rcgSet(4, 25, hz) ? 0 : -EIO;
+  case 3200000: return rcgSet(64, 375, hz) ? 0 : -EIO;
+  default: return -EINVAL;
+  }
+}
+
+// ---- The executor: one thread, polled (no interrupt is attached).
+struct qbt_geni geni;
+struct qbt *core;
+IOBufferMemoryDescriptor *dmaMemory;
+uint8_t *dmaVirt;
+uint64_t dmaPhys;
+uint32_t pending;
+void wake(void *) { __atomic_store_n(&pending, 1u, __ATOMIC_RELEASE); }
+void waitUntil(void *, uint64_t deadline) {
+  if (__atomic_exchange_n(&pending, 0u, __ATOMIC_ACQ_REL)) return;
+  const uint64_t t = nowNs(nullptr);
+  if (deadline <= t) return;
+  const uint64_t left = deadline - t;
+  // Polled: sleep a millisecond when the next event is that far, otherwise spin up to 100 us.
+  if (left >= 1000000) IOSleep(1);
+  else IODelay(unsigned(left > 100000 ? 100 : left / 1000 + 1));
+}
+uint32_t seRead(void *, uint32_t reg) { return rd(se, reg); }
+void seWrite(void *, uint32_t reg, uint32_t value) { wr(se, reg, value); }
+void barrier(void *) { __asm__ volatile("dsb sy" ::: "memory"); }
+void dmaSync(void *, const struct qbt_dma_buffer *buffer, size_t bytes, bool device, bool tx) {
+  if (bytes && (device || !tx)) {
+    uint64_t ctr;
+    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+    const size_t line = 4u << ((ctr >> 16) & 15);
+    uintptr_t at = reinterpret_cast<uintptr_t>(buffer->bytes) & ~(line - 1);
+    const uintptr_t end = reinterpret_cast<uintptr_t>(buffer->bytes) + bytes;
+    for (; at < end; at += line) {
+      if (tx) __asm__ volatile("dc cvac, %0" ::"r"(at) : "memory");
+      else if (device) __asm__ volatile("dc civac, %0" ::"r"(at) : "memory");
+      else __asm__ volatile("dc ivac, %0" ::"r"(at) : "memory");
+    }
+  }
+  __asm__ volatile("dsb sy" ::: "memory");
+}
+void irqMask(void *, bool) {}
+uint64_t rxBytes = 0;
+size_t receive(void *, const uint8_t *bytes, size_t n) {
+  rxBytes += n;
+  return core ? qbt_receive(core, bytes, n) : n;
+}
+void pump(void *) {
+  if (qbt_geni_service(&geni)) wake(nullptr);
+  if (geni.state == QBT_GENI_FAILED && core) qbt_fail(core, geni.error);
+}
+int quiesce() {
+  const uint64_t end = nowNs(nullptr) + 40000000ull;
+  for (;;) {
+    const int e = qbt_geni_quiesce(&geni);
+    if (!e) return 0;
+    if (e != -EINPROGRESS && e != -EBUSY) return e;
+    pump(nullptr);
+    if (geni.state == QBT_GENI_STOPPED) return 0;
+    if (nowNs(nullptr) >= end) return -ETIMEDOUT;
+    uint64_t next = qbt_geni_deadline(&geni);
+    if (next > end) next = end;
+    waitUntil(nullptr, next);
+  }
+}
+size_t uartWrite(void *, const uint8_t *p, size_t n) { return qbt_geni_write(&geni, p, n); }
+bool uartDrained(void *) { return qbt_geni_drained(&geni); }
+int uartFlow(void *, bool enabled) { qbt_geni_set_flow(&geni, enabled); return 0; }
+int uartSpeed(void *, uint32_t baud) {
+  int e = quiesce();
+  uint32_t hz = 0;
+  if (!e) e = sourceFor(baud, &hz);
+  if (!e) e = qbt_geni_set_rate(&geni, baud, hz, 16);
+  if (!e) e = qbt_geni_resume(&geni);
+  LOG("UART %s at %u baud (source %u Hz, divider %u) (%d)", e ? "NOT restarted" : "restarted", baud, hz,
+      hz && baud ? (hz + baud * 8) / (baud * 16) : 0, e);
+  return e;
+}
+// In-band sleep would gate the UART clock; with no RX wake interrupt this board keeps it on.
+int uartClock(void *, bool on) { return on ? 0 : -EBUSY; }
+void *allocate(void *, size_t n) { return IOMallocData(n); }
+void release(void *, void *p, size_t n) { IOFreeData(p, n); }
+void logLine(void *, int level, const char *line) { LOG("%s%s", level <= 3 ? "error: " : "", line); }
+
+// ---- Firmware: gts8-firmware/bt/<name> entries of the addon (NGPUADD2: 24-byte header; per entry path length, mode, size,
+// packed size, the NUL-terminated path and a zlib stream of stored blocks, each padded to 8 bytes), copied into wired memory.
+struct FirmwareFile { char name[40]; uint8_t *data; uint32_t size; };
+FirmwareFile gFiles[12];
+unsigned gFileCount, gFirmwareState;   // state: 0 not read, 1 read, 2 no addon, 3 malformed addon
+constexpr char kPrefix[] = "gts8-firmware/bt/";
+void preloadFirmware() {
+  if (gFirmwareState) return;
+  const uint8_t *a = nullptr; uint64_t n = 0;
+  if (!native_ram_block_gpu_addon(&a, &n) || !a || n < 24 || memcmp(a, "NGPUADD2", 8)) { gFirmwareState = 2; return; }
+  uint32_t count; memcpy(&count, a + 8, 4);
+  uint64_t at = 24;
+  gFirmwareState = 1;
+  for (uint32_t i = 0; i < count && at + 24 <= n; ++i) {
+    uint32_t plen, mode; uint64_t bytes, packed;
+    memcpy(&plen, a + at, 4); memcpy(&mode, a + at + 4, 4); memcpy(&bytes, a + at + 8, 8); memcpy(&packed, a + at + 16, 8);
+    at += 24;
+    if (!plen || plen > 160 || at + plen > n) { gFirmwareState = 3; return; }
+    const char *path = reinterpret_cast<const char *>(a + at);
+    at += (plen + 7) & ~7u;
+    if (packed > n - at) { gFirmwareState = 3; return; }
+    const uint8_t *z = a + at;
+    at += (packed + 7) & ~7ull;
+    const size_t prefix = sizeof(kPrefix) - 1;
+    if (plen <= prefix + 1 || strncmp(path, kPrefix, prefix) || path[plen - 1] || plen - 1 - prefix >= sizeof(gFiles[0].name)) continue;
+    if (!bytes || bytes > (1u << 22) || packed < 2 || gFileCount == sizeof(gFiles) / sizeof(gFiles[0])) continue;
+    uint8_t *out = static_cast<uint8_t *>(IOMallocAligned(bytes, 4096));
+    if (!out) continue;
+    uint64_t zAt = 2, done = 0;
+    bool last = false;
+    while (!last && zAt + 5 <= packed) {
+      const uint8_t h = z[zAt];
+      last = h & 1;
+      if (h & 6) break;   // not a stored block
+      uint16_t len, nlen; memcpy(&len, z + zAt + 1, 2); memcpy(&nlen, z + zAt + 3, 2);
+      zAt += 5;
+      if (uint16_t(~nlen) != len || zAt + len > packed || done + len > bytes) break;
+      memcpy(out + done, z + zAt, len);
+      zAt += len; done += len;
+    }
+    if (done != bytes) { IOFreeAligned(out, bytes); continue; }
+    FirmwareFile &f = gFiles[gFileCount++];
+    memcpy(f.name, path + prefix, plen - 1 - prefix + 1);
+    f.data = out; f.size = uint32_t(bytes);
+  }
+}
+int firmwareGet(void *, const char *name, const uint8_t **data, size_t *size) {
+  if (!name || strncmp(name, "qca/", 4)) return -ENOENT;
+  for (unsigned i = 0; i < gFileCount; ++i) {
+    if (!strcmp(gFiles[i].name, name + 4)) {
+      *data = gFiles[i].data; *size = gFiles[i].size;
+      LOG("firmware %s: %u bytes from the addon (gts8-firmware/bt/%s)", name, gFiles[i].size, gFiles[i].name);
+      return 0;
+    }
+  }
+  LOG("firmware %s: not in the addon", name);
+  return -ENOENT;
+}
+void firmwarePut(void *, const uint8_t *, size_t) {}   // the copies stay for a later start
+
+// GENI: stop whatever the boot firmware left running (sheng's stopEngine; geni-se.h: M_CMD_CTRL 0x604 / S_CMD_CTRL 0x634 abort,
+// DMA FSM resets 0xc58 / 0xd58, SE_DMA_DEBUG_REG0 0xe40).
+int stopEngine() {
+  wr(se, 0xe1c, 0);
+  if ((rd(se, 0x40) & 0x1001) || (rd(se, 0xe40) & 3)) {
+    wr(se, 0x604, 2); wr(se, 0x634, 2);
+    unsigned i = 0;
+    for (; i < 1000 && (rd(se, 0x40) & 0x1001); ++i) IODelay(1);
+    if (i == 1000) return -ETIMEDOUT;
+    wr(se, 0xc58, 1); wr(se, 0xd58, 1);
+    for (i = 0; i < 1000 && (rd(se, 0xe40) & 3); ++i) IODelay(1);
+    if (i == 1000) return -ETIMEDOUT;
+  }
+  wr(se, 0x618, 0xffffffff); wr(se, 0x648, 0xffffffff); wr(se, 0xc44, 0xffffffff); wr(se, 0xd44, 0xffffffff);
+  return 0;
+}
+
+unsigned gMode;
+uint32_t gBaud = 3200000;
+
+void powerDown(const char *why) {
+  pinOut(kBtEn, false);
+  pinOut(kXo, false);
+  LOG("BT_EN low again: %s", why);
+}
+
+void bringUp() {
+  LOG("M0 start (bluetooth=%u, target baud %u, firmware: %u files from the addon, state %u)", gMode, gBaud, gFileCount, gFirmwareState);
+  for (unsigned i = 0; i < gFileCount; ++i) LOG("addon file gts8-firmware/bt/%s: %u bytes", gFiles[i].name, gFiles[i].size);
+  gcc = ml_io_map(kGcc, 0x80000);
+  se = ml_io_map(kSe, 0x4000);
+  wrapper = ml_io_map(kWrapper, 0x2000);
+  tlmmUart = ml_io_map(kTlmm + kCts * 0x1000ull, 7 * 0x1000);
+  tlmmXo = ml_io_map(kTlmm + kXo * 0x1000ull, 0x1000);
+  smmuBase = ml_io_map(kSmmu, 0xd0000);
+  if (!gcc || !se || !wrapper || !tlmmUart || !tlmmXo || !smmuBase) { LOG("stop: registers not mapped"); return; }
+
+  // 1. Rails and pins as the boot firmware left them.
+  const unsigned railsOff = readRails();
+  static const char *const names[] = {"CTS", "RTS", "TX", "RX", "WL_EN", "BT_EN", "SW_CTRL"};
+  for (unsigned g = kCts; g <= kSwCtrl; ++g) logPin(g, names[g - kCts]);
+  logPin(kXo, "XO_CLK");
+  if (railsOff && gMode < 2) { LOG("stop: %u required rail(s) read off; not voting RPMh (bluetooth=2 tries anyway)", railsOff); return; }
+  if (pinIn(kWlEn)) LOG("note: WL_EN is high (WLAN powered by someone else); left as it is");
+
+  // 2. Wrapper 2 clocks (shared votes: setting a bit never turns another master's clock off).
+  const uint32_t vote = rd(gcc, kVote2), gpll0 = rd(gcc, 0);
+  LOG("clock: vote %08x gpll0 mode %08x (vote %08x) cbcr s5 %08x m-ahb %08x s-ahb %08x core %08x core2x %08x rcg %08x/%08x", vote,
+      gpll0, rd(gcc, kGpll0Vote), rd(gcc, kCbcrS5), rd(gcc, kCbcrMAhb), rd(gcc, kCbcrSAhb), rd(gcc, kCbcrCore), rd(gcc, kCbcrCore2x),
+      rd(gcc, kRcg), rd(gcc, kRcg + 4));
+  wr(gcc, kGpll0Vote, rd(gcc, kGpll0Vote) | 1u);
+  wr(gcc, kVote2, vote | kVoteCore | kVoteSAhb | kVoteMAhb | kVoteCore2x | kVoteS5);
+  unsigned i = 0;
+  for (; i < 1000 && (rd(gcc, kCbcrS5) & 0x80000000u); ++i) IODelay(1);
+  LOG("clock: voted %08x after %u us: cbcr s5 %08x core %08x core2x %08x gpll0 %08x", rd(gcc, kVote2), i, rd(gcc, kCbcrS5),
+      rd(gcc, kCbcrCore), rd(gcc, kCbcrCore2x), rd(gcc, 0));
+  if (rd(gcc, kCbcrS5) & 0x80000000u) { LOG("stop: the SE5 serial clock stays off"); return; }
+  uint32_t hz = 0;
+  if (sourceFor(115200, &hz)) { LOG("stop: SE5 source clock not set"); return; }
+
+  // 3. The serial engine: UART microcode (protocol 2), wrapper version.
+  const uint32_t fw = rd(se, 0x68), status = rd(se, 0x40), ifd = rd(se, 0x64), hw = rd(se, 0xe24), hw1 = rd(se, 0xe28);
+  LOG("uart: SE5 fw %08x (protocol %u, version %u.%u) status %08x if-disable %x hw %08x/%08x, wrapper version %08x", fw, (fw >> 8) & 0xff,
+      (fw >> 4) & 15, fw & 15, status, ifd, hw, hw1, rd(wrapper, 4));
+  if (((fw >> 8) & 0xff) != 2) { LOG("stop: SE5 does not run the UART protocol"); return; }
+
+  // 4. DMA memory behind a pass-through stream mapping of the wrapper (stream 0x483).
+  dmaMemory = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous, kDmaBytes,
+                                                               0xfffffff000ULL);
+  if (dmaMemory && dmaMemory->prepare() == kIOReturnSuccess) {
+    dmaVirt = static_cast<uint8_t *>(dmaMemory->getBytesNoCopy());
+    dmaPhys = dmaMemory->getPhysicalSegment(0, nullptr);
+  }
+  if (!dmaVirt || !dmaPhys) { LOG("stop: no DMA memory"); return; }
+  {
+    struct smmu_io io = {reinterpret_cast<void *>(smmuBase), [](void *c, unsigned o) { return rd(reinterpret_cast<vm_offset_t>(c), o); },
+                         [](void *c, unsigned o, uint32_t v) { wr(reinterpret_cast<vm_offset_t>(c), o, v); }};
+    struct smmu_plan plan = smmu_plan_bypass(&io, kStream, dmaPhys, kDmaBytes);
+    const char *error = smmu_configure_bypass(&io, &plan, kStream);
+    LOG("dma: %u bytes at %llx, SMMU stream %x slot %u bank %u%s%s: %s", unsigned(kDmaBytes), (unsigned long long)dmaPhys, kStream, plan.slot,
+        plan.bank, plan.reuse ? " (reused)" : "", plan.bank_ready ? " (bank ready)" : "", error ? error : "ok");
+    if (error) return;
+  }
+
+  // 5. The UART engine, prepared at 115200 but not started.
+  int e = stopEngine();
+  struct qbt_dma_buffer tx = {dmaVirt, dmaPhys, QBT_GENI_TX_SIZE}, rx[QBT_GENI_RX_COUNT];
+  for (unsigned b = 0; b < QBT_GENI_RX_COUNT; ++b)
+    rx[b] = {dmaVirt + 4096 + b * QBT_GENI_RX_SIZE, dmaPhys + 4096 + b * QBT_GENI_RX_SIZE, QBT_GENI_RX_SIZE};
+  struct qbt_geni_ops ops = {nullptr, seRead, seWrite, barrier, dmaSync, nowNs, irqMask, wake, receive};
+  if (!e) e = qbt_geni_prepare(&geni, &ops, &tx, rx);
+  if (!e) e = qbt_geni_set_rate(&geni, 115200, hz, 16);
+  if (e) { LOG("stop: UART engine not prepared (%d), status %08x", e, rd(se, 0x40)); return; }
+  struct qbt_platform platform = {nullptr, allocate, release, nowNs, uartWrite, uartDrained, uartSpeed, uartFlow, uartClock, pump,
+                                  waitUntil, receive, firmwareGet, firmwarePut, logLine, nullptr};
+  core = qbt_create(&platform);
+  if (!core) { LOG("stop: no memory for the protocol state"); return; }
+
+  // 6. Power: Samsung btpower.c bt_configure_gpios(on), WLAN off. UART pins in their default (GPIO) state first.
+  pinCtl(kCts, 0); pinCtl(kRts, 1); pinCtl(kTx, 3); pinCtl(kRx, 1);
+  if (!((rd(pinBase(kSwCtrl), 0) >> 2) & 15)) pinCtl(kSwCtrl, rd(pinBase(kSwCtrl), 0) & ~(1u << 9));
+  pinOut(kBtEn, false); pinCtl(kBtEn, (1u << 9) | 1u);   // bt_en: GPIO, 2 mA, output low, pull-down
+  LOG("BT_EN low, SW_CTRL %u", pinIn(kSwCtrl));
+  IOSleep(50);
+  if (!pinIn(kWlEn)) IOSleep(100);   // WLAN off: BT_EN_DEFAULT_DELAY for the AON output to discharge
+  pinOut(kXo, true); pinCtl(kXo, 1u << 9);
+  IODelay(150);
+  pinOut(kBtEn, true);
+  LOG("BT_EN high (XO_CLK high %u, BT_EN reads %u)", pinIn(kXo), pinIn(kBtEn));
+  IODelay(5000);
+  pinOut(kXo, false);
+  IOSleep(50);
+  const bool swCtrl = pinIn(kSwCtrl);
+  LOG("SW_CTRL %s 55 ms after BT_EN", swCtrl ? "seen high: the controller is out of reset" : "still LOW (continuing)");
+  logPin(kBtEn, "BT_EN");
+  logPin(kSwCtrl, "SW_CTRL");
+  // Active state: CTS no pull, RTS pull-down, TX pull-up, RX no pull, all qup20, 2 mA.
+  pinCtl(kCts, 1u << 2); pinCtl(kRts, (1u << 2) | 1u); pinCtl(kTx, (1u << 2) | 3u); pinCtl(kRx, 1u << 2);
+  e = qbt_geni_start(&geni);
+  LOG("UART %s at 115200 (source %u Hz, divider %u, M_CLK %08x) (%d)", e ? "NOT up" : "up", hz, (hz + 921600) / 1843200, rd(se, 0x48), e);
+  if (e) { powerDown("UART not started"); return; }
+  {
+    // Bytes before the first command are the controller's own (none expected).
+    const uint64_t end = nowNs(nullptr) + 20000000ull;
+    while (nowNs(nullptr) < end) { pump(nullptr); IOSleep(1); }
+    if (rxBytes) LOG("uart: %llu bytes from the controller before the first command", (unsigned long long)rxBytes);
+  }
+
+  // 7. ROM version, baud, rampatch and NVM, HCI Reset, BD_ADDR (Gts8QbtBoot.c logs each).
+  struct gts8_qbt_report report;
+  const uint64_t started = nowNs(nullptr);
+  e = gts8_qbt_boot(core, gBaud, &report);
+  struct qbt_stats stats;
+  qbt_get_stats(core, &stats);
+  LOG("M0 %s at step %u (%d) in %llu ms: rom %04x patch %04x soc %08x, tx %llu rx %llu bytes, commands %llu, timeouts %llu, "
+      "hardware errors %llu (last %llx), uart dma tx %llu rx %llu, line errors %llu, dma errors %llu, fault %x/%x/%x/%x",
+      e ? "FAILED" : "done", report.step, e, (unsigned long long)((nowNs(nullptr) - started) / 1000000), report.rom, report.patch,
+      report.soc, (unsigned long long)stats.tx_bytes, (unsigned long long)stats.rx_bytes, (unsigned long long)stats.commands,
+      (unsigned long long)stats.timeouts, (unsigned long long)stats.hardware_errors, (unsigned long long)stats.last_hardware_error,
+      (unsigned long long)geni.stats.tx_dma, (unsigned long long)geni.stats.rx_dma, (unsigned long long)geni.stats.line_errors,
+      (unsigned long long)geni.stats.dma_errors, geni.fault_irq[0], geni.fault_irq[1], geni.fault_irq[2], geni.fault_irq[3]);
+  if (e) { powerDown("start failed"); return; }
+  // The controller stays powered with the UART running; nothing services it after a short watch.
+  const uint64_t end = nowNs(nullptr) + 5000000000ull;
+  while (nowNs(nullptr) < end) { pump(nullptr); qbt_step(core); IOSleep(5); }
+  qbt_get_stats(core, &stats);
+  LOG("after 5 s: rx %llu bytes, hardware errors %llu, wake acknowledgements sent %llu, unmatched events %llu; controller left on, idle",
+      (unsigned long long)stats.rx_bytes, (unsigned long long)stats.hardware_errors, (unsigned long long)stats.wake_ack,
+      (unsigned long long)stats.unmatched_events);
+}
+
+void btThread(void *, wait_result_t) {
+  // After the touch start: it maps wrapper 1 in the same apps SMMU stream table (no lock between the two).
+  for (unsigned t = 0; t < 300 && !gts8_input_done; ++t) IOSleep(100);
+  bringUp();
+  thread_terminate(current_thread());
+}
+}  // namespace
+
+// The late display probe (LegacyDisplayProbe27.cpp) calls this in bsd_init, before the Data mount releases the addon.
+extern "C" void gts8_bluetooth_start(void) {
+  unsigned mode = 0;
+  if (!PE_parse_boot_argn("bluetooth", &mode, sizeof(mode)) || !mode) return;
+  static bool started;
+  if (started) return;
+  started = true;
+  gMode = mode;
+  unsigned baud = 0;
+  if (PE_parse_boot_argn("bt-baud", &baud, sizeof(baud)) && (baud == 115200 || baud == 3000000 || baud == 3200000)) gBaud = baud;
+  preloadFirmware();
+  thread_t thread = THREAD_NULL;
+  if (kernel_thread_start(btThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+  else LOG("no thread");
+}
