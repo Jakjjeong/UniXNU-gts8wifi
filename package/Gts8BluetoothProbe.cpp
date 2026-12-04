@@ -212,6 +212,8 @@ size_t receive(void *, const uint8_t *bytes, size_t n) {
   rxBytes += n;
   return core ? qbt_receive(core, bytes, n) : n;
 }
+// Host side of the protocol (frames for bluetoothd once the service is on): no host at M0, so nothing is forwarded or kept.
+size_t hostReceive(void *, const uint8_t *, size_t n) { return n; }
 void pump(void *) {
   if (qbt_geni_service(&geni)) wake(nullptr);
   if (geni.state == QBT_GENI_FAILED && core) qbt_fail(core, geni.error);
@@ -403,7 +405,7 @@ void bringUp() {
   if (!e) e = qbt_geni_set_rate(&geni, 115200, hz, 16);
   if (e) { LOG("stop: UART engine not prepared (%d), status %08x", e, rd(se, 0x40)); return; }
   struct qbt_platform platform = {nullptr, allocate, release, nowNs, uartWrite, uartDrained, uartSpeed, uartFlow, uartClock, pump,
-                                  waitUntil, receive, firmwareGet, firmwarePut, logLine, nullptr};
+                                  waitUntil, hostReceive, firmwareGet, firmwarePut, logLine, nullptr};
   core = qbt_create(&platform);
   if (!core) { LOG("stop: no memory for the protocol state"); return; }
 
