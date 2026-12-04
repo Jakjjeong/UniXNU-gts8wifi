@@ -9,7 +9,8 @@ plugin's problem hook in the render server too; a refused render pipeline made a
 recorded after UniXNU's own translator patches; the glass-noise instrumentation (gts8-census.mm.inc beside this script): gpu-census=1
 (every pipeline by function, format and rescue, its binds and draws, as the render server's first telemetry rows), gpu-census-skip=<text>
 (that pipeline's draws left out), gpu-poison=N (new textures filled: 1 magenta, 2 zero into automatic heaps' textures, 3 magenta into
-those alone) and m2v-safe=1 (every runtime optimisation with a kill switch off)."""
+those alone), m2v-safe=1 (every runtime optimisation with a kill switch off) and tu-linear=N (Turnip's colour images linear instead of tiled,
+turnip-gts8-linear-switch.patch)."""
 import shutil
 import sys
 from pathlib import Path
@@ -102,12 +103,22 @@ replace(frontend, old, " if(poisonMode() || censusOn())censusTexture(handle,desc
 old = " using ull=unsigned long long;\n // Turnip's own counters"
 replace(frontend, old, " if(censusOn()){std::lock_guard<std::mutex> lock(gGcLock);censusTable([&](const char *t){row(\"%s\",t);});}\n" + old)
 plugin = 'drivers/AdrenoMetal/NativeAdrenoMetalPlugin.mm'
+# Turnip's TU_GTS8_LINEAR (turnip-gts8-linear-switch.patch beside this script, recorded last in the Mesa patch list): tu-linear=N lays
+# colour images out linearly (1 all, 2 mutable-format ones, 4 copy destinations that are not render targets, 8 render targets).
+import json
+shutil.copy(here / 'turnip-gts8-linear-switch.patch', root / 'patches/mesa/')
+inputs = root / 'scripts/data/adreno-compiler-inputs.json'
+pins = json.loads(inputs.read_text())
+pins['patches'].append('patches/mesa/turnip-gts8-linear-switch.patch')
+inputs.write_text(json.dumps(pins, indent=2) + '\n')
+print('patched scripts/data/adreno-compiler-inputs.json')
 old = '        if (bootArgSet("metal-tile=1")) setenv("NATIVE_METAL_TILE", "1", 1); else unsetenv("NATIVE_METAL_TILE");\n'
 replace(plugin, old, old + (
     "        // gts8: gpu-census=1, gpu-census-skip=<text> and gpu-poison=N (scripts/gpu-patches/gts8-census.mm.inc).\n"
     "        if (bootArgSet(\"gpu-census=1\")) setenv(\"NATIVE_METAL_CENSUS\", \"1\", 1); else unsetenv(\"NATIVE_METAL_CENSUS\");\n"
     "        {char v[48] = {}; if (bootArgValue(\"gpu-census-skip=\", v, sizeof v) && v[0]) setenv(\"NATIVE_METAL_CENSUS_SKIP\", v, 1); else unsetenv(\"NATIVE_METAL_CENSUS_SKIP\");}\n"
     "        {char v[16] = {}; if (bootArgValue(\"gpu-poison=\", v, sizeof v) && v[0]) setenv(\"NATIVE_METAL_POISON\", v, 1); else unsetenv(\"NATIVE_METAL_POISON\");}\n"
+    "        {char v[16] = {}; if (bootArgValue(\"tu-linear=\", v, sizeof v) && v[0]) setenv(\"TU_GTS8_LINEAR\", v, 1); else unsetenv(\"TU_GTS8_LINEAR\");}\n"
     "        // gts8 m2v-safe=1: every runtime optimisation with a kill switch off at once (pass fusion, in-pass feedback barriers, dynamic\n"
     "        // feedback loops, state dedup, DONT_CARE stores, Over upload/readback skips, inline encoding, lazy staging, reserve trim, the\n"
     "        // profiled autotuner); a change with it is then bisected with the single switches.\n"

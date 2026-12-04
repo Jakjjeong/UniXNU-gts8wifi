@@ -1,0 +1,38 @@
+diff --git a/src/freedreno/vulkan/tu_image.cc b/src/freedreno/vulkan/tu_image.cc
+index dc205d7..574c92f 100644
+--- a/src/freedreno/vulkan/tu_image.cc
++++ b/src/freedreno/vulkan/tu_image.cc
+@@ -691,6 +691,33 @@ tu_image_init(struct tu_device *device, struct tu_image *image,
+       ubwc_enabled = false;
+    }
+ 
++   /* gts8 (Galaxy Tab S8, boot argument tu-linear=N through the Metal plugin): TU_GTS8_LINEAR lays single-sample, single-plane,
++    * uncompressed colour images out linearly instead of in TILE6_3 tiles, to tell a tiled-layout mismatch (a backdrop read as
++    * small scrambled blocks of the right colours) from everything else. Bits: 1 every such image, 2 those created
++    * MUTABLE_FORMAT, 4 copy destinations that are not render targets, 8 render targets.
++    */
++   {
++      static int gts8_linear = -1;
++      if (gts8_linear < 0) {
++         const char *value = getenv("TU_GTS8_LINEAR");
++         gts8_linear = value ? atoi(value) : 0;
++      }
++      const VkImageUsageFlags usage = pCreateInfo->usage;
++      if (gts8_linear && !vk_format_is_depth_or_stencil(image->vk.format) &&
++          !vk_format_is_compressed(image->vk.format) &&
++          pCreateInfo->samples == VK_SAMPLE_COUNT_1_BIT &&
++          tu6_plane_count(image->vk.format) == 1 &&
++          !(pCreateInfo->flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT)) &&
++          ((gts8_linear & 1) ||
++           ((gts8_linear & 2) && (pCreateInfo->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT)) ||
++           ((gts8_linear & 4) && (usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) &&
++            !(usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) ||
++           ((gts8_linear & 8) && (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)))) {
++         force_linear_tile = true;
++         ubwc_enabled = false;
++      }
++   }
++
+    /* Layout computation begins here */
+    enum a6xx_tile_mode tile_mode = TILE6_3;
+ #if DETECT_OS_LINUX || DETECT_OS_BSD
