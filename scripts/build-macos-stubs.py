@@ -7,6 +7,7 @@ profile's patches reference them; each definition here answers as absent:
   arm64_platform_sleep_hook        ArmCpu installs its PSCI sleep here when armcpu-sleep is on; a plain pointer (NULL).
   native_exit_trace                kern_exit.c's per-exit trace (sheng's BootProcess package); does nothing.
   gts8_deaths, gts8_exit_desc     the iPadOS boot progress's death records, read by the GPU report (Gts8GpuProbe.cpp); empty.
+  native_gpu_dcvs, native_pmap_user_mappings, boot_log_export_put   the A730 driver's optional hooks: absent answers.
   native_keystore_probe            BootWatchdogPolicy.c (source storage) publishes the owned AppleKeyStore through it:
                                    the device package's KeyStoreProbe.cpp, built here with the AppleKeyStoreState class
                                    (NativeKeyStoreEvents, initialiser staged as on iPadOS). usermanagerd's boot task needs it.
@@ -30,6 +31,13 @@ void native_exit_trace(int pid, const char *name, int status) { (void)pid; (void
 struct gts8_death { char name[16]; uint32_t exits, aborts, brks; int status; uint32_t ns; uint64_t code; uint32_t esr; uint64_t far, pc, lr; uint32_t besr; uint64_t bpc, blr; };
 struct gts8_death gts8_deaths[3];
 char gts8_exit_desc[3][120];
+/* Optional hooks of the A730 driver (package/adreno, weak imports on iPadOS 17, where the arm64 link leaves them undefined; the
+ * arm64e link does not): no GPU DCVS (level 0, heat safety), no pmap walk for user mappings of freed pages (none found), and no
+ * boot log export of the render server's pieces (refused). */
+volatile uint32_t native_gpu_dcvs[15];
+unsigned int native_pmap_user_mappings(unsigned int pn, void **pmap, uint64_t *va, char *name) { (void)pn; (void)pmap; (void)va; (void)name; return 0; }
+int boot_log_export_put(uint32_t generation, uint32_t total, uint32_t offset, const void *data, uint32_t size)
+{ (void)generation; (void)total; (void)offset; (void)data; (void)size; return -1; }
 '''
 recipe = json.loads((ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/bsd_init.o.json').read_text().strip().rstrip(','))
 out = ROOT / 'build/gts8-macos-stubs'
