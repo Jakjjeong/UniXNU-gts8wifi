@@ -6,7 +6,10 @@
 Turnip linked with chained fixups (scripts/macho-self-bind-weak-imports.py refuses an image without LC_DYLD_CHAINED_FIXUPS); the
 plugin's problem hook in the render server too; a refused render pipeline made again unblended on an extended-range attachment
 (XRFLAT) or without its fragment function (FB); and metal2vulkan's extended-range color fetch (0015-*.patch beside this script),
-recorded after UniXNU's own translator patches."""
+recorded after UniXNU's own translator patches; the glass-noise instrumentation (gts8-census.mm.inc beside this script): gpu-census=1
+(every pipeline by function, format and rescue, its binds and draws, as the render server's first telemetry rows), gpu-census-skip=<text>
+(that pipeline's draws left out), gpu-poison=N (new textures filled: 1 magenta, 2 zero into automatic heaps' textures, 3 magenta into
+those alone) and m2v-safe=1 (every runtime optimisation with a kill switch off)."""
 import shutil
 import sys
 from pathlib import Path
@@ -42,7 +45,7 @@ replace('drivers/AdrenoMetal/NativeAdrenoMetalPlugin.mm', old, old + (
 
 old = " NmbRenderPipeline *handle=nmb_render_pipeline_new_with_options(gDevice,p,&creation);gTimePipeline.add(pipelineBegan);\n"
 replace('drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm', old, old + (
-    " NSString *firstWhy=handle?nil:lastError();\n"
+    " NSString *firstWhy=handle?nil:lastError();uint32_t gcRescued=0;\n"
     " if(!handle) {\n"
     "  // A blend into an extended-range attachment (BGR10_XR and kin), which metal2vulkan does not build: made unblended.\n"
     "  bool blendsXR=false;\n"
@@ -53,7 +56,7 @@ replace('drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm', old, old + (
     "   auto *q=new NBRenderDescriptor();NSError *flatError=nil;\n"
     "   if(renderDescriptor(flat,q,&flatError))handle=nmb_render_pipeline_new_with_options(gDevice,q,&creation);\n"
     "   delete q;\n"
-    "   if(handle)noteProblem([NSString stringWithFormat:@\"XRFLAT %@\",d.fragmentFunction.name]);\n"
+    "   if(handle){noteProblem([NSString stringWithFormat:@\"XRFLAT %@\",d.fragmentFunction.name]);gcRescued|=kGcXrflat;}\n"
     "  }\n"
     " }\n"
     " if(!handle && d.fragmentFunction) {\n"
@@ -61,7 +64,7 @@ replace('drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm', old, old + (
     "  MTLRenderPipelineDescriptor *bare=[d copy];bare.fragmentFunction=nil;\n"
     "  auto *q=new NBRenderDescriptor();NSError *bareError=nil;\n"
     "  if(renderDescriptor(bare,q,&bareError))handle=nmb_render_pipeline_new_with_options(gDevice,q,&creation);\n"
-    "  delete q;\n"
+    "  delete q;if(handle)gcRescued|=kGcNofrag;\n"
     "  NSMutableString *formats=[NSMutableString string];\n"
     "  for(unsigned i=0;i<8;i++){MTLRenderPipelineColorAttachmentDescriptor *a=d.colorAttachments[i];if(a.pixelFormat!=MTLPixelFormatInvalid)[formats appendFormat:@\"c%u=%lu%@ \",i,(unsigned long)a.pixelFormat,a.blendingEnabled?@\"b\":@\"\"];}\n"
     "  NSRange at=[why rangeOfString:@\"location:\"];\n"
@@ -69,6 +72,54 @@ replace('drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm', old, old + (
     "  tail=[tail stringByReplacingOccurrencesOfString:@\"Metadata { \" withString:@\"\"];\n"
     "  noteProblem([NSString stringWithFormat:@\"FB%d %@ %@| %@\",handle?1:0,d.fragmentFunction.name,formats,tail]);\n"
     " }\n"))
+
+# The census and poison (gts8-census.mm.inc beside this script: gpu-census=1, gpu-census-skip=, gpu-poison=N) and m2v-safe=1.
+frontend = 'drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm'
+old = "static void noteProblem(NSString *what) {\n"
+replace(frontend, old, (here / 'gts8-census.mm.inc').read_text() + old)
+old = " if(dumpRange().first)state.dumpInfo=renderDumpInfo(d);\n"
+replace(frontend, old, old + " if(censusOn())censusRender(handle,d,gcRescued);\n")
+old = " NBComputePipeline *state=[NBComputePipeline new];state.handle=handle;gPipelines++;"
+replace(frontend, old, " if(censusOn())censusCompute(handle,function.name,(uint32_t)nmb_compute_pipeline_execution_width(handle));\n" + old)
+old = " NBComputePipeline *state=[NBComputePipeline new];state.handle=handle;state.label=d.label;gPipelines++;"
+replace(frontend, old, " if(censusOn())censusCompute(handle,d.computeFunction.name,(uint32_t)nmb_compute_pipeline_execution_width(handle));\n" + old)
+replace(frontend, "nmb_render_pipeline_release(_handle);}", "censusForget(_handle);nmb_render_pipeline_release(_handle);}")
+replace(frontend, "nmb_compute_pipeline_release(_handle);}", "censusForget(_handle);nmb_compute_pipeline_release(_handle);}")
+old = 'if(![(id)state isKindOfClass:[NBRenderPipeline class]]){[self.commandBuffer refuse:@"foreign render pipeline"];return;}\n'
+replace(frontend, old, old + " if(censusOn())censusBind(((NBRenderPipeline *)state).handle,false);\n")
+old = 'if(![(id)state isKindOfClass:[NBComputePipeline class]]){[self.commandBuffer refuse:@"foreign compute pipeline"];return;}\n'
+replace(frontend, old, old + " if(censusOn())censusBind(((NBComputePipeline *)state).handle,true);\n")
+old = "- (BOOL)skipDraw {\n"
+replace(frontend, old, old + " if(censusOn() && censusDraw())return YES;\n")
+old = "- (void)dispatch:(MTLSize)size group:(MTLSize)group threads:(bool)threads {\n"
+replace(frontend, old, old + " if(censusOn())censusDispatch((uint64_t)group.width*group.height*group.depth);\n")
+old = "- (void)setThreadgroupMemoryLength:(NSUInteger)n atIndex:(NSUInteger)i {\n"
+replace(frontend, old, old + " if(censusOn())censusThreadgroupMemory(n);\n")
+old = " if(isPvrtc(d.pixelFormat))texture.pvrtc=(uint32_t)d.pixelFormat;\n return (id<MTLTexture>)texture;"
+replace(frontend, old, " if(poisonMode() || censusOn())censusTexture(handle,descriptor,0);\n" + old)
+old = " texture.parentHeap=(id<MTLHeap>)self;texture.heapOffset=offset==UINT64_MAX?0:offset;return (id<MTLTexture>)texture;"
+replace(frontend, old, " if(poisonMode() || censusOn())censusTexture(handle,descriptor,offset==UINT64_MAX?1:2);\n" + old)
+old = " using ull=unsigned long long;\n // Turnip's own counters"
+replace(frontend, old, " if(censusOn()){std::lock_guard<std::mutex> lock(gGcLock);censusTable([&](const char *t){row(\"%s\",t);});}\n" + old)
+plugin = 'drivers/AdrenoMetal/NativeAdrenoMetalPlugin.mm'
+old = '        if (bootArgSet("metal-tile=1")) setenv("NATIVE_METAL_TILE", "1", 1); else unsetenv("NATIVE_METAL_TILE");\n'
+replace(plugin, old, old + (
+    "        // gts8: gpu-census=1, gpu-census-skip=<text> and gpu-poison=N (scripts/gpu-patches/gts8-census.mm.inc).\n"
+    "        if (bootArgSet(\"gpu-census=1\")) setenv(\"NATIVE_METAL_CENSUS\", \"1\", 1); else unsetenv(\"NATIVE_METAL_CENSUS\");\n"
+    "        {char v[48] = {}; if (bootArgValue(\"gpu-census-skip=\", v, sizeof v) && v[0]) setenv(\"NATIVE_METAL_CENSUS_SKIP\", v, 1); else unsetenv(\"NATIVE_METAL_CENSUS_SKIP\");}\n"
+    "        {char v[16] = {}; if (bootArgValue(\"gpu-poison=\", v, sizeof v) && v[0]) setenv(\"NATIVE_METAL_POISON\", v, 1); else unsetenv(\"NATIVE_METAL_POISON\");}\n"
+    "        // gts8 m2v-safe=1: every runtime optimisation with a kill switch off at once (pass fusion, in-pass feedback barriers, dynamic\n"
+    "        // feedback loops, state dedup, DONT_CARE stores, Over upload/readback skips, inline encoding, lazy staging, reserve trim, the\n"
+    "        // profiled autotuner); a change with it is then bisected with the single switches.\n"
+    "        if (bootArgSet(\"m2v-safe=1\")) {\n"
+    "            setenv(\"METAL2VULKAN_DYN_FEEDBACK_LOOP\", \"0\", 1); setenv(\"METAL2VULKAN_FE_DEDUP\", \"0\", 1);\n"
+    "            unsetenv(\"METAL2VULKAN_PASS_FUSION\"); unsetenv(\"METAL2VULKAN_FB_INPASS\");\n"
+    "            setenv(\"METAL2VULKAN_DONTCARE_STORE\", \"0\", 1); setenv(\"METAL2VULKAN_OVER_DIRECTIONAL\", \"0\", 1);\n"
+    "            setenv(\"METAL2VULKAN_OVER_SEED_SKIP\", \"0\", 1); unsetenv(\"METAL2VULKAN_INLINE_ENCODE\");\n"
+    "            unsetenv(\"METAL2VULKAN_LAZY_STAGING\"); unsetenv(\"METAL2VULKAN_TRIM_RESERVES\"); unsetenv(\"TU_AUTOTUNE_ALGO\");\n"
+    "        }\n"))
+old = '        if (getenv("SHENG_DIAG")) {\n            pthread_t telemetry;'
+replace(plugin, old, old.replace('getenv("SHENG_DIAG")', 'getenv("SHENG_DIAG") || getenv("NATIVE_METAL_CENSUS")'))
 
 old = "    '0014-runtime-m65-compact-descriptor-pool-and-slabs.patch',\n"
 replace('scripts/build-adreno-metal-bridge.py', old, old + "    '0015-gts8-extended-range-color-fetch.patch',\n")
