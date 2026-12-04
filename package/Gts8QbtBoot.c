@@ -3,14 +3,14 @@
  * of the component's own object, so its static helpers set_speed() and startup_owner are shared) with a start for this board's
  * QCA6490, a WCN6855-family controller. The component's qbt_boot() is sheng's (QCA_WCN7850: hmtbtfw/hmtnv names, then
  * qca_set_bdaddr); gts8_qbt_boot() runs the same Linux sequence as QCA_WCN6855 (btqca.c: qca/wcnhpbtfw<rom>.tlv, falling back to
- * qca/hpbtfw<rom>.tlv; qca/wcnhpnv<rom>.bin, falling back to qca/hpnv<rom>[g].bin), then an explicit HCI Reset and Read BD_ADDR,
- * and logs every step (milestone M0: no host stack yet). */
+ * qca/hpbtfw<rom>.tlv; qca/wcnhpnv<rom>.bin, falling back to qca/hpnv<rom>[g].bin), then an explicit HCI Reset, the board's
+ * address (btqca's qca_set_bdaddr, EDL 0xfc14, as hci_qca does for WCN chips) and Read BD_ADDR to check it, and logs every step. */
 #define qbt_boot gts8_qbt_boot_wcn7850
 #include "qbt_linux.c"
 #undef qbt_boot
 #include "Gts8QbtBoot.h"
 
-int gts8_qbt_boot(struct qbt *q, uint32_t speed, struct gts8_qbt_report *r)
+int gts8_qbt_boot(struct qbt *q, uint32_t speed, const uint8_t address[6], struct gts8_qbt_report *r)
 {
     memset(r, 0, sizeof(*r));
     uint8_t baud;
@@ -58,8 +58,19 @@ int gts8_qbt_boot(struct qbt *q, uint32_t speed, struct gts8_qbt_report *r)
         e = __hci_reset_sync(&h);
         qbt_linux_log(q, e ? 3 : 6, "HCI Reset %s (%d)", e ? "failed" : "ok", e);
     }
-    if (!e) {
+    if (!e && address) {
+        /* The controller comes out of the NVM with a placeholder (00:00:00:00:5a:ad). Not fatal: a controller that refuses the
+         * address still works with its own, and Read BD_ADDR below shows which one it kept. */
         r->step = 5;
+        bdaddr_t local;
+        for (unsigned i = 0; i < 6; i++) local.b[i] = address[5 - i];
+        int set = qca_set_bdaddr(&h, &local);
+        r->bdaddr_set = !set;
+        qbt_linux_log(q, set ? 3 : 6, "BD_ADDR %02x:%02x:%02x:%02x:%02x:%02x %s (%d)", address[0], address[1], address[2],
+                      address[3], address[4], address[5], set ? "NOT set" : "set", set);
+    }
+    if (!e) {
+        r->step = 6;
         struct sk_buff *s = __hci_cmd_sync(&h, HCI_OP_READ_BD_ADDR, 0, NULL, HCI_INIT_TIMEOUT);
         if (IS_ERR(s)) {
             e = PTR_ERR(s);
@@ -70,13 +81,14 @@ int gts8_qbt_boot(struct qbt *q, uint32_t speed, struct gts8_qbt_report *r)
             kfree_skb(s);
         }
         if (e) qbt_linux_log(q, 3, "Read BD_ADDR failed (%d)", e);
-        else qbt_linux_log(q, 6, "BD_ADDR %02x:%02x:%02x:%02x:%02x:%02x", r->bdaddr[0], r->bdaddr[1], r->bdaddr[2],
-                           r->bdaddr[3], r->bdaddr[4], r->bdaddr[5]);
+        else qbt_linux_log(q, 6, "BD_ADDR %02x:%02x:%02x:%02x:%02x:%02x%s", r->bdaddr[0], r->bdaddr[1], r->bdaddr[2],
+                           r->bdaddr[3], r->bdaddr[4], r->bdaddr[5],
+                           !address ? "" : memcmp(r->bdaddr, address, 6) ? " (NOT the board's address)" : " (the board's address)");
     }
     if (!e) {
         /* As the component's qbt_boot: the controller runs in-band sleep from here on. */
         q->ibs = true; q->tx_state = QBT_ASLEEP; q->rx_awake = false;
-        r->step = 6;
+        r->step = 7;
     }
     __atomic_store_n(&startup_owner, NULL, __ATOMIC_RELEASE);
     q->info.error = e; q->info.state = e ? 3 : 2;

@@ -14,7 +14,8 @@ bound at its fileset address plus the collection slide; no original instruction 
   package/Gts8Ethernet.cpp                                 en0 (IOEthernetController, net-ether-26C5035r.json), ethernet=1
   drivers/ShengHidInput/NativeHidInput.cpp                 the touch screen's HID device (hid-device-26C5035r.json)
   package/Gts8TouchProbe.cpp, package/HidInputProbe27.cpp the touch controller and the HID start
-  package/Gts8BluetoothProbe.cpp, package/Gts8QbtBoot.c    Bluetooth M0 (bluetooth=1) over UniXNU/QcaBluetooth (qbt_core, qbt_geni, btqca)
+  package/Gts8BluetoothProbe.cpp, package/Gts8QbtBoot.c    Bluetooth (bluetooth=1) over UniXNU/QcaBluetooth (qbt_core, qbt_geni, btqca,
+                                                           and qbt_tty: /dev/cu.BLTH for macOS's bluetoothd)
 
 sheng's keyboard, USB, Wi-Fi, sheng's Bluetooth, video, audio DSP, battery, backlight, GPU power and AES objects are
 not built. The key store (KeyStoreProbe.cpp, NativeKeyStoreEvents) stays in scripts/build-macos-stubs.py, whose KeyStoreProbe.cpp
@@ -624,10 +625,12 @@ compile_cpp(touch_sources['HidInputProbe27'][0], HID_OUT / 'HidInputProbe27.o')
 hid_objects = [hid_late, HID_OUT / 'hid-bindings.o', HID_OUT / 'hid-addresses.o', HID_OUT / 'Gts8TouchProbe.o', HID_OUT / 'HidInputProbe27.o']
 print(f'HID: {len(hid_bindings)} original IOHIDDevice bindings, vtables {hid_vtables} match the original diversities')
 
-# Bluetooth M0 (bluetooth=1): the board probe (Gts8BluetoothProbe.cpp: QCA6490 power, QUP wrapper 2 SE5 UART, firmware from the payload
-# addon) over UniXNU/QcaBluetooth at its pin (not a UniXNU submodule: QCA_BLUETOOTH_DIR, the device's drivers/QcaBluetooth, or a
-# clone under .cache): qbt_core.c, qbt_geni.c, the Linux btqca.c its tools/prepare-linux.py stages (hash-locked) and, in place of
-# qbt_linux.c, Gts8QbtBoot.c (the same adapter with a WCN6855 start). The C sources take the kernel's C flags (bsd_init.o).
+# Bluetooth (bluetooth=1): the board probe (Gts8BluetoothProbe.cpp: QCA6490 power, QUP wrapper 2 SE5 UART, firmware from the payload
+# addon, the board's address, the radio IOService) over UniXNU/QcaBluetooth at its pin (not a UniXNU submodule: QCA_BLUETOOTH_DIR, the
+# device's drivers/QcaBluetooth, or a clone under .cache): qbt_core.c, qbt_geni.c, the Linux btqca.c its tools/prepare-linux.py stages
+# (hash-locked), qbt_tty.c (macOS's front end: the serial device /dev/cu.BLTH bluetoothd's H4 transport opens; iPadOS would take
+# qbt_transport.c) and, in place of qbt_linux.c, Gts8QbtBoot.c (the same adapter with a WCN6855 start). The C sources take the
+# kernel's C flags (bsd_init.o).
 BT_OUT = OUT / 'bluetooth'
 BT_OUT.mkdir(exist_ok=True)
 QBT_PIN = 'a47409377c4f'
@@ -669,7 +672,7 @@ def compile_c(src, dst, extra=()):
 
 
 bt_c_sources = [bt_component / 'src/qbt_core.c', bt_component / 'src/qbt_geni.c', bt_component / 'out/linux/btqca.c',
-                bt_sources['Gts8QbtBoot.c'][0]]
+                bt_component / 'src/qbt_tty.c', bt_sources['Gts8QbtBoot.c'][0]]
 bt_objects = []
 for source in bt_c_sources:
     compile_c(source, BT_OUT / (source.stem + '.o'), bt_includes)
@@ -689,7 +692,7 @@ sources = [ROOT / 'drivers/GopFramebuffer' / name for name in (
     'NativeHalfCodes.h', 'NativeLatchSchedule.h', 'NativeScanReturn.h', 'NativeSnapshotPin.h', 'NativeTimedPresent.h')]
 sources += [source, ROOT / 'scripts' / ABI_PATH.name, eth_source, eth_abi_path]
 sources += [hid_device_source, hid_abi_path, *touch_sources['Gts8TouchProbe'], *touch_sources['HidInputProbe27']]
-sources += [*bt_sources['Gts8BluetoothProbe.cpp'], *bt_sources['Gts8QbtBoot.c'], *bt_sources['Gts8QbtBoot.h'], *bt_c_sources[:3]]
+sources += [*bt_sources['Gts8BluetoothProbe.cpp'], *bt_sources['Gts8QbtBoot.c'], *bt_sources['Gts8QbtBoot.h'], *bt_c_sources[:4]]
 
 
 def source_name(path):

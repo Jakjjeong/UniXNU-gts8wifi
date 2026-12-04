@@ -6,6 +6,13 @@ name: macOS runtime
 # marker. Everything is built from public sources; no GPU firmware (scripts/addon-add-firmware.py on the build host). The addon is
 # linked against the macOS SDK and this repository is public: the artifact is encrypted with the ARTIFACT_KEY secret and only the
 # build host decrypts it. The build host appends the listed CDHashes to the owner trust bundle and makes the payload.
+#
+# Bluetooth (input bluetooth, on by default): the bluetooth job takes the original /usr/sbin/bluetoothd from the 26C5035r OS image
+# (fetched and decrypted as in macos-roots.yml, never the runner's own) and builds UniXNU/QcaBluetooth's macOS 27 userland at the
+# kernel's pin: the daemon patched by tools/native_macos27.py (H4 controller type 0, third-party chipset default, capability
+# library load), BlueTool and QcaBTType0.dylib, all ad-hoc signed. Its output goes encrypted to the runtime job, which merges the
+# daemon and BlueTool under sbin/ (shown over /usr/sbin, macos-addon-sbin.patch) and the library under lib/ (over /usr/lib) of
+# runtime-addon.bin; their CDHashes are in runtime-hashes.json with the others.
 
 on:
   workflow_dispatch:
@@ -13,6 +20,10 @@ on:
       unixnu_ref:
         description: UniXNU commit (the base of patches/unixnu-gts8)
         default: "4765758"
+      bluetooth:
+        description: Build the Bluetooth userland (bluetoothd from the OS image) into the addon
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -21,8 +32,115 @@ defaults:
   run:
     shell: bash
 
+env:
+  # The kernel's pin (scripts/build-gop-legacy-display-27.py QBT_PIN): the daemon adapter must match the kernel's front end.
+  QBT_PIN: a47409377c4f
+
 jobs:
+  bluetooth:
+    if: inputs.bluetooth
+    runs-on: macos-26
+    timeout-minutes: 180
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+      UNIXNU_DEVICE: ${{ github.workspace }}/device
+      UNIXNU_UEFI: ${{ github.workspace }}/uefi-sheng
+      GITHUB_TOKEN: ${{ github.token }}
+      ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+    steps:
+      - name: Check out the device repository
+        uses: actions/checkout@v4
+        with:
+          path: device
+          persist-credentials: false
+
+      - name: Check out UniXNU, the firmware repository and QcaBluetooth
+        run: |
+          set -euo pipefail
+          git clone -q --filter=blob:none https://github.com/UniXNU/UniXNU.git UniXNU
+          git -C UniXNU checkout -q "${{ inputs.unixnu_ref }}"
+          git -C UniXNU submodule update --init --recursive --depth 1 --jobs 8
+          git clone -q --depth 1 https://github.com/UniXNU/uefi-sheng.git uefi-sheng
+          for patch in device/patches/unixnu-gts8/*.patch; do git -C UniXNU apply "../$patch"; done
+          git clone -q https://github.com/UniXNU/QcaBluetooth.git QcaBluetooth
+          git -C QcaBluetooth checkout -q "$QBT_PIN"
+          git -C QcaBluetooth log --oneline -1
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install host tools
+        run: |
+          set -euo pipefail
+          brew install zstd mtools dtc blacktop/tap/ipsw
+          [ -n "$ARTIFACT_KEY" ] || { echo "::error::ARTIFACT_KEY secret is not set"; exit 1; }
+          df -h "$GITHUB_WORKSPACE"
+
+      - name: Resolve the configuration
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          ./unixnu defconfig gts8wifi_macos_defconfig -D ../device --os macos-27
+          ./unixnu fetch -D ../device --os macos-27
+
+      - name: Take bluetoothd from the OS image
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          os_image=$(python3 - <<'PY'
+          import sys
+          sys.path.insert(0, 'scripts')
+          from unixnu.cli import parser
+          from unixnu.config import Context
+          from unixnu.ipsw import Ipsw
+          ctx = Context(parser().parse_args(['build', 'kernel', '-D', '../device', '--os', 'macos-27']))
+          print('OS-IMAGE=' + str(Ipsw(ctx).disk_image('OS')))
+          PY
+          )
+          os_image=$(printf '%s\n' "$os_image" | sed -n 's/^OS-IMAGE=//p' | tail -1)
+          echo "OS image: $os_image"
+          mkdir -p "$RUNNER_TEMP/os" "$RUNNER_TEMP/bt-input"
+          device=$(hdiutil attach -readonly -nobrowse -noverify -mountpoint "$RUNNER_TEMP/os" -plist "$os_image" \
+            | plutil -extract system-entities.0.dev-entry raw -)
+          cp "$RUNNER_TEMP/os/usr/sbin/bluetoothd" "$RUNNER_TEMP/bt-input/bluetoothd"
+          hdiutil detach "$device"
+          lipo -info "$RUNNER_TEMP/bt-input/bluetoothd"
+          shasum -a 256 "$RUNNER_TEMP/bt-input/bluetoothd"
+
+      - name: Build the Bluetooth userland
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/bt-build"
+          python3 QcaBluetooth/tools/build-userland.py "$out" --bluetoothd "$RUNNER_TEMP/bt-input/bluetoothd" --os macos27
+          # Only the signed outputs travel: never the original daemon or its thin slice.
+          mkdir -p "$RUNNER_TEMP/bt"
+          cp -R "$out/bin" "$out/lib" "$RUNNER_TEMP/bt/"
+          cp "$out/report.json" "$RUNNER_TEMP/bt/bluetooth-userland.json"
+          rm -rf "$RUNNER_TEMP/bt-input" "$out/bluetoothd.arm64e"
+          ls -laR "$RUNNER_TEMP/bt"
+          python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); [print(k, v["cdhash"], v["sha256"]) for k, v in r["files"].items()]' \
+            "$RUNNER_TEMP/bt/bluetooth-userland.json"
+
+      - name: Encrypt the Bluetooth userland
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bt-upload"
+          tar -C "$RUNNER_TEMP/bt" -czf - . \
+            | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:ARTIFACT_KEY -out "$RUNNER_TEMP/bt-upload/bluetooth.tgz.enc"
+
+      - name: Upload the encrypted Bluetooth userland
+        uses: actions/upload-artifact@v4
+        with:
+          name: gts8wifi-macos-bluetooth
+          path: ${{ runner.temp }}/bt-upload/
+          retention-days: 7
+
   runtime:
+    needs: bluetooth
+    if: ${{ !cancelled() && (needs.bluetooth.result == 'success' || needs.bluetooth.result == 'skipped') }}
     runs-on: macos-26
     timeout-minutes: 240
     env:
@@ -66,6 +184,25 @@ jobs:
           xcodebuild -version
           xcrun --sdk macosx --show-sdk-path
 
+      - name: Download the Bluetooth userland
+        if: inputs.bluetooth
+        uses: actions/download-artifact@v4
+        with:
+          name: gts8wifi-macos-bluetooth
+          path: ${{ runner.temp }}/bt-enc
+
+      - name: Decrypt the Bluetooth userland
+        if: inputs.bluetooth
+        env:
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bt"
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:ARTIFACT_KEY -in "$RUNNER_TEMP/bt-enc/bluetooth.tgz.enc" \
+            | tar -C "$RUNNER_TEMP/bt" -xzf -
+          ls -laR "$RUNNER_TEMP/bt"
+          echo "BT_DIR=$RUNNER_TEMP/bt" >> "$GITHUB_ENV"
+
       - name: Build the addon
         working-directory: UniXNU
         run: |
@@ -94,8 +231,14 @@ jobs:
               template.mkdir()
               (template / '.skipbuddy').write_bytes(b'\n')
               final = out / 'runtime-addon.bin'
+              extra = []
+              bt = Path(os.environ['BT_DIR']) if os.environ.get('BT_DIR') else None
+              if bt:
+                  # bluetoothd and BlueTool over /usr/sbin, QcaBTType0.dylib over /usr/lib (macos-addon-sbin.patch).
+                  extra = ['sbin', bt / 'bin', 'lib', bt / 'lib']
+                  shutil.copy(bt / 'bluetooth-userland.json', out / 'bluetooth-userland.json')
               subprocess.run([sys.executable, 'scripts/addon-add-dir.py', addon, final,
-                              'Library/User Template/Non_localized', template], check=True)
+                              'Library/User Template/Non_localized', template, *extra], check=True)
               hashes = runtime.addon_hashes(final, work / 'signed-addon')
           (out / 'runtime-hashes.json').write_text(json.dumps(sorted(hashes), indent=2) + '\n')
           print('addon', final.stat().st_size, 'bytes;', len(hashes), 'cdhashes')

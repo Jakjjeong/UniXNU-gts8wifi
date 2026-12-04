@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Galaxy Tab S8 (SM-X700) Bluetooth, milestone M0: the Bluetooth side of the QCA6490 (WCN6855 family) brought up on the GENI UART
-// and its firmware downloaded, with every step in the kernel log ("gts8-bt: ..."). No host stack, no /dev/cu.BLTH yet.
+// Galaxy Tab S8 (SM-X700) Bluetooth for macOS 27.3: the Bluetooth side of the QCA6490 (WCN6855 family) brought up on the GENI UART
+// (milestone M0: power, firmware, HCI Reset), given a stable address, and handed to macOS's own bluetoothd through the serial device
+// /dev/cu.BLTH (milestone M1: QcaBluetooth's qbt_tty.c), with every step and the HCI traffic in the kernel log ("gts8-bt: ...").
 //
 // Hardware (vendor DTS gts8wifi-rev8.dts): bt_qca6490 (qcom,qca6490): BT_EN GPIO81, WL_EN GPIO80 (left alone), SW_CTRL GPIO82,
 // XO clock request GPIO204; supplies pm8350 s11 (aon/dig), pm8350c s1 (rfa1), pm8350 s12 (rfa2), pmr735a l7 (asd), all RPMh.
 // UART: qcom,qup_uart@894000 (msm-geni-serial-hs, QUP wrapper 2 SE5, wrapper qupv3_2_geni_se@8c0000, apps SMMU stream 0x483),
-// SPI 0x24b (not used: this file polls), pins GPIO76-79 CTS/RTS/TX/RX function qup20 (function 1, pinctrl-sm8450.c).
+// SPI 0x24b (GIC INTID 619, used with bt-irq=1; polled otherwise), pins GPIO76-79 CTS/RTS/TX/RX function qup20 (function 1, pinctrl-sm8450.c).
 //
 // Power: the RPMh rails are only read (PMIC registers through the SPMI observer channel); nothing here votes RPMh. A required rail
 // that reads off stops the bring-up unless bluetooth=2. The sequence of BT_EN/XO follows Samsung's btpower.c (sm8450 kernel):
@@ -17,12 +18,25 @@
 // addon, entries gts8-firmware/bt/<name> (scripts/addon-add-firmware.py --bt on the build host), copied before
 // boot-payload-release frees the addon.
 //
-// Boot arguments: bluetooth=1 (on), bluetooth=2 (also with a required rail reading off), bt-baud=<3200000|3000000|115200>.
+// Host (M1): the address is derived from /chosen/unique-chip-id and written with btqca's qca_set_bdaddr after the HCI Reset. An
+// IOService named "bluetooth" (transport-encoding 1 = H4, transport-speed, local-mac-address) is published before launchd, which is
+// how 26C5035r's bluetoothd picks its UART transport, /dev/cu.BLTH. qbt_tty.c makes that device; after the start the worker moves
+// bytes between it and the protocol (qbt_transmit / the protocol's receive callback), keeps in-band sleep, and restarts a failed
+// controller when the device is opened again. The UART clock stays on (no RX wake interrupt for in-band sleep).
+//
+// Boot arguments: bluetooth=1 (on), bluetooth=2 (also with a required rail reading off), bt-baud=<3200000|3000000|115200>,
+// bt-irq=1 (the serial engine's interrupt instead of polling), bt-hci-log=<n> (the first n HCI commands and completions one per
+// line, default 64; 0 for counts only), bt-publish=0 (no radio IOService).
 #include <stdint.h>
 #include <stddef.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IOService.h>
+#include <IOKit/IOPlatformExpert.h>
+#include <IOKit/IODeviceTreeSupport.h>
+#include <libkern/c++/OSData.h>
 #include <pexpert/pexpert.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <kern/clock.h>
 #include <mach/mach_time.h>
@@ -30,6 +44,7 @@
 #include "SmmuBypass.h"
 #include "qbt.h"
 #include "qbt_geni.h"
+#include "qbt_transport.h"
 #include "Gts8QbtBoot.h"
 
 extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
@@ -37,6 +52,13 @@ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern "C" int native_ram_block_gpu_addon(const uint8_t **data, uint64_t *bytes);
 // LegacyDisplayProbe27.cpp: set when the touch start (which configures the apps SMMU for wrapper 1) has returned.
 extern "C" volatile uint32_t gts8_input_done;
+// ArmCpu: the GIC SPI route (bt-irq=1).
+extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
+extern "C" int armcpu_spi_mask(uint32_t, bool) __attribute__((weak_import));
+// Scheduler entries outside the exported kernel headers (this object is linked into the kernel).
+extern "C" kern_return_t clear_wait(thread_t, wait_result_t);
+extern "C" void thread_yield_to_preemption(void);
+extern "C" void thread_set_thread_name(thread_t, const char *);
 
 #define LOG(fmt, ...) printf("gts8-bt: " fmt "\n", ##__VA_ARGS__)
 
@@ -171,22 +193,37 @@ int sourceFor(uint32_t baud, uint32_t *hz) {
   }
 }
 
-// ---- The executor: one thread, polled (no interrupt is attached).
+// ---- The executor: one worker thread. The UART is polled (1 ms while bluetoothd has /dev/cu.BLTH open, 10 ms otherwise), or with
+// bt-irq=1 the serial engine's interrupt (QUP2 SE5, GIC INTID 619, level) wakes it, with a 20 ms poll kept as a safety net.
 struct qbt_geni geni;
 struct qbt *core;
 IOBufferMemoryDescriptor *dmaMemory;
 uint8_t *dmaVirt;
 uint64_t dmaPhys;
 uint32_t pending;
-void wake(void *) { __atomic_store_n(&pending, 1u, __ATOMIC_RELEASE); }
+constexpr uint32_t kIntid = 32 + 587;   // qcom,qup_uart@894000: interrupts = <GIC_SPI 0x24b IRQ_TYPE_LEVEL_HIGH>
+bool gIrqWanted, gIrqAttached, gBooting, gServiceActive;
+uint64_t gPollNs = 10000000ull;
+void wake(void *) {
+  __atomic_store_n(&pending, 1u, __ATOMIC_RELEASE);
+  thread_wakeup(reinterpret_cast<event_t>(&pending));
+}
 void waitUntil(void *, uint64_t deadline) {
   if (__atomic_exchange_n(&pending, 0u, __ATOMIC_ACQ_REL)) return;
   const uint64_t t = nowNs(nullptr);
   if (deadline <= t) return;
-  const uint64_t left = deadline - t;
-  // Polled: sleep a millisecond when the next event is that far, otherwise spin up to 100 us.
-  if (left >= 1000000) IOSleep(1);
-  else IODelay(unsigned(left > 100000 ? 100 : left / 1000 + 1));
+  // While the controller starts, commands and the firmware download are paced as at M0: spin for short waits.
+  const uint64_t poll = gBooting ? 1000000ull : gServiceActive && !gIrqAttached ? 1000000ull : gIrqAttached ? 20000000ull : gPollNs;
+  if (deadline - t < 1000000ull) {
+    IODelay(unsigned(deadline - t > 100000 ? 100 : (deadline - t) / 1000 + 1));
+    return;
+  }
+  if (deadline > t + poll) deadline = t + poll;
+  uint64_t absolute;
+  nanoseconds_to_absolutetime(deadline, &absolute);
+  assert_wait_deadline(reinterpret_cast<event_t>(&pending), THREAD_UNINT, absolute);
+  if (__atomic_exchange_n(&pending, 0u, __ATOMIC_ACQ_REL)) clear_wait(current_thread(), THREAD_AWAKENED);
+  else thread_block(THREAD_CONTINUE_NULL);
 }
 uint32_t seRead(void *, uint32_t reg) { return rd(se, reg); }
 void seWrite(void *, uint32_t reg, uint32_t value) { wr(se, reg, value); }
@@ -206,14 +243,116 @@ void dmaSync(void *, const struct qbt_dma_buffer *buffer, size_t bytes, bool dev
   }
   __asm__ volatile("dsb sy" ::: "memory");
 }
-void irqMask(void *, bool) {}
+void irqMask(void *, bool masked) {
+  if (gIrqAttached && armcpu_spi_mask) (void)armcpu_spi_mask(kIntid, masked);
+}
+void serialIrq(void *) { qbt_geni_irq(&geni); }
 uint64_t rxBytes = 0;
 size_t receive(void *, const uint8_t *bytes, size_t n) {
   rxBytes += n;
   return core ? qbt_receive(core, bytes, n) : n;
 }
-// Host side of the protocol (frames for bluetoothd once the service is on): no host at M0, so nothing is forwarded or kept.
-size_t hostReceive(void *, const uint8_t *, size_t n) { return n; }
+
+// ---- HCI traffic between bluetoothd and the controller, for the kernel log: an H4 reader on each direction (commands and ACL from
+// the host; events and ACL from the controller), counts, the last command opcode and the last command completion.
+struct H4Reader {
+  uint8_t type, header[4], body[4];
+  unsigned have, need, kept;
+  uint32_t left;
+};
+struct HciWatch {
+  uint64_t commands, aclOut, otherOut, events, aclIn, otherIn, completions, failures, resyncOut, resyncIn;
+  uint16_t lastCommand, lastCompleted;
+  uint8_t lastEvent, lastStatus;
+  unsigned logged, failuresLogged;
+} hci, hciLogged;
+unsigned gHciVerbose = 64;   // bt-hci-log=<n>: the first n commands and completions one per line (0: counts only)
+void hostFrame(const H4Reader &r) {
+  if (r.type == 1) {
+    hci.commands++;
+    hci.lastCommand = uint16_t(r.header[0] | r.header[1] << 8);
+    if (hci.logged < gHciVerbose) {
+      hci.logged++;
+      LOG("hci: host command %04x (ogf %02x ocf %03x), %u parameter bytes", hci.lastCommand, hci.lastCommand >> 10,
+          hci.lastCommand & 0x3ff, r.header[2]);
+    }
+  } else if (r.type == 2) hci.aclOut++;
+  else hci.otherOut++;
+}
+void controllerFrame(const H4Reader &r) {
+  if (r.type != 4) {
+    if (r.type == 2) hci.aclIn++;
+    else hci.otherIn++;
+    return;
+  }
+  hci.events++;
+  hci.lastEvent = r.header[0];
+  uint16_t opcode = 0;
+  int status = -1;
+  if (r.header[0] == 0x0e && r.kept >= 3) {   // Command Complete: commands, opcode, return parameters (status first)
+    opcode = uint16_t(r.body[1] | r.body[2] << 8);
+    if (r.kept >= 4) status = r.body[3];
+  } else if (r.header[0] == 0x0f && r.kept >= 4) {   // Command Status: status, commands, opcode
+    opcode = uint16_t(r.body[2] | r.body[3] << 8);
+    status = r.body[0];
+  } else if (r.header[0] == 0x10) {
+    LOG("hci: controller hardware error %02x", r.kept ? r.body[0] : 0xff);
+    return;
+  } else return;
+  if (!opcode) return;
+  hci.completions++;
+  hci.lastCompleted = opcode;
+  hci.lastStatus = uint8_t(status < 0 ? 0 : status);
+  if (status > 0) hci.failures++;
+  if ((hci.logged < gHciVerbose && hci.completions <= gHciVerbose) || (status > 0 && hci.failuresLogged++ < 64))
+    LOG("hci: %s %04x status %02x%s", r.header[0] == 0x0e ? "command complete" : "command status", opcode, status < 0 ? 0 : status,
+        status > 0 ? " (FAILED: bluetoothd's initialization may stop here)" : "");
+}
+// Feeds n bytes of one direction; malformed type bytes resynchronize at the next byte.
+void watch(H4Reader &r, const uint8_t *p, size_t n, bool host) {
+  for (size_t i = 0; i < n; ++i) {
+    const uint8_t b = p[i];
+    if (!r.type) {
+      if (b < 1 || b > 5) { (host ? hci.resyncOut : hci.resyncIn)++; continue; }
+      r.type = b; r.have = 0; r.kept = 0;
+      r.need = b == 4 ? 2 : b == 1 || b == 3 ? 3 : 4;
+      continue;
+    }
+    if (r.need) {
+      r.header[r.have++] = b;
+      if (--r.need) continue;
+      r.left = r.type == 4 ? r.header[1] : r.type == 1 || r.type == 3 ? r.header[2]
+                                                                       : (r.header[2] | uint32_t(r.header[3]) << 8) & (r.type == 5 ? 0x3fff : 0xffff);
+    } else {
+      if (r.kept < sizeof(r.body)) r.body[r.kept++] = b;
+      r.left--;
+    }
+    if (!r.need && !r.left) {
+      if (host) hostFrame(r);
+      else controllerFrame(r);
+      r.type = 0;
+    }
+  }
+}
+H4Reader gFromHost, gFromController;
+// Controller to bluetoothd: what /dev/cu.BLTH took (the rest stays with the protocol and is offered again).
+size_t hostReceive(void *, const uint8_t *bytes, size_t n) {
+  const size_t taken = qbt_transport_receive(bytes, uint32_t(n));
+  watch(gFromController, bytes, taken, false);
+  return taken;
+}
+void logHci(const char *why, bool always = true) {
+  if (!always && !memcmp(&hci, &hciLogged, sizeof(hci))) return;
+  hciLogged = hci;
+  LOG("hci (%s): host commands %llu (last %04x), acl out %llu; events %llu (last %02x), completions %llu (last %04x status %02x), "
+      "failed %llu, acl in %llu; other %llu/%llu, resync %llu/%llu; tty activity power %u boot %u open %u speed %u", why,
+      (unsigned long long)hci.commands, hci.lastCommand, (unsigned long long)hci.aclOut, (unsigned long long)hci.events, hci.lastEvent,
+      (unsigned long long)hci.completions, hci.lastCompleted, hci.lastStatus, (unsigned long long)hci.failures,
+      (unsigned long long)hci.aclIn, (unsigned long long)hci.otherOut, (unsigned long long)hci.otherIn, (unsigned long long)hci.resyncOut,
+      (unsigned long long)hci.resyncIn, qbt_transport_activity[0], qbt_transport_activity[1], qbt_transport_activity[2],
+      qbt_transport_activity[3]);
+}
+
 void pump(void *) {
   if (qbt_geni_service(&geni)) wake(nullptr);
   if (geni.state == QBT_GENI_FAILED && core) qbt_fail(core, geni.error);
@@ -235,12 +374,14 @@ int quiesce() {
 size_t uartWrite(void *, const uint8_t *p, size_t n) { return qbt_geni_write(&geni, p, n); }
 bool uartDrained(void *) { return qbt_geni_drained(&geni); }
 int uartFlow(void *, bool enabled) { qbt_geni_set_flow(&geni, enabled); return 0; }
+uint32_t gLineBaud = 115200;
 int uartSpeed(void *, uint32_t baud) {
   int e = quiesce();
   uint32_t hz = 0;
   if (!e) e = sourceFor(baud, &hz);
   if (!e) e = qbt_geni_set_rate(&geni, baud, hz, 16);
   if (!e) e = qbt_geni_resume(&geni);
+  if (!e) gLineBaud = baud;
   LOG("UART %s at %u baud (source %u Hz, divider %u) (%d)", e ? "NOT restarted" : "restarted", baud, hz,
       hz && baud ? (hz + baud * 8) / (baud * 16) : 0, e);
   return e;
@@ -311,9 +452,10 @@ int firmwareGet(void *, const char *name, const uint8_t **data, size_t *size) {
 }
 void firmwarePut(void *, const uint8_t *, size_t) {}   // the copies stay for a later start
 
-// GENI: stop whatever the boot firmware left running (sheng's stopEngine; geni-se.h: M_CMD_CTRL 0x604 / S_CMD_CTRL 0x634 abort,
-// DMA FSM resets 0xc58 / 0xd58, SE_DMA_DEBUG_REG0 0xe40).
+// GENI: stop whatever the boot firmware (or an earlier start) left running (sheng's stopEngine; geni-se.h: M_CMD_CTRL 0x604 /
+// S_CMD_CTRL 0x634 abort, DMA FSM resets 0xc58 / 0xd58, SE_DMA_DEBUG_REG0 0xe40).
 int stopEngine() {
+  irqMask(nullptr, true);
   wr(se, 0xe1c, 0);
   if ((rd(se, 0x40) & 0x1001) || (rd(se, 0xe40) & 3)) {
     wr(se, 0x604, 2); wr(se, 0x634, 2);
@@ -325,35 +467,104 @@ int stopEngine() {
     if (i == 1000) return -ETIMEDOUT;
   }
   wr(se, 0x618, 0xffffffff); wr(se, 0x648, 0xffffffff); wr(se, 0xc44, 0xffffffff); wr(se, 0xd44, 0xffffffff);
+  geni.state = QBT_GENI_OFF; geni.rx_busy = geni.tx_busy = false;
   return 0;
 }
 
 unsigned gMode;
 uint32_t gBaud = 3200000;
+uint8_t gAddress[6];
+bool gAddressOk, gResources, gPowered, gReady;
+uint32_t gPowerRequest;   // 1 on, 2 off (qbt_tty: a client on a stopped controller, or kern.qbt_power_on)
+IOService *gRadio;
 
+// The UART pins back to their default (GPIO) state, BT_EN and the XO request low.
 void powerDown(const char *why) {
+  if (core) qbt_set_service(core, false);
+  gServiceActive = false;
+  if (geni.state == QBT_GENI_RUN) (void)quiesce();
+  (void)stopEngine();
   pinOut(kBtEn, false);
   pinOut(kXo, false);
+  pinCtl(kCts, 0); pinCtl(kRts, 1); pinCtl(kTx, 3); pinCtl(kRx, 1);
+  gPowered = gReady = false;
   LOG("BT_EN low again: %s", why);
 }
 
-void bringUp() {
-  LOG("M0 start (bluetooth=%u, target baud %u, firmware: %u files from the addon, state %u)", gMode, gBaud, gFileCount, gFirmwareState);
-  for (unsigned i = 0; i < gFileCount; ++i) LOG("addon file gts8-firmware/bt/%s: %u bytes", gFiles[i].name, gFiles[i].size);
+// ---- The address: a stable, locally administered BD_ADDR from /chosen/unique-chip-id (sheng's derivation: FNV-1a 64 over
+// "unixnu-bluetooth" and the identifier, first octet with the multicast bit clear and the local bit set).
+bool deriveAddress() {
+  IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
+  OSData *id = chosen ? OSDynamicCast(OSData, chosen->getProperty("unique-chip-id")) : nullptr;
+  bool ok = false;
+  if (id && id->getLength() >= 8) {
+    uint64_t hash = 0xcbf29ce484222325ull;
+    static const char domain[] = "unixnu-bluetooth";
+    for (unsigned i = 0; i < sizeof(domain) - 1; ++i) hash = (hash ^ uint8_t(domain[i])) * 0x100000001b3ull;
+    const uint8_t *seed = static_cast<const uint8_t *>(id->getBytesNoCopy());
+    bool nonzero = false;
+    for (unsigned i = 0; i < id->getLength(); ++i) { nonzero |= seed[i] != 0; hash = (hash ^ seed[i]) * 0x100000001b3ull; }
+    if (nonzero) {
+      for (unsigned i = 0; i < 6; ++i) gAddress[i] = uint8_t(hash >> (i * 8));
+      gAddress[0] = uint8_t((gAddress[0] & 0xfe) | 2);
+      ok = true;
+    }
+  }
+  if (ok) LOG("address %02x:%02x:%02x:%02x:%02x:%02x (from /chosen/unique-chip-id, locally administered)", gAddress[0], gAddress[1],
+              gAddress[2], gAddress[3], gAddress[4], gAddress[5]);
+  else LOG("no /chosen/unique-chip-id: the controller keeps its own address");
+  if (chosen) chosen->release();
+  return ok;
+}
+
+// ---- The radio as bluetoothd finds it (26C5035r FindTransportType, 0x10016e338): IOServiceNameMatching("bluetooth") (after
+// "marconi-bt"), its transport-encoding (searched in the IODeviceTree plane from that entry) selects the HCI transport, 1 being H4
+// (the daemon's table 0x100ba5598), whose UART is /dev/cu.BLTH; local-mac-address is the "DeviceTree address". This board's ADT
+// has no bluetooth node, so the service carries the properties itself (as sheng's).
+void publishRadio() {
+  unsigned publish = 1;
+  PE_parse_boot_argn("bt-publish", &publish, sizeof(publish));
+  if (!publish || gRadio) return;
+  IOService *radio = new IOService;
+  if (!radio || !radio->init()) { if (radio) radio->release(); LOG("radio: no IOService"); return; }
+  uint32_t encoding = 1, speed = gBaud;
+  radio->setName("bluetooth");
+  bool ok = radio->setProperty("device_type", "bluetooth") && radio->setProperty("compatible", "qcom,qca6490-bt") &&
+            radio->setProperty("transport-encoding", &encoding, 4) &&
+            radio->setProperty("transport-speed", &speed, 4);
+  if (ok && gAddressOk) ok = radio->setProperty("local-mac-address", gAddress, 6);
+  IOService *platform = IOService::getPlatform();
+  if (ok && platform && radio->attach(platform)) {
+    gRadio = radio;
+    radio->registerService();
+    if (gAddressOk) {
+      IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
+      if (chosen) { chosen->setProperty("mac-address-bluetooth0", gAddress, 6); chosen->release(); }
+    }
+    LOG("radio: IOService \"bluetooth\" published (transport-encoding 1 = H4 on /dev/cu.BLTH, transport-speed %u)", speed);
+  } else {
+    radio->release();
+    LOG("radio: IOService \"bluetooth\" NOT published (properties %d, platform %p)", ok, platform);
+  }
+}
+
+// One-time setup: registers, rails and pins as found, wrapper 2 clocks, the serial engine check and the DMA memory behind the SMMU.
+bool resources() {
+  if (gResources) return true;
   gcc = ml_io_map(kGcc, 0x80000);
   se = ml_io_map(kSe, 0x4000);
   wrapper = ml_io_map(kWrapper, 0x2000);
   tlmmUart = ml_io_map(kTlmm + kCts * 0x1000ull, 7 * 0x1000);
   tlmmXo = ml_io_map(kTlmm + kXo * 0x1000ull, 0x1000);
   smmuBase = ml_io_map(kSmmu, 0xd0000);
-  if (!gcc || !se || !wrapper || !tlmmUart || !tlmmXo || !smmuBase) { LOG("stop: registers not mapped"); return; }
+  if (!gcc || !se || !wrapper || !tlmmUart || !tlmmXo || !smmuBase) { LOG("stop: registers not mapped"); return false; }
 
   // 1. Rails and pins as the boot firmware left them.
   const unsigned railsOff = readRails();
   static const char *const names[] = {"CTS", "RTS", "TX", "RX", "WL_EN", "BT_EN", "SW_CTRL"};
   for (unsigned g = kCts; g <= kSwCtrl; ++g) logPin(g, names[g - kCts]);
   logPin(kXo, "XO_CLK");
-  if (railsOff && gMode < 2) { LOG("stop: %u required rail(s) read off; not voting RPMh (bluetooth=2 tries anyway)", railsOff); return; }
+  if (railsOff && gMode < 2) { LOG("stop: %u required rail(s) read off; not voting RPMh (bluetooth=2 tries anyway)", railsOff); return false; }
   if (pinIn(kWlEn)) LOG("note: WL_EN is high (WLAN powered by someone else); left as it is");
 
   // 2. Wrapper 2 clocks (shared votes: setting a bit never turns another master's clock off).
@@ -367,15 +578,13 @@ void bringUp() {
   for (; i < 1000 && (rd(gcc, kCbcrS5) & 0x80000000u); ++i) IODelay(1);
   LOG("clock: voted %08x after %u us: cbcr s5 %08x core %08x core2x %08x gpll0 %08x", rd(gcc, kVote2), i, rd(gcc, kCbcrS5),
       rd(gcc, kCbcrCore), rd(gcc, kCbcrCore2x), rd(gcc, 0));
-  if (rd(gcc, kCbcrS5) & 0x80000000u) { LOG("stop: the SE5 serial clock stays off"); return; }
-  uint32_t hz = 0;
-  if (sourceFor(115200, &hz)) { LOG("stop: SE5 source clock not set"); return; }
+  if (rd(gcc, kCbcrS5) & 0x80000000u) { LOG("stop: the SE5 serial clock stays off"); return false; }
 
   // 3. The serial engine: UART microcode (protocol 2), wrapper version.
   const uint32_t fw = rd(se, 0x68), status = rd(se, 0x40), ifd = rd(se, 0x64), hw = rd(se, 0xe24), hw1 = rd(se, 0xe28);
   LOG("uart: SE5 fw %08x (protocol %u, version %u.%u) status %08x if-disable %x hw %08x/%08x, wrapper version %08x", fw, (fw >> 8) & 0xff,
       (fw >> 4) & 15, fw & 15, status, ifd, hw, hw1, rd(wrapper, 4));
-  if (((fw >> 8) & 0xff) != 2) { LOG("stop: SE5 does not run the UART protocol"); return; }
+  if (((fw >> 8) & 0xff) != 2) { LOG("stop: SE5 does not run the UART protocol"); return false; }
 
   // 4. DMA memory behind a pass-through stream mapping of the wrapper (stream 0x483).
   dmaMemory = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous, kDmaBytes,
@@ -384,7 +593,7 @@ void bringUp() {
     dmaVirt = static_cast<uint8_t *>(dmaMemory->getBytesNoCopy());
     dmaPhys = dmaMemory->getPhysicalSegment(0, nullptr);
   }
-  if (!dmaVirt || !dmaPhys) { LOG("stop: no DMA memory"); return; }
+  if (!dmaVirt || !dmaPhys) { LOG("stop: no DMA memory"); return false; }
   {
     struct smmu_io io = {reinterpret_cast<void *>(smmuBase), [](void *c, unsigned o) { return rd(reinterpret_cast<vm_offset_t>(c), o); },
                          [](void *c, unsigned o, uint32_t v) { wr(reinterpret_cast<vm_offset_t>(c), o, v); }};
@@ -392,22 +601,41 @@ void bringUp() {
     const char *error = smmu_configure_bypass(&io, &plan, kStream);
     LOG("dma: %u bytes at %llx, SMMU stream %x slot %u bank %u%s%s: %s", unsigned(kDmaBytes), (unsigned long long)dmaPhys, kStream, plan.slot,
         plan.bank, plan.reuse ? " (reused)" : "", plan.bank_ready ? " (bank ready)" : "", error ? error : "ok");
-    if (error) return;
+    if (error) return false;
   }
+  struct qbt_platform platform = {nullptr, allocate, release, nowNs, uartWrite, uartDrained, uartSpeed, uartFlow, uartClock, pump,
+                                  waitUntil, hostReceive, firmwareGet, firmwarePut, logLine, nullptr};
+  core = qbt_create(&platform);
+  if (!core) { LOG("stop: no memory for the protocol state"); return false; }
+  gResources = true;
+  return true;
+}
 
+// Power, firmware and start (milestone M0's sequence); returns 0 with the controller ready for the host, or a negative errno with
+// it powered down again.
+int powerOn() {
+  const uint64_t started = nowNs(nullptr);
+  gBooting = true;
   // 5. The UART engine, prepared at 115200 but not started.
-  int e = stopEngine();
+  uint32_t hz = 0;
+  int e = sourceFor(115200, &hz);
+  if (!e) e = stopEngine();
   struct qbt_dma_buffer tx = {dmaVirt, dmaPhys, QBT_GENI_TX_SIZE}, rx[QBT_GENI_RX_COUNT];
   for (unsigned b = 0; b < QBT_GENI_RX_COUNT; ++b)
     rx[b] = {dmaVirt + 4096 + b * QBT_GENI_RX_SIZE, dmaPhys + 4096 + b * QBT_GENI_RX_SIZE, QBT_GENI_RX_SIZE};
   struct qbt_geni_ops ops = {nullptr, seRead, seWrite, barrier, dmaSync, nowNs, irqMask, wake, receive};
   if (!e) e = qbt_geni_prepare(&geni, &ops, &tx, rx);
   if (!e) e = qbt_geni_set_rate(&geni, 115200, hz, 16);
-  if (e) { LOG("stop: UART engine not prepared (%d), status %08x", e, rd(se, 0x40)); return; }
-  struct qbt_platform platform = {nullptr, allocate, release, nowNs, uartWrite, uartDrained, uartSpeed, uartFlow, uartClock, pump,
-                                  waitUntil, hostReceive, firmwareGet, firmwarePut, logLine, nullptr};
-  core = qbt_create(&platform);
-  if (!core) { LOG("stop: no memory for the protocol state"); return; }
+  if (e) { LOG("stop: UART engine not prepared (%d), status %08x", e, rd(se, 0x40)); gBooting = false; return e; }
+  gLineBaud = 115200;
+  if (gIrqWanted && !gIrqAttached) {
+    // The engine's IRQ enables are off until qbt_geni_start, which also unmasks the line.
+    const int a = armcpu_spi_attach ? armcpu_spi_attach(kIntid, false, serialIrq, nullptr, nullptr, nullptr) : -1;
+    gIrqAttached = a == 0 && armcpu_spi_mask;
+    irqMask(nullptr, true);
+    LOG("irq: INTID %u %s (%d); %s", kIntid, gIrqAttached ? "attached" : "NOT attached", a,
+        gIrqAttached ? "the worker sleeps until the engine interrupts (20 ms safety poll)" : "polling instead");
+  }
 
   // 6. Power: Samsung btpower.c bt_configure_gpios(on), WLAN off. UART pins in their default (GPIO) state first.
   pinCtl(kCts, 0); pinCtl(kRts, 1); pinCtl(kTx, 3); pinCtl(kRx, 1);
@@ -419,6 +647,7 @@ void bringUp() {
   pinOut(kXo, true); pinCtl(kXo, 1u << 9);
   IODelay(150);
   pinOut(kBtEn, true);
+  gPowered = true;
   LOG("BT_EN high (XO_CLK high %u, BT_EN reads %u)", pinIn(kXo), pinIn(kBtEn));
   IODelay(5000);
   pinOut(kXo, false);
@@ -431,46 +660,130 @@ void bringUp() {
   pinCtl(kCts, 1u << 2); pinCtl(kRts, (1u << 2) | 1u); pinCtl(kTx, (1u << 2) | 3u); pinCtl(kRx, 1u << 2);
   e = qbt_geni_start(&geni);
   LOG("UART %s at 115200 (source %u Hz, divider %u, M_CLK %08x) (%d)", e ? "NOT up" : "up", hz, (hz + 921600) / 1843200, rd(se, 0x48), e);
-  if (e) { powerDown("UART not started"); return; }
+  if (e) { gBooting = false; powerDown("UART not started"); return e; }
   {
     // Bytes before the first command are the controller's own (none expected).
-    const uint64_t end = nowNs(nullptr) + 20000000ull;
+    const uint64_t before = rxBytes, end = nowNs(nullptr) + 20000000ull;
     while (nowNs(nullptr) < end) { pump(nullptr); IOSleep(1); }
-    if (rxBytes) LOG("uart: %llu bytes from the controller before the first command", (unsigned long long)rxBytes);
+    if (rxBytes != before) LOG("uart: %llu bytes from the controller before the first command", (unsigned long long)(rxBytes - before));
   }
 
-  // 7. ROM version, baud, rampatch and NVM, HCI Reset, BD_ADDR (Gts8QbtBoot.c logs each).
+  // 7. ROM version, baud, rampatch and NVM, HCI Reset, the board's address, Read BD_ADDR (Gts8QbtBoot.c logs each).
   struct gts8_qbt_report report;
-  const uint64_t started = nowNs(nullptr);
-  e = gts8_qbt_boot(core, gBaud, &report);
+  e = gts8_qbt_boot(core, gBaud, gAddressOk ? gAddress : nullptr, &report);
+  gBooting = false;
   struct qbt_stats stats;
   qbt_get_stats(core, &stats);
-  LOG("M0 %s at step %u (%d) in %llu ms: rom %04x patch %04x soc %08x, tx %llu rx %llu bytes, commands %llu, timeouts %llu, "
+  LOG("M0 %s at step %u (%d) in %llu ms: rom %04x patch %04x soc %08x, address %s, tx %llu rx %llu bytes, commands %llu, timeouts %llu, "
       "hardware errors %llu (last %llx), uart dma tx %llu rx %llu, line errors %llu, dma errors %llu, fault %x/%x/%x/%x",
       e ? "FAILED" : "done", report.step, e, (unsigned long long)((nowNs(nullptr) - started) / 1000000), report.rom, report.patch,
-      report.soc, (unsigned long long)stats.tx_bytes, (unsigned long long)stats.rx_bytes, (unsigned long long)stats.commands,
-      (unsigned long long)stats.timeouts, (unsigned long long)stats.hardware_errors, (unsigned long long)stats.last_hardware_error,
-      (unsigned long long)geni.stats.tx_dma, (unsigned long long)geni.stats.rx_dma, (unsigned long long)geni.stats.line_errors,
-      (unsigned long long)geni.stats.dma_errors, geni.fault_irq[0], geni.fault_irq[1], geni.fault_irq[2], geni.fault_irq[3]);
-  if (e) { powerDown("start failed"); return; }
-  // The controller stays powered with the UART running; nothing services it after a short watch.
-  const uint64_t end = nowNs(nullptr) + 5000000000ull;
-  while (nowNs(nullptr) < end) { pump(nullptr); qbt_step(core); IOSleep(5); }
-  qbt_get_stats(core, &stats);
-  LOG("after 5 s: rx %llu bytes, hardware errors %llu, wake acknowledgements sent %llu, unmatched events %llu; controller left on, idle",
-      (unsigned long long)stats.rx_bytes, (unsigned long long)stats.hardware_errors, (unsigned long long)stats.wake_ack,
-      (unsigned long long)stats.unmatched_events);
+      report.soc, report.bdaddr_set ? "set" : "NOT set", (unsigned long long)stats.tx_bytes, (unsigned long long)stats.rx_bytes,
+      (unsigned long long)stats.commands, (unsigned long long)stats.timeouts, (unsigned long long)stats.hardware_errors,
+      (unsigned long long)stats.last_hardware_error, (unsigned long long)geni.stats.tx_dma, (unsigned long long)geni.stats.rx_dma,
+      (unsigned long long)geni.stats.line_errors, (unsigned long long)geni.stats.dma_errors, geni.fault_irq[0], geni.fault_irq[1],
+      geni.fault_irq[2], geni.fault_irq[3]);
+  if (e) { powerDown("start failed"); return e; }
+  gReady = true;
+  gFromHost = H4Reader{}; gFromController = H4Reader{};
+  return 0;
+}
+
+// The result for /dev/cu.BLTH (qbt_tty.c): positive errno, the firmware label and the line rate.
+void powerResult(bool enabled, int error) {
+  struct qbt_info info;
+  qbt_get_info(core, &info);
+  qbt_transport_power_result(enabled, error < 0 ? -error : error, info.firmware, gLineBaud);
+}
+
+int requestPower(void *, bool enabled) {
+  uint32_t expected = 0;
+  if (!__atomic_compare_exchange_n(&gPowerRequest, &expected, enabled ? 1u : 2u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return EBUSY;
+  wake(nullptr);
+  return 0;
+}
+
+void worker() {
+  if (!resources()) { qbt_transport_boot_result(ENXIO, nullptr, 0); return; }
+  int e = powerOn();
+  powerResult(true, e);
+  LOG("controller %s /dev/cu.BLTH (bluetoothd's H4 transport)%s", e ? "NOT handed to" : "handed to",
+      e ? "; an open of the device restarts it" : "");
+  uint8_t chunk[2048];
+  uint64_t statsAt = nowNs(nullptr) + 10000000000ull;
+  for (;;) {
+    const uint32_t command = __atomic_exchange_n(&gPowerRequest, 0u, __ATOMIC_ACQ_REL);
+    if (command == 1) {
+      LOG("power on requested (tty open or kern.qbt_power_on): controller %s", gReady ? "already running" : "restarting");
+      e = gReady ? 0 : (gPowered ? (powerDown("restart"), powerOn()) : powerOn());
+      powerResult(true, e);
+    } else if (command == 2) {
+      logHci("power off");
+      if (gPowered) powerDown("power off requested");
+      powerResult(false, 0);
+    }
+    if (gReady) {
+      pump(nullptr);
+      const bool active = qbt_transport_active();
+      if (active != gServiceActive) {
+        qbt_set_service(core, active);
+        gServiceActive = active;
+        LOG("host %s", active ? "attached: bluetoothd has /dev/cu.BLTH open, frames flow" : "detached (device closed); controller kept on");
+        logHci(active ? "attach" : "detach");
+      }
+      size_t room = qbt_transmit_capacity(core);
+      if (room > sizeof(chunk)) room = sizeof(chunk);
+      if (room) {
+        const uint32_t n = qbt_transport_tx_take(chunk, uint32_t(room));
+        if (n) {
+          watch(gFromHost, chunk, n, true);
+          if (qbt_transmit(core, chunk, n)) LOG("hci: %u host bytes refused by the protocol", n);
+        }
+      }
+      qbt_step(core);
+      struct qbt_info info;
+      qbt_get_info(core, &info);
+      if (info.state == 3 || geni.state == QBT_GENI_FAILED) {
+        const int error = info.state == 3 ? info.error : geni.error;
+        struct qbt_stats stats;
+        qbt_get_stats(core, &stats);
+        LOG("controller FAILED (%d): timeouts %llu, wake retries %llu, hardware errors %llu, line errors %llu, dma errors %llu, "
+            "fault %x/%x/%x/%x", error, (unsigned long long)stats.timeouts, (unsigned long long)stats.wake_retries,
+            (unsigned long long)stats.hardware_errors, (unsigned long long)geni.stats.line_errors,
+            (unsigned long long)geni.stats.dma_errors, geni.fault_irq[0], geni.fault_irq[1], geni.fault_irq[2], geni.fault_irq[3]);
+        logHci("failure");
+        powerDown("controller failed; the next open restarts it");
+        powerResult(false, error ? error : -EIO);
+      }
+    }
+    const uint64_t t = nowNs(nullptr);
+    if (t >= statsAt) {
+      logHci("periodic", false);
+      statsAt = t + 10000000000ull;
+    }
+    uint64_t deadline = gReady ? qbt_deadline(core) : UINT64_MAX;
+    const uint64_t g = gReady ? qbt_geni_deadline(&geni) : UINT64_MAX;
+    if (g < deadline) deadline = g;
+    if (statsAt < deadline) deadline = statsAt;
+    if (!deadline) { thread_yield_to_preemption(); continue; }
+    waitUntil(nullptr, deadline);
+  }
 }
 
 void btThread(void *, wait_result_t) {
+  thread_set_thread_name(current_thread(), "gts8-bluetooth");
   // After the touch start: it maps wrapper 1 in the same apps SMMU stream table (no lock between the two).
   for (unsigned t = 0; t < 300 && !gts8_input_done; ++t) IOSleep(100);
-  bringUp();
+  LOG("M1 start (bluetooth=%u, target baud %u, %s, firmware: %u files from the addon, state %u)", gMode, gBaud,
+      gIrqWanted ? "bt-irq=1" : "polled", gFileCount, gFirmwareState);
+  for (unsigned i = 0; i < gFileCount; ++i) LOG("addon file gts8-firmware/bt/%s: %u bytes", gFiles[i].name, gFiles[i].size);
+  worker();
   thread_terminate(current_thread());
 }
 }  // namespace
 
-// The late display probe (LegacyDisplayProbe27.cpp) calls this in bsd_init, before the Data mount releases the addon.
+// The late display probe (LegacyDisplayProbe27.cpp) calls this in bsd_init, before the Data mount releases the addon and before
+// launchd: the firmware is copied, the radio IOService is published and /dev/cu.BLTH is registered (devfs makes the node when ready);
+// the bring-up itself runs on the worker.
 extern "C" void gts8_bluetooth_start(void) {
   unsigned mode = 0;
   if (!PE_parse_boot_argn("bluetooth", &mode, sizeof(mode)) || !mode) return;
@@ -478,10 +791,17 @@ extern "C" void gts8_bluetooth_start(void) {
   if (started) return;
   started = true;
   gMode = mode;
-  unsigned baud = 0;
+  unsigned baud = 0, irq = 0, verbose = 0;
   if (PE_parse_boot_argn("bt-baud", &baud, sizeof(baud)) && (baud == 115200 || baud == 3000000 || baud == 3200000)) gBaud = baud;
+  if (PE_parse_boot_argn("bt-irq", &irq, sizeof(irq))) gIrqWanted = irq == 1;
+  if (PE_parse_boot_argn("bt-hci-log", &verbose, sizeof(verbose))) gHciVerbose = verbose;
   preloadFirmware();
+  gAddressOk = deriveAddress();
+  publishRadio();
+  struct qbt_transport_ops transport = {nullptr, wake, requestPower};
+  const int e = qbt_transport_init(&transport);
+  if (e) LOG("tty: /dev/cu.BLTH not registered (%d)", e);
   thread_t thread = THREAD_NULL;
   if (kernel_thread_start(btThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
-  else LOG("no thread");
+  else { LOG("no thread"); qbt_transport_boot_result(ENOMEM, nullptr, 0); }
 }
