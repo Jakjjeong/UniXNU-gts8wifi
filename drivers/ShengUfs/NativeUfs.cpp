@@ -51,6 +51,15 @@ extern "C" {
 
 static UfsRootDiagnostics gRootDiagnostic;
 static bool gRootDiagnosticEnabled;
+extern "C" {
+extern volatile uint32_t native_legacy_stage __attribute__ ((weak_import));
+extern volatile uint32_t native_legacy_init_result __attribute__ ((weak_import));
+extern volatile uint32_t native_legacy_start_result __attribute__ ((weak_import));
+extern volatile uint32_t native_legacy_pm_stage __attribute__ ((weak_import));
+extern volatile int native_legacy_surface_status __attribute__ ((weak_import));
+extern volatile uint32_t native_legacy_surface_found __attribute__ ((weak_import));
+}
+
 static void rootDiagnosticFailure (const char *reason);
 
 extern "C" {
@@ -2009,6 +2018,17 @@ static void rootDiagnosticFailure (const char *reason)
   gRootDiagnostic.failures = native_ufs_block_failures;
   formatUfsRootDiagnostics (gRootDiagnosticText, sizeof (gRootDiagnosticText), gRootDiagnostic, reason);
   strlcat (gRootDiagnosticText, gRootMediaText, sizeof (gRootDiagnosticText));
+  // gts8wifi macOS bring-up: where the GOP legacy display got to (it starts on IOResources in bsd_autoconf, before the root wait).
+  if (&native_legacy_stage) {
+    char line[160];
+    IOService *resources = IOService::getResourceService ();
+    snprintf (line, sizeof (line), "\nLEGACY stage=%u init=%u start=%u pm=%u surf=%d/%u res-busy=%u",
+              native_legacy_stage, &native_legacy_init_result ? native_legacy_init_result : 99,
+              &native_legacy_start_result ? native_legacy_start_result : 99, &native_legacy_pm_stage ? native_legacy_pm_stage : 99,
+              &native_legacy_surface_status ? native_legacy_surface_status : 99, &native_legacy_surface_found ? native_legacy_surface_found : 99,
+              resources ? resources->getBusyState () : 999);
+    strlcat (gRootDiagnosticText, line, sizeof (gRootDiagnosticText));
+  }
   panic ("%s", gRootDiagnosticText);
 }
 
