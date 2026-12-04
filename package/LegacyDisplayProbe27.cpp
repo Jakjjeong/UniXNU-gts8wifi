@@ -598,7 +598,8 @@ void gts8LogThread(void *, wait_result_t)
         if (gts8_log_sequence % 5 == 0) {
             // Every 10 s: what the window server asked of the display.
             printf("gts8-fb: stage=%u pm=%u/%d client=%u type=%u pid=%d swap valid=%u res=%u why=%u ok=%u rej=%u rejwhy=%u "
-                   "transfer=%u st=%d bytes=%llu presented=%u retired=%u prepare=%u why=%u fail=%u frames=%u copies=%llu vsync=%u\n",
+                   "transfer=%u st=%d bytes=%llu presented=%u retired=%u prepare=%u why=%u fail=%u frames=%u copies=%llu vsync=%u "
+                   "tick %uHz armed=%llu sent=%llu idle=%llu late=%llu started=%llu\n",
                    native_legacy_stage, native_legacy_pm_stage, native_legacy_pm_status, native_legacy_client_calls,
                    native_legacy_client_type, native_legacy_client_pid, native_legacy_swap_validation_calls,
                    native_legacy_swap_validation_result, native_legacy_swap_validation_reason, native_legacy_swap_accepted_count,
@@ -606,7 +607,9 @@ void gts8LogThread(void *, wait_result_t)
                    native_legacy_transfer_status, (unsigned long long)native_legacy_transfer_bytes,
                    native_legacy_presented_generation, native_legacy_retired_frames, native_legacy_prepare_calls,
                    native_legacy_prepare_reason, native_legacy_prepare_failures, native_legacy_frame_count,
-                   (unsigned long long)native_legacy_copy_n, native_legacy_vsync_count);
+                   (unsigned long long)native_legacy_copy_n, native_legacy_vsync_count, vsyncHz,
+                   (unsigned long long)vsyncEvents[0], (unsigned long long)vsyncEvents[1], (unsigned long long)vsyncEvents[2],
+                   (unsigned long long)vsyncEvents[3], (unsigned long long)vsyncEvents[4]);
             {
                 // The Metal accelerator WindowServer looks for (IOAccelerator with MetalPluginName).
                 OSDictionary *match = IOService::serviceMatching("IOAccelerator");
