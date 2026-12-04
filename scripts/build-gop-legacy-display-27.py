@@ -530,7 +530,13 @@ for source_dir, relative in ((hid_source_tree / 'IOHIDFamily', 'IOKit/hid'), (hi
         (destination / path.name).write_bytes(path.read_bytes())
 macsdk_hid = Path(run(['xcrun', '--sdk', 'macosx', '--show-sdk-path'], text=True).strip())
 (hid_include / 'TargetConditionals.h').write_bytes((macsdk_hid / 'usr/include/TargetConditionals.h').read_bytes())
-hid_device_source = ROOT / 'drivers/ShengHidInput/NativeHidInput.cpp'
+# The device repository's drivers/ShengHidInput (not a selected component: its own build is the iPadOS 17 binary-ABI one): beside the
+# package that the tree links as kits/<kit>, or UNIXNU_DEVICE.
+_device_roots = [Path(os.environ['UNIXNU_DEVICE'])] if os.environ.get('UNIXNU_DEVICE') else []
+_device_roots += [s.resolve().parent.parent for s in sorted(ROOT.glob('kits/*/HidInputProbe27.cpp'))]
+hid_device_source = next((d / 'drivers/ShengHidInput/NativeHidInput.cpp' for d in _device_roots
+                          if (d / 'drivers/ShengHidInput/NativeHidInput.cpp').is_file()), None)
+require(hid_device_source, f'drivers/ShengHidInput/NativeHidInput.cpp not found in {_device_roots}')
 hid_cmd, hid_args, i = [r['arguments'][0], '-I', str(hid_include), '-idirafter',
                         str(macsdk_hid / 'System/Library/Frameworks/Kernel.framework/Versions/A/Headers')], r['arguments'], 1
 while i < len(hid_args):

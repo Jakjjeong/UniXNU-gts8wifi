@@ -145,9 +145,8 @@ remove = ["payload.runtime", "payload.install"]
 [os_overrides."macos-27.3-26C5035r".components]
 # GopFramebuffer: the GOP legacy display (this repository's drivers/GopFramebuffer, NativeLegacyDisplay + NativeGOPPresenter),
 # built by scripts/build-gop-legacy-display-27.py against the 26C5035r class fixture.
-# ArmSmmu4K, AdrenoFirmware, AdrenoPM4: the kits build-adreno730.py compiles into the A730 archive (as on iPadOS 17). ShengHidInput:
-# drivers/ShengHidInput (NativeHidInput.cpp) in the tree for build-gop-legacy-display-27.py's touch section.
-include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot", "ShengUfs", "RamBlock", "AppleKeyStoreState", "GopFramebuffer", "ArmSmmu4K", "AdrenoFirmware", "AdrenoPM4", "ShengHidInput"]
+# ArmSmmu4K, AdrenoFirmware, AdrenoPM4: the kits build-adreno730.py compiles into the A730 archive (as on iPadOS 17).
+include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot", "ShengUfs", "RamBlock", "AppleKeyStoreState", "GopFramebuffer", "ArmSmmu4K", "AdrenoFirmware", "AdrenoPM4"]
 
 [os_overrides."macos-27.3-26C5035r".kernel]
 defconfig = "gts8wifi_macos_defconfig"
