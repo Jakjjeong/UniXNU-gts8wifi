@@ -538,6 +538,7 @@ extern volatile unsigned int boot_log_rounds __attribute__((weak_import));
 extern const char *volatile boot_log_open_refusal __attribute__((weak_import));
 void gts8_log_start(void);
 extern void gts8_sample_process(const char *) __attribute__((weak_import));
+extern void gts8_gpu_text_dump(void) __attribute__((weak_import));
 }
 namespace {
 struct Gts8MsgBuf { int magic, size, bufx, bufr; char *bufc; };
@@ -621,6 +622,7 @@ void gts8LogThread(void *, wait_result_t)
                        plugin ? plugin->getCStringNoCopy() : "-");
                 OSSafeReleaseNULL(accel);
             }
+            if (gts8_gpu_text_dump) gts8_gpu_text_dump();
             if (gts8_sample_process) {
                 gts8_sample_process("WindowServer");
                 gts8_sample_process("loginwindow");

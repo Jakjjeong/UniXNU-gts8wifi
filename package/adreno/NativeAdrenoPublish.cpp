@@ -1623,3 +1623,26 @@ extern "C" IOService *native_adreno_published_service()
 {
     return g.service;
 }
+
+/* gts8wifi macOS: the plugin's text (the render server's result and problem lines, other processes' failure lines, the telemetry table)
+ * for the UFS boot log, printed by the log writer (LegacyDisplayProbe27.cpp) when something changed since the last call. */
+extern "C" void gts8_gpu_text_dump(void);
+extern "C" void gts8_gpu_text_dump(void)
+{
+    static uint32_t lastLines = ~0u, lastRows = ~0u, lastOpens = ~0u, lastFail = ~0u;
+    const uint32_t lines = native_adreno_server_line_count, rows = native_adreno_metal_rows_seq,
+                   opens = native_adreno_metal_diag.opens, fail = gts8_uc_fail[0];
+    if (lines == lastLines && rows == lastRows && opens == lastOpens && fail == lastFail) return;
+    lastLines = lines; lastRows = rows; lastOpens = opens; lastFail = fail;
+    printf("gts8-metal: opens=%u calls=%u openers=%s,%s,%s starters=%s,%s,%s uc_fail=%u m%u st%x\n", native_adreno_metal_diag.opens,
+           native_adreno_metal_diag.calls, native_adreno_metal_diag.opener[0], native_adreno_metal_diag.opener[1],
+           native_adreno_metal_diag.opener[2], native_adreno_metal_diag.starter[0], native_adreno_metal_diag.starter[1],
+           native_adreno_metal_diag.starter[2], gts8_uc_fail[0], gts8_uc_fail[1], gts8_uc_fail[2]);
+    printf("gts8-metal: report [%.64s] report2 [%.64s]\n", native_adreno_metal_diag.report, native_adreno_metal_diag.report2);
+    for (uint32_t i = lines > 8 ? lines - 8 : 0; i < lines; ++i)
+        printf("gts8-metal: server %u [%.64s]\n", i, native_adreno_server_lines[i & 7]);
+    for (const auto &entry : native_adreno_client_text)
+        if (entry.name[0]) printf("gts8-metal: client %.20s [%.64s]\n", entry.name, entry.text);
+    for (unsigned r = 0; r < 48; ++r)
+        if (native_adreno_metal_rows[r][0]) printf("gts8-metal: row %u [%.96s]\n", r, native_adreno_metal_rows[r]);
+}
