@@ -6,6 +6,7 @@ profile's patches reference them; each definition here answers as absent:
 
   arm64_platform_sleep_hook        ArmCpu installs its PSCI sleep here when armcpu-sleep is on; a plain pointer (NULL).
   native_exit_trace                kern_exit.c's per-exit trace (sheng's BootProcess package); does nothing.
+  gts8_deaths, gts8_exit_desc     the iPadOS boot progress's death records, read by the GPU report (Gts8GpuProbe.cpp); empty.
   native_keystore_probe            BootWatchdogPolicy.c (source storage) publishes the owned AppleKeyStore through it:
                                    the device package's KeyStoreProbe.cpp, built here with the AppleKeyStoreState class
                                    (NativeKeyStoreEvents, initialiser staged as on iPadOS). usermanagerd's boot task needs it.
@@ -24,6 +25,11 @@ SOURCE = r'''
 typedef int gts8_boolean_t;
 void (*arm64_platform_sleep_hook)(gts8_boolean_t boot_cpu);
 void native_exit_trace(int pid, const char *name, int status) { (void)pid; (void)name; (void)status; }
+/* The iPadOS boot progress (BootProgressCupid.c) records watched process deaths here; the GPU report (Gts8GpuProbe.cpp,
+ * gts8-gpu-report) reads them. macOS has no such recorder: they stay empty. */
+struct gts8_death { char name[16]; uint32_t exits, aborts, brks; int status; uint32_t ns; uint64_t code; uint32_t esr; uint64_t far, pc, lr; uint32_t besr; uint64_t bpc, blr; };
+struct gts8_death gts8_deaths[3];
+char gts8_exit_desc[3][120];
 '''
 recipe = json.loads((ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/bsd_init.o.json').read_text().strip().rstrip(','))
 out = ROOT / 'build/gts8-macos-stubs'

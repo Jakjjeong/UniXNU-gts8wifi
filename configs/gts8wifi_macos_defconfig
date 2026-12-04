@@ -1,6 +1,6 @@
 # Galaxy Tab S8 Wi-Fi (SM-X700), macOS 27.3 (26C5035r) stage 1: the arm64e kernel with CPU, AES, the UFS root from
-# userdata (owner-signed OS, SystemOS and App windows, source storage), the Data seed in RAM and the GOP legacy display. No GPU
-# driver (the UEFI GOP framebuffer shows the kernel console, vc-text=1, then the GOP legacy display). Built on a GitHub macos-26 runner
+# userdata (owner-signed OS, SystemOS and App windows, source storage), the Data seed in RAM and the GOP legacy display. The
+# Adreno 730 Metal accelerator (gts8-gpu); the display stays on CPU copies. Built on a GitHub macos-26 runner
 # (xnu-12377 needs Apple clang); payload and boot image are made on the Linux host.
 CONFIG_XNU_BUILD_ARCHIVES=y
 CONFIG_XNU_CRYPTO_BOOTSTRAP="source"
@@ -30,4 +30,6 @@ CONFIG_XNU_OWNER_DATA_VOLUME_UUID="0EFFA492-888C-46B3-948D-B32709E450DE"
 # LegacyDisplayProbe27.cpp); scripts/build-gop-legacy-display-27.py builds build/native-legacy-display/libNativeLegacyDisplay.late.a,
 # which the kernel link force-loads.
 CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y
-# CONFIG_XNU_NATIVE_ADRENO is not set
+# The Adreno 730 and its Metal accelerator (IOGraphicsFamily's IOAccelerator on macOS): scripts/build-adreno730.py builds
+# build/adreno740/libAdreno740.a, which the kernel link force-loads; started by gts8-gpu=<mode> from the late display probe.
+CONFIG_XNU_NATIVE_ADRENO=y

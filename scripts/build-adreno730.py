@@ -93,47 +93,120 @@ archive = out / 'libAdreno740.a'
 archive.unlink(missing_ok=True)
 subprocess.run(['xcrun', 'ar', 'rcs', archive, *objects], check=True)
 
-# The staged AGXAccelerator (alioth build-adreno650.py): derives from the original IOAcceleratorES, which this kernel does not
-# build, so its three base symbols are bound to the audited 21H461 addresses (scripts/data/ioaccelerator-base-abi.json, the
-# same iPad7,1 kernelcache as ours), and its initializer is taken out of __mod_init_func so the probe runs it after IOGPUFamily.
-plan = json.loads((ROOT / 'scripts/data/ioaccelerator-base-abi.json').read_text())
-bindings = {
-    '__ZN15IOAcceleratorESC2EPK11OSMetaClass': int(plan['protected_compatible_constructor_aliases'][0], 16),
-    '__ZN15IOAcceleratorESD2Ev': int(plan['nondeleting_destructor'], 16),
-    '__ZN15IOAcceleratorES10gMetaClassE': int(plan['metaclass'], 16),
-}
-compiler = cxx_recipe['arguments'][0]
-accel_obj = out / 'NativeAdrenoAccelerator.o'
-command, i = [], 0
-args = cxx_recipe['arguments']
-while i < len(args):
-    value = args[i]
-    if value == cxx_recipe['file']:
-        command.append(str(ADRENO / 'NativeAdrenoAccelerator.cpp'))
-    elif value == '-o':
-        command += ['-o', str(accel_obj)]
+# macOS 27.3 (26C5035r, UNIXNU_XNU_TARGET=macosx): the same AGXAccelerator source derives from IOGraphicsFamily's IOAccelerator
+# (OriginalAcceleratorABI.h under XNU_TARGET_OS_OSX; Metal on macOS matches IOServiceMatching("IOAccelerator")). As in UniXNU's
+# build-adreno740-accelerator.py FILESET branch: the base's constructor, destructor and metaclass are the audited 26C5035r collection
+# addresses (scripts/data/ioaccelerator-base-abi-26C5035r.json from UniXNU) plus the collection slide; the functions are reached
+# through owned `bti c; b` stubs in kernel text (XnuPrelink retargets the branches), the metaclass through the GOT.
+MACOS = os.environ.get('UNIXNU_XNU_TARGET') == 'macosx'
+if MACOS:
+    from kernel_target import TRIPLE
+    build_id = os.environ.get('UNIXNU_IPSW_BUILD') or ''
+    if build_id != '26C5035r':
+        sys.exit('build-adreno730.py: the macOS accelerator base is audited for 26C5035r only, not ' + repr(build_id))
+    plan = json.loads((ROOT / 'scripts/data/ioaccelerator-base-abi-26C5035r.json').read_text())
+    if plan['base_class'] != 'IOAccelerator' or plan['operational_overrides'] or plan['instance_bytes'] != 136 or plan['virtual_entries'] != 272:
+        sys.exit('The audited macOS accelerator base is not the expected 136-byte, 272-entry IOAccelerator without operational overrides')
+    slide = int(plan['collection_slide'], 16)
+    bindings = {
+        '__ZN13IOAcceleratorC2EPK11OSMetaClass': int(plan['protected_compatible_constructor_aliases'][0], 16) + slide,
+        '__ZN13IOAcceleratorD2Ev': int(plan['nondeleting_destructor'], 16) + slide,
+        '__ZN13IOAccelerator10gMetaClassE': int(plan['metaclass'], 16) + slide,
+    }
+    accel_obj = out / 'NativeAdrenoAccelerator.o'
+    command, i = [], 0
+    args = cxx_recipe['arguments']
+    while i < len(args):
+        value = args[i]
+        if value == cxx_recipe['file']:
+            command.append(str(ADRENO / 'NativeAdrenoAccelerator.cpp'))
+        elif value == '-o':
+            command += ['-o', str(accel_obj)]
+            i += 1
+        elif value in ('-MF', '-MJ'):
+            i += 1
+        elif value == '-Xclang' and args[i + 1].startswith('-W'):
+            i += 1
+        elif not value.startswith('-W') and value not in ('-MD', '-MP'):
+            command.append(value)
         i += 1
-    elif value in ('-MF', '-MJ'):
+    command += ['-I', str(ROOT / '.cache/xnu-work/osfmk'), '-I', str(ADRENO), '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter',
+                '-Wno-unnecessary-virtual-specifier', '-Wno-c99-designator', '-Wno-reorder-init-list',
+                '-Wno-deprecated-enum-enum-conversion', '-Wno-overloaded-virtual', '-Wno-missing-designated-field-initializers']
+    result = subprocess.run(command, cwd=cxx_recipe['directory'], capture_output=True, text=True)
+    if result.returncode:
+        sys.exit('NativeAdrenoAccelerator.cpp:\n' + result.stderr[-2500:])
+    # The object's imports of the base: exactly the three bound names. An IOAcceleratorES import would mean XNU_TARGET_OS_OSX was not
+    # set for this kernel and the class derives from the iOS base.
+    imports = {line.split()[0] for line in subprocess.run(['xcrun', 'nm', '-uP', accel_obj], capture_output=True, text=True,
+                                                          check=True).stdout.splitlines() if line.strip()}
+    base_imports = {n for n in imports if 'IOAccelerator' in n}
+    if not base_imports or base_imports - set(bindings):
+        sys.exit('Unexpected accelerator base imports (expected IOAccelerator only): %s' % sorted(base_imports))
+    sdk = subprocess.run(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], capture_output=True, text=True, check=True).stdout.strip()
+    text, addresses = '.text\n.p2align 2\n', ''
+    for n, a in sorted(bindings.items()):
+        if n not in base_imports:
+            continue
+        if n.endswith('gMetaClassE'):
+            addresses += '.globl %s\n.set %s, %#x\n' % (n, n, a)
+        else:
+            addresses += '.globl %s.original\n.set %s.original, %#x\n' % (n, n, a)
+            text += '.globl %s\n%s:\n bti c\n b %s.original\n' % (n, n, n)
+    binding_objects = []
+    for stem, body in (('original-bindings', text), ('original-addresses', addresses)):
+        (out / (stem + '.S')).write_text(body)
+        subprocess.run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', str(out / (stem + '.S')), '-o', str(out / (stem + '.o'))],
+                       check=True)
+        binding_objects.append(out / (stem + '.o'))
+    llvm = Path(subprocess.run(['brew', '--prefix', 'llvm'], capture_output=True, text=True, check=True).stdout.strip()) / 'bin'
+    late = out / 'NativeAdrenoAccelerator.late.o'
+    subprocess.run([str(llvm / 'llvm-objcopy'), '--remove-section=__DATA,__mod_init_func',
+                    '--globalize-symbol=__GLOBAL__sub_I_NativeAdrenoAccelerator.cpp', str(accel_obj), str(late)], check=True)
+    subprocess.run(['xcrun', 'ar', 'rcs', str(archive), str(late), *map(str, binding_objects)], check=True)
+    print('macOS accelerator: IOAccelerator base, %d bindings (%s)' % (len(base_imports), ', '.join(sorted(base_imports))))
+else:
+    # The staged AGXAccelerator (alioth build-adreno650.py): derives from the original IOAcceleratorES, which this kernel does not
+    # build, so its three base symbols are bound to the audited 21H461 addresses (scripts/data/ioaccelerator-base-abi.json, the
+    # same iPad7,1 kernelcache as ours), and its initializer is taken out of __mod_init_func so the probe runs it after IOGPUFamily.
+    plan = json.loads((ROOT / 'scripts/data/ioaccelerator-base-abi.json').read_text())
+    bindings = {
+        '__ZN15IOAcceleratorESC2EPK11OSMetaClass': int(plan['protected_compatible_constructor_aliases'][0], 16),
+        '__ZN15IOAcceleratorESD2Ev': int(plan['nondeleting_destructor'], 16),
+        '__ZN15IOAcceleratorES10gMetaClassE': int(plan['metaclass'], 16),
+    }
+    compiler = cxx_recipe['arguments'][0]
+    accel_obj = out / 'NativeAdrenoAccelerator.o'
+    command, i = [], 0
+    args = cxx_recipe['arguments']
+    while i < len(args):
+        value = args[i]
+        if value == cxx_recipe['file']:
+            command.append(str(ADRENO / 'NativeAdrenoAccelerator.cpp'))
+        elif value == '-o':
+            command += ['-o', str(accel_obj)]
+            i += 1
+        elif value in ('-MF', '-MJ'):
+            i += 1
+        elif value == '-Xclang' and args[i + 1].startswith('-W'):
+            i += 1
+        elif not value.startswith('-W') and value not in ('-MD', '-MP'):
+            command.append(value)
         i += 1
-    elif value == '-Xclang' and args[i + 1].startswith('-W'):
-        i += 1
-    elif not value.startswith('-W') and value not in ('-MD', '-MP'):
-        command.append(value)
-    i += 1
-command += ['-I', str(ROOT / '.cache/xnu-work/osfmk'), '-I', str(ADRENO), '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter',
-            '-Wno-unnecessary-virtual-specifier', '-Wno-c99-designator', '-Wno-reorder-init-list',
-            '-Wno-deprecated-enum-enum-conversion', '-Wno-overloaded-virtual', '-Wno-missing-designated-field-initializers']
-result = subprocess.run(command, cwd=cxx_recipe['directory'], capture_output=True, text=True)
-if result.returncode:
-    sys.exit('NativeAdrenoAccelerator.cpp:\n' + result.stderr[-2500:])
-asm = out / 'original-bindings.S'
-asm.write_text(''.join('.globl %s\n.set %s, %#x\n' % (n, n, a) for n, a in sorted(bindings.items())))
-bind_obj = out / 'original-bindings.o'
-subprocess.run([compiler, '-c', '--target=arm64-apple-ios17.0', '-o', str(bind_obj), str(asm)], check=True)
-late = out / 'NativeAdrenoAccelerator.late.o'
-subprocess.run(['llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
-                '--globalize-symbol=__GLOBAL__sub_I_NativeAdrenoAccelerator.cpp', str(accel_obj), str(late)], check=True)
-subprocess.run(['llvm-ar', 'rcs', str(archive), str(late), str(bind_obj)], check=True)
+    command += ['-I', str(ROOT / '.cache/xnu-work/osfmk'), '-I', str(ADRENO), '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter',
+                '-Wno-unnecessary-virtual-specifier', '-Wno-c99-designator', '-Wno-reorder-init-list',
+                '-Wno-deprecated-enum-enum-conversion', '-Wno-overloaded-virtual', '-Wno-missing-designated-field-initializers']
+    result = subprocess.run(command, cwd=cxx_recipe['directory'], capture_output=True, text=True)
+    if result.returncode:
+        sys.exit('NativeAdrenoAccelerator.cpp:\n' + result.stderr[-2500:])
+    asm = out / 'original-bindings.S'
+    asm.write_text(''.join('.globl %s\n.set %s, %#x\n' % (n, n, a) for n, a in sorted(bindings.items())))
+    bind_obj = out / 'original-bindings.o'
+    subprocess.run([compiler, '-c', '--target=arm64-apple-ios17.0', '-o', str(bind_obj), str(asm)], check=True)
+    late = out / 'NativeAdrenoAccelerator.late.o'
+    subprocess.run(['llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+                    '--globalize-symbol=__GLOBAL__sub_I_NativeAdrenoAccelerator.cpp', str(accel_obj), str(late)], check=True)
+    subprocess.run(['llvm-ar', 'rcs', str(archive), str(late), str(bind_obj)], check=True)
 nm = subprocess.run(['xcrun', 'nm', '-gP', archive], capture_output=True, text=True, check=True).stdout.splitlines()
 defined = {f.split()[0] for f in nm if len(f.split()) > 1 and f.split()[1] in 'TSDBC'}
 undefined = {f.split()[0] for f in nm if len(f.split()) > 1 and f.split()[1] == 'U'}

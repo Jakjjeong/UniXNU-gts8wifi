@@ -628,9 +628,38 @@ extern "C" void gts8_log_start(void)
 void native_legacy_display_late_probe(void);
 // en0 (Gts8Ethernet.cpp, ethernet=1): the MAC TimeSync's clock identifier is made from; clocksyncd, and WindowServer behind it, wait for it.
 extern "C" void gts8_ethernet_probe(void);
+// The Adreno 730 (Gts8GpuProbe.cpp, gts8-gpu=<mode>): on iPadOS the touch start calls it; macOS has no touch probe, so it starts here.
+extern "C" void gts8_gpu_probe(unsigned mode);
+extern "C" void gts8_gpu_firmware_preload(void);
+extern "C" volatile uint32_t armcpu_smp_running;   // ArmCpu.cpp
+static unsigned gts8GpuMode;
+static void gts8GpuThread(void *, wait_result_t) {
+    // As on iPadOS (Gts8TouchProbe.cpp): with smp=1 the GMU cold start timed out while the secondary cores were still coming up;
+    // wait for them (cpus-1, ArmCpu's count), at most 3 s.
+    unsigned smp = 0;
+    if (PE_parse_boot_argn("smp", &smp, sizeof(smp)) && smp) {
+        unsigned cpus = 8;
+        PE_parse_boot_argn("cpus", &cpus, sizeof(cpus));
+        const unsigned want = cpus > 1 && cpus <= 8 ? cpus - 1 : 7;
+        for (unsigned i = 0; i < 300 && armcpu_smp_running < want; ++i) IOSleep(10);
+    }
+    gts8_gpu_probe(gts8GpuMode);
+    thread_terminate(current_thread());
+}
+static void gts8GpuStart(void) {
+    unsigned mode = 0;
+    if (!PE_parse_boot_argn("gts8-gpu", &mode, sizeof(mode)) || !mode) return;
+    // The firmware comes from the boot payload's GPU addon. boot-payload-release=1 returns the addon's memory to the VM at the Data
+    // mount (payload-addon-release.patch, in load_init_program); this runs in bsd_init, before it, so the copy is taken now.
+    gts8_gpu_firmware_preload();
+    gts8GpuMode = mode;
+    thread_t thread = THREAD_NULL;
+    if (kernel_thread_start(gts8GpuThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+}
 void native_legacy_display_late_probe(void) {
     gts8_log_start();
     gts8_ethernet_probe();
+    gts8GpuStart();
     // gts8wifi: no board drivers start here. The key store (native_keystore_probe) is published by BootWatchdogPolicy.c on macOS;
     // touch, HID, buttons, CPU frequency, GPU, Wi-Fi, Bluetooth, USB and audio are not built for macOS yet.
     // gts8wifi: gts8-late-graphics=1 loads IOMobileGraphicsFamily and registers the display here, after the root media are published,

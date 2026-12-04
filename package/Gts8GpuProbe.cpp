@@ -457,8 +457,15 @@ void gpuPublish(unsigned outputBits) {
   gPub[2] = uint32_t(native_adreno_publish(vm, gSubmit, &gRing, &clock, gPub[1] ? nullptr : gTimer, &gDeviceInfo, ias, outputBits));
   if (gPub[0] || gPub[2]) return;
   gPub[3] = 1;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+  // macOS (sheng GpuPowerProbe.cpp publishMetal): Metal finds accelerators by IOServiceMatching("IOAccelerator"); the base class is
+  // IOGraphicsFamily's IOAccelerator (AdrenoMetal/OriginalAcceleratorABI.h, the same 136 bytes without operational overrides).
+  if ((gPub[4] = uint32_t(OSKextLoadKextWithIdentifier("com.apple.iokit.IOGraphicsFamily")))) return;
+  const OSSymbol *name = OSSymbol::withCString("IOAccelerator");
+#else
   if ((gPub[4] = uint32_t(OSKextLoadKextWithIdentifier("com.apple.iokit.IOGPUFamily")))) return;
   const OSSymbol *name = OSSymbol::withCString("IOAcceleratorES");
+#endif
   const OSMetaClass *parent = name ? OSMetaClass::getMetaClassWithName(name) : nullptr;
   OSSafeReleaseNULL(name);
   if (!parent || parent->getClassSize() != 136) { gPub[4] = kIOReturnNotFound; return; }
@@ -473,11 +480,18 @@ void gpuPublish(unsigned outputBits) {
   if (!accelerator || !accelerator->init()) { gPub[4] = kIOReturnNoMemory; return; }
   accelerator->setProperty("MetalPluginName", "NativeAdrenoMetal");
   accelerator->setProperty("MetalPluginClassName", "NativeAdrenoMetalDevice");
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+  // macOS: every process that opens the accelerator gets it in place of the sandbox verdict (WindowServer, the Dock and any Metal
+  // client run the plugin); the Apple GPU families are not withheld.
+  accelerator->setProperty("NativeSandboxGrantProcess", "*");
+  accelerator->setProperty("NativeTurnipDebug", "nocb");
+#else
   accelerator->setProperty("NativeSandboxGrantProcess",
       "backboardd,iconservicesagent,Preferences,CollectionsPoster,AegirPoster,KaleidoscopePoster,PhotosPosterProvider,PosterBoard,"
       "WidgetRenderer_Default,mediaserverd,SpringBoard,UnityPosterExtension,MobileSlideShow,GradientPosterExtension,EmojiPosterExtension");
   accelerator->setProperty("NativeTurnipDebug", "nocb");
   accelerator->setProperty("NativeMetalWithhold", "apple-families");
+#endif
   gPub[3] = 4;
   if (!accelerator->attach(IOService::getPlatform())) { gPub[4] = kIOReturnNotAttached; return; }
   accelerator->registerService();
@@ -555,6 +569,9 @@ void gpuReportThread(void *, wait_result_t) {
 }
 }  // namespace
 
+// The firmware copied out of the boot payload's GPU addon now (macOS: the late display probe calls this in bsd_init, before the Data
+// mount, whose boot-payload-release=1 returns the addon's memory to the VM; a later read would find no addon).
+extern "C" void gts8_gpu_firmware_preload(void) { loadFirmware(); }
 extern "C" void gts8_gpu_probe(unsigned mode) {
   (void)CP_CHIP_ID;
   loadFirmware();
