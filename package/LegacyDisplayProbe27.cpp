@@ -7,6 +7,7 @@
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <IOKit/IOUserClient.h>
 #include <libkern/c++/OSMetaClass.h>
 #include <libkern/c++/OSSerialize.h>
@@ -759,6 +760,18 @@ void native_legacy_display_late_probe(void) {
                     if(attached){native_legacy_stage=5;started=display->start(nub);native_legacy_start_result=started;}
                     if(started && phase==4) {
                         activeLegacyDisplay=display;activeGOPNub=nub;native_legacy_stage=10;
+                        {
+                            // gts8wifi macOS: no touch or keyboard yet, so the system sees no input and the window server darkens the
+                            // display (a blank swap) soon after the desktop shows. gts8-display-awake=1 holds a driver assertion that
+                            // prevents display sleep, as caffeinate -d does.
+                            unsigned awake=0;
+                            if(PE_parse_boot_argn("gts8-display-awake",&awake,sizeof(awake)) && awake==1) {
+                                IOPMrootDomain *root=getPMRootDomain();
+                                IOPMDriverAssertionID id=root?root->createPMAssertion(kIOPMDriverAssertionPreventDisplaySleepBit,
+                                    kIOPMDriverAssertionLevelOn,display,"gts8wifi: no input devices yet"):0;
+                                printf("gts8-fb: display sleep assertion %llu\n",(unsigned long long)id);
+                            }
+                        }
                         {
                             unsigned gpu=0;PE_parse_boot_argn("fb-gpu",&gpu,sizeof gpu);
                             if(gpu==1) {
