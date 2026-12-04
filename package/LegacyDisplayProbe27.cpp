@@ -554,7 +554,8 @@ void gts8LogThread(void *, wait_result_t)
             uint32_t size = static_cast<uint32_t>(m->size);
             uint32_t count = (size + 4095) / 4096;
             if (count > blocks - 1) count = static_cast<uint32_t>(blocks - 1);
-            uint64_t seq = ++gts8_log_sequence;
+            uint64_t seq = gts8_log_sequence + 1;
+            gts8_log_sequence = seq;
             uint64_t now = mach_absolute_time();
             int32_t index = m->bufx;
             memset(header, 0, 4096);
