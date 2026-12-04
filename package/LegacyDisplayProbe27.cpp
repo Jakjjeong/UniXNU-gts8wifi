@@ -607,6 +607,16 @@ void gts8LogThread(void *, wait_result_t)
                    native_legacy_presented_generation, native_legacy_retired_frames, native_legacy_prepare_calls,
                    native_legacy_prepare_reason, native_legacy_prepare_failures, native_legacy_frame_count,
                    (unsigned long long)native_legacy_copy_n, native_legacy_vsync_count);
+            {
+                // The Metal accelerator WindowServer looks for (IOAccelerator with MetalPluginName).
+                OSDictionary *match = IOService::serviceMatching("IOAccelerator");
+                IOService *accel = match ? IOService::copyMatchingService(match) : nullptr;
+                OSSafeReleaseNULL(match);
+                OSString *plugin = accel ? OSDynamicCast(OSString, accel->getProperty("MetalPluginName")) : nullptr;
+                printf("gts8-gpu: accelerator %s plugin %s\n", accel ? accel->getMetaClass()->getClassName() : "none",
+                       plugin ? plugin->getCStringNoCopy() : "-");
+                OSSafeReleaseNULL(accel);
+            }
             if (gts8_sample_process) {
                 gts8_sample_process("WindowServer");
                 gts8_sample_process("loginwindow");
@@ -650,7 +660,9 @@ static void gts8GpuThread(void *, wait_result_t) {
         const unsigned want = cpus > 1 && cpus <= 8 ? cpus - 1 : 7;
         for (unsigned i = 0; i < 300 && armcpu_smp_running < want; ++i) IOSleep(10);
     }
+    printf("gts8-gpu: bring-up mode %u (root after %u ms)\n", gts8GpuMode, gts8_gpu_wait_root_ms);
     gts8_gpu_probe(gts8GpuMode);
+    printf("gts8-gpu: bring-up returned\n");
     thread_terminate(current_thread());
 }
 static void gts8GpuStart(void) {
