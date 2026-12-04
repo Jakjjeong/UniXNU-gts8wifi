@@ -681,10 +681,25 @@ static void gts8GpuStart(void) {
     thread_t thread = THREAD_NULL;
     if (kernel_thread_start(gts8GpuThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
 }
+// Touch (macOS): the HID device (HidInputProbe27.cpp, offline-hid-input=1 offline-hid-home=1 touch-hid=1) and the NT36523 touch
+// controller (Gts8TouchProbe.cpp, native-touch=1), on their own thread: the HID start waits up to 5 s for IOHIDResource.
+int native_hid_input_probe(void);
+extern "C++" bool touchProbeStart(void);
+extern volatile uint32_t native_touch_fail_step;
+static void gts8InputThread(void *, wait_result_t) {
+    const int hid = native_hid_input_probe();
+    unsigned touch = 0;
+    if (PE_parse_boot_argn("native-touch", &touch, sizeof(touch)) && touch == 1) {
+        const bool started = touchProbeStart();
+        IOLog("gts8 touch: hid %d, touch controller %s (step %u)\n", hid, started ? "started" : "not started", native_touch_fail_step);
+    }
+    thread_terminate(current_thread());
+}
 void native_legacy_display_late_probe(void) {
     gts8_log_start();
     gts8_ethernet_probe();
     gts8GpuStart();
+    {thread_t thread = THREAD_NULL; if (kernel_thread_start(gts8InputThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);}
     // gts8wifi: no board drivers start here. The key store (native_keystore_probe) is published by BootWatchdogPolicy.c on macOS;
     // touch, HID, buttons, CPU frequency, GPU, Wi-Fi, Bluetooth, USB and audio are not built for macOS yet.
     // gts8wifi: gts8-late-graphics=1 loads IOMobileGraphicsFamily and registers the display here, after the root media are published,

@@ -161,6 +161,9 @@ void publish(unsigned count, const int *ids, const int *xs, const int *ys) {
 // Polled: the interrupt (GPIO46, falling edge) is not routed yet. About 120 reads a second while a finger is down,
 // 30 while the panel is idle.
 unsigned gDiag;
+// gts8-rotate (the display's fixed rotation, NativeLegacyDisplay.cpp): the contacts are given in the turned display's frame. 1: frame
+// x = panel y, frame y = 1599 - panel x (2560 x 1600); 3: frame x = 2559 - panel y, frame y = panel x; 0: the panel's own portrait frame.
+unsigned gRotate;
 void touchThread(void *, wait_result_t) {
   static const uint8_t reg0[1] = {0x00};
   uint8_t ev[66];
@@ -214,7 +217,10 @@ void touchThread(void *, wait_result_t) {
       if ((status != 0 && status != 3 && status != 5) || id < 1 || id > kSlots) continue;
       unsigned x = (unsigned(e[1]) << 4) | (e[3] >> 4), y = (unsigned(e[2]) << 4) | (e[3] & 15);
       if (x >= kPanelW || y >= kPanelH) continue;
-      ids[count] = int(id); xs[count] = int(long(x) * kHidW / kPanelW); ys[count] = int(long(y) * kHidH / kPanelH);
+      long fx = x, fy = y, fw = kPanelW, fh = kPanelH;
+      if (gRotate == 1) { fx = y; fy = long(kPanelW) - 1 - x; fw = kPanelH; fh = kPanelW; }
+      else if (gRotate == 3) { fx = long(kPanelH) - 1 - y; fy = x; fw = kPanelH; fh = kPanelW; }
+      ids[count] = int(id); xs[count] = int(fx * kHidW / fw); ys[count] = int(fy * kHidH / fh);
       ++count;
     }
     if (count || lastCount) publish(count, ids, xs, ys);
@@ -230,7 +236,11 @@ bool touchProbeStart(void) {
   unsigned diag = 0;
   PE_parse_boot_argn("gts8-touch-diag", &diag, sizeof(diag));
   gDiag = diag;
+  gRotate = 0;
+  PE_parse_boot_argn("gts8-rotate", &gRotate, sizeof(gRotate));
+  if (gRotate != 1 && gRotate != 3) gRotate = 0;
   uint32_t spmiVer = 0, spmiApid = 0xffff, spmiOld = 0xff;
+#if !(defined(GTS8_TOUCH_MACOS) && GTS8_TOUCH_MACOS)
   {
     // panic-twrp=<seconds>: the panic screen restarts into recovery after that long (scripts/xnu-panic-screen.c). Samsung's ABL
     // takes the restart reason from the PMIC (qcom-reboot-reason: PMK8350 SDAM 0x7100 + 0x48, bits 7:1; 1 = recovery), so this
@@ -282,6 +292,7 @@ bool touchProbeStart(void) {
       gts8_gpu_probe(gpu);
     }
   }
+#endif  // GTS8_TOUCH_MACOS: no panic-twrp kernel patch, and the late display probe starts the GPU (LegacyDisplayProbe27.cpp)
   gcc = ml_io_map(kGcc, 0x80000);
   se = ml_io_map(kSe, 0x4000);
   tlmm28 = ml_io_map(kTlmm + 28 * 0x1000, 0x1000);

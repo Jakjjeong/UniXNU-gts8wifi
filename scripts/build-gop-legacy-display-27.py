@@ -12,8 +12,10 @@ bound at its fileset address plus the collection slide; no original instruction 
   package/LegacyDisplayProbe27.cpp                         the board half (hooks and the two entries), kits/<kit>/ in the tree
   build/native-legacy-display/LegacyDisplaySupport27.cpp   generated support (default surface, absent boot progress)
   package/Gts8Ethernet.cpp                                 en0 (IOEthernetController, net-ether-26C5035r.json), ethernet=1
+  drivers/ShengHidInput/NativeHidInput.cpp                 the touch screen's HID device (hid-device-26C5035r.json)
+  package/Gts8TouchProbe.cpp, package/HidInputProbe27.cpp the touch controller and the HID start
 
-sheng's HID, touch, keyboard, USB, Wi-Fi, Bluetooth, video, audio DSP, battery, backlight, GPU power and AES objects are
+sheng's keyboard, USB, Wi-Fi, Bluetooth, video, audio DSP, battery, backlight, GPU power and AES objects are
 not built. The key store (KeyStoreProbe.cpp, NativeKeyStoreEvents) stays in scripts/build-macos-stubs.py, whose KeyStoreProbe.cpp
 also defines boot_progress_ext. The iPadOS 17 build keeps scripts/build-gop-legacy-display.py and package/LegacyDisplayProbe.cpp.
 """
@@ -375,6 +377,10 @@ extern "C" int boot_progress_prepare_scanout(void) {return 1;}
 extern "C" void boot_progress_cancel_scanout(void) {}
 extern "C" void boot_progress_stage(const char *) {}
 extern "C" int boot_progress_pulse_anchor(uintptr_t,uint64_t,unsigned,unsigned,unsigned) {return 0;}
+// Touch on macOS: the iPadOS link stubs' HID counters (read by the touch diagnostic), no hardware buttons and no USB console.
+extern "C" {volatile unsigned gts8_hid_obs_count[8];volatile int gts8_hid_obs_last[8];}
+extern "C" void native_buttons_set_sink(void (*)(void *,uint32_t),void *) {}
+extern "C" size_t qcom_usb_debug_write(const void *,size_t size) {return size;}
 ''')
 compile_cpp(support, OUT / 'LegacyDisplaySupport27.o')
 print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeGOPPresenter'], text=True), end='')
@@ -499,14 +505,126 @@ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--global
 eth_objects = [eth_late, ETH_OUT / 'eth-bindings.o', ETH_OUT / 'eth-addresses.o']
 print(f'Ethernet: {len(eth_used)} original bindings, {eth_vt} matches the original {len(eth_slots)} diversities')
 
+# Touch (sheng's HID section, with this board's touch probe): NativeHidInput (drivers/ShengHidInput, this repository's copy) compiled
+# against the public IOHIDFamily headers of the profile's pin (-DNATIVE_HID_SOURCE_API=1, as build-sheng-source-drivers.py does), so
+# every IOHIDDevice virtual keeps its real name and pointer-authentication discriminator, and linked against the original IOHIDDevice
+# of this collection (hid-device-<build>.json, copied from UniXNU-sheng): every vtable entry signed with the original diversity, every
+# IOHIDDevice method the class does not override bound to the original entry of its slot. The touch controller (Gts8TouchProbe.cpp,
+# -DGTS8_TOUCH_MACOS=1: no panic-twrp, no GPU start) and the macOS HID start (HidInputProbe27.cpp) with the kernel's C++ flags.
+HID_OUT = OUT / 'hid'
+HID_OUT.mkdir(exist_ok=True)
+HID_PIN = ('IOHIDFamily-2238.120.5', 'e31e90a24c27ad6cbe981650d12a1a4124065b03')
+hid_source_tree = ROOT / 'refer/IOHIDFamily'
+if not (hid_source_tree / 'IOHIDFamily/IOHIDDevice.h').is_file():
+    hid_source_tree = ROOT / f'.cache/{HID_PIN[0]}'
+    if not (hid_source_tree / 'IOHIDFamily/IOHIDDevice.h').is_file():
+        subprocess.run(['git', 'clone', '-q', '--depth', '1', '--branch', HID_PIN[0],
+                        'https://github.com/apple-oss-distributions/IOHIDFamily.git', str(hid_source_tree)], check=True)
+head = subprocess.run(['git', '-C', str(hid_source_tree), 'rev-parse', 'HEAD'], capture_output=True, text=True).stdout.strip()
+require(head == HID_PIN[1], f'IOHIDFamily source {hid_source_tree} is {head}, not the profile pin {HID_PIN[1]}')
+hid_include = HID_OUT / 'include'
+for source_dir, relative in ((hid_source_tree / 'IOHIDFamily', 'IOKit/hid'), (hid_source_tree / 'IOHIDSystem/IOKit/hidsystem', 'IOKit/hidsystem')):
+    destination = hid_include / relative
+    destination.mkdir(parents=True, exist_ok=True)
+    for path in sorted(source_dir.glob('*.h')):
+        (destination / path.name).write_bytes(path.read_bytes())
+macsdk_hid = Path(run(['xcrun', '--sdk', 'macosx', '--show-sdk-path'], text=True).strip())
+(hid_include / 'TargetConditionals.h').write_bytes((macsdk_hid / 'usr/include/TargetConditionals.h').read_bytes())
+hid_device_source = ROOT / 'drivers/ShengHidInput/NativeHidInput.cpp'
+hid_cmd, hid_args, i = [r['arguments'][0], '-I', str(hid_include), '-idirafter',
+                        str(macsdk_hid / 'System/Library/Frameworks/Kernel.framework/Versions/A/Headers')], r['arguments'], 1
+while i < len(hid_args):
+    value = hid_args[i]
+    if value == r['file']:
+        hid_cmd.append(str(hid_device_source))
+    elif value == '-o':
+        hid_cmd += ['-o', str(HID_OUT / 'NativeHidInput.o')]
+        i += 1
+    elif value in ('-MF', '-MT', '-MQ', '-MJ'):
+        i += 1
+    elif value in ('-MD', '-MMD', '-MP'):
+        pass
+    elif value == '-Xclang' and hid_args[i + 1].startswith('-W'):
+        i += 1
+    elif not value.startswith('-W'):
+        hid_cmd.append(value)
+    i += 1
+hid_cmd += ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-c99-designator', '-Wno-reorder-init-list',
+            '-Wno-deprecated-enum-enum-conversion', '-Wno-unnecessary-virtual-specifier', '-mgeneral-regs-only',
+            '-I', str(ROOT / '.cache/xnu-work/osfmk'), '-DNATIVE_HID_SOURCE_API=1']
+(HID_OUT / 'NativeHidInput.command.json').write_text(json.dumps(hid_cmd, indent=2) + '\n')
+run(hid_cmd, cwd=r['directory'])
+hid_abi_path = Path(__file__).resolve().with_name(f'hid-device-{BUILD}.json')
+hid_abi = json.loads(hid_abi_path.read_text())
+require(hid_abi['kernelcache_sha256'] == abi['kernelcache_sha256'], 'HID fixture of the same collection')
+hid_slots = [(int(t, 16), int(d, 16)) for t, d in hid_abi['slots']]
+hid_pure = {i for i, (t, _) in enumerate(hid_slots) if t == PURE_TARGET}
+hid_bindings = {n: int(v, 16) + slide for n, v in hid_abi['bindings'].items()}
+by_diversity = {}
+for i, (_, d) in enumerate(hid_slots):
+    by_diversity.setdefault(d, []).append(i)
+hid_raw = (HID_OUT / 'NativeHidInput.o').read_bytes()
+hid_found = object_symbols(hid_raw)
+hid_vtables = [n for n, _, k in hid_found if n.startswith('__ZTV') and k != 1 and '9MetaClassE' not in n]
+slot_of = {}
+# An original method in the owned vtable is bound to the original entry of that slot (a base-class override signs with the discriminator
+# of the introducing IOService declaration, so its own name does not identify the slot); any other import by the slot whose discriminator
+# its name has.
+for vt_name in hid_vtables:
+    for i, entry in enumerate(object_vtable(hid_raw, hid_found, vt_name, len(hid_slots))):
+        if entry and '11IOHIDDevice' in entry[0]:
+            require(slot_of.setdefault(entry[0], i) == i, f'{entry[0]}: one slot in every owned vtable')
+for name in sorted({n for n, _, k in hid_found if k == 1 and '11IOHIDDevice' in n} - set(hid_bindings)):
+    if name in slot_of:
+        slot = slot_of[name]
+    else:
+        matches = by_diversity.get(discriminator(name[1:]), [])
+        require(len(matches) == 1, f'{name}: one original IOHIDDevice slot with its discriminator')
+        slot = matches[0]
+    require(slot not in hid_pure, f'{name}: not an abstract original slot')
+    hid_bindings[name] = hid_slots[slot][0] + slide
+for vt_name in hid_vtables:
+    entries = object_vtable(hid_raw, hid_found, vt_name, len(hid_slots))
+    require(all(entries), f'{vt_name}: at least the {len(hid_slots)} IOHIDDevice entries')
+    for i, (name, word) in enumerate(entries):
+        require(word >> 63 and word >> 48 & 1 and word >> 49 & 3 == 0 and (word >> 32) & 0xffff == hid_slots[i][1],
+                f'{vt_name} slot {i} ({name}) signed with the original diversity {hid_slots[i][1]:#x}')
+        if '11IOHIDDevice' in name:
+            require(hid_bindings.get(name) == hid_slots[i][0] + slide, f'{vt_name} slot {i} ({name}) is the original entry')
+HID_DATA = {'__ZN11IOHIDDevice10gMetaClassE', '__ZTV11IOHIDDevice'}
+hid_text, hid_addresses = '.text\n.p2align 2\n', ''
+for name, va in sorted(hid_bindings.items()):
+    if name in HID_DATA:
+        hid_addresses += f'.globl {name}\n.set {name}, {va:#x}\n'
+    else:
+        hid_addresses += f'.globl {name}.original\n.set {name}.original, {va:#x}\n'
+        hid_text += f'.globl {name}\n{name}:\n bti c\n b {name}.original\n'
+(HID_OUT / 'hid-bindings.S').write_text(hid_text)
+(HID_OUT / 'hid-addresses.S').write_text(hid_addresses)
+for stem in ('hid-bindings', 'hid-addresses'):
+    run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', HID_OUT / (stem + '.S'), '-o', HID_OUT / (stem + '.o')])
+hid_late = HID_OUT / 'NativeHidInput.late.o'
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_NativeHidInput.cpp',
+     HID_OUT / 'NativeHidInput.o', hid_late])
+touch_sources = {stem: sorted(ROOT.glob(f'kits/*/{stem}.cpp')) for stem in ('Gts8TouchProbe', 'HidInputProbe27')}
+for stem, found in touch_sources.items():
+    require(len(found) == 1, f'Expected one device package with {stem}.cpp, found {found}')
+compile_cpp(touch_sources['Gts8TouchProbe'][0], HID_OUT / 'Gts8TouchProbe.o',
+            ('-mgeneral-regs-only', '-DGTS8_TOUCH_MACOS=1', '-Wno-missing-designated-field-initializers', '-Wno-missing-field-initializers',
+             '-I', str(touch_sources['Gts8TouchProbe'][0].parent)))
+compile_cpp(touch_sources['HidInputProbe27'][0], HID_OUT / 'HidInputProbe27.o')
+hid_objects = [hid_late, HID_OUT / 'hid-bindings.o', HID_OUT / 'hid-addresses.o', HID_OUT / 'Gts8TouchProbe.o', HID_OUT / 'HidInputProbe27.o']
+print(f'HID: {len(hid_bindings)} original IOHIDDevice bindings, vtables {hid_vtables} match the original diversities')
+
 archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
 run(['xcrun', 'ar', 'rcs', archive, late, OUT / 'original-bindings.o', OUT / 'original-addresses.o', OUT / 'LegacyDisplayProbe27.o',
-     OUT / 'LegacyDisplaySupport27.o', gop_late, *eth_objects])
+     OUT / 'LegacyDisplaySupport27.o', gop_late, *eth_objects, *hid_objects])
 sources = [ROOT / 'drivers/GopFramebuffer' / name for name in (
     'NativeLegacyDisplay.cpp', 'NativeLegacyRequest.h', 'NativeGOPPresenter.cpp', 'NativeGOPWire.h', 'NativeGpuTrace.h',
     'NativeHalfCodes.h', 'NativeLatchSchedule.h', 'NativeScanReturn.h', 'NativeSnapshotPin.h', 'NativeTimedPresent.h')]
 sources += [source, ROOT / 'scripts' / ABI_PATH.name, eth_source, eth_abi_path]
+sources += [hid_device_source, hid_abi_path, *touch_sources['Gts8TouchProbe'], *touch_sources['HidInputProbe27']]
 
 
 def source_name(path):
