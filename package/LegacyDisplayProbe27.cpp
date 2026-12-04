@@ -539,6 +539,16 @@ extern const char *volatile boot_log_open_refusal __attribute__((weak_import));
 void gts8_log_start(void);
 extern void gts8_sample_process(const char *) __attribute__((weak_import));
 extern void gts8_gpu_text_dump(void) __attribute__((weak_import));
+extern volatile unsigned native_touch_ready __attribute__((weak_import));
+extern volatile uint32_t native_touch_seq __attribute__((weak_import));
+extern volatile uint32_t native_touch_count __attribute__((weak_import));
+extern volatile uint32_t native_touch_hid_reports __attribute__((weak_import));
+extern volatile uint32_t native_touch_fail_step __attribute__((weak_import));
+extern volatile int native_touch_xs[12] __attribute__((weak_import));
+extern volatile int native_touch_ys[12] __attribute__((weak_import));
+extern char native_touch_stage_name[32] __attribute__((weak_import));
+extern volatile uint32_t native_hid_stage __attribute__((weak_import));
+extern volatile uint32_t native_hid_touch_status __attribute__((weak_import));
 }
 namespace {
 struct Gts8MsgBuf { int magic, size, bufx, bufr; char *bufc; };
@@ -621,6 +631,14 @@ void gts8LogThread(void *, wait_result_t)
                 printf("gts8-gpu: accelerator %s plugin %s\n", accel ? accel->getMetaClass()->getClassName() : "none",
                        plugin ? plugin->getCStringNoCopy() : "-");
                 OSSafeReleaseNULL(accel);
+            }
+            if (&native_touch_seq) {
+                printf("gts8-touch: ready=%u seq=%u fingers=%u reports=%u fail=%u stage=%.32s hid=%u/%u xy=%d,%d\n",
+                       &native_touch_ready ? native_touch_ready : 0, native_touch_seq, &native_touch_count ? native_touch_count : 0,
+                       &native_touch_hid_reports ? native_touch_hid_reports : 0, &native_touch_fail_step ? native_touch_fail_step : 0,
+                       &native_touch_stage_name ? native_touch_stage_name : "-", &native_hid_stage ? native_hid_stage : 0,
+                       &native_hid_touch_status ? native_hid_touch_status : 0,
+                       &native_touch_xs ? native_touch_xs[0] : -1, &native_touch_ys ? native_touch_ys[0] : -1);
             }
             if (gts8_gpu_text_dump) gts8_gpu_text_dump();
             if (gts8_sample_process) {
