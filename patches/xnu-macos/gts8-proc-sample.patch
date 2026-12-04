@@ -1,8 +1,8 @@
 diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
-index c2d9356..4f2e680 100644
+index c2d9356..124e762 100644
 --- a/bsd/kern/kern_exit.c
 +++ b/bsd/kern/kern_exit.c
-@@ -2027,4 +2027,56 @@ extern char gts8_initproc_trace[400];
+@@ -2027,4 +2027,74 @@ extern char gts8_initproc_trace[400];
  char gts8_initproc_trace[400];
  
 +/*
@@ -17,17 +17,35 @@ index c2d9356..4f2e680 100644
 +extern kern_return_t vm_shared_region_start_address(struct vm_shared_region *, mach_vm_offset_t *);
 +void gts8_sample_process(const char *name);
 +
++struct gts8_sample {
++	int n;
++	vm_map_t map;
++};
++
 +static void
 +gts8_sample_thread(thread_t thread, void *arg)
 +{
-+	int *n = arg;
++	struct gts8_sample *sample = arg;
 +	struct arm_saved_state *ss = get_user_regs(thread);
-+	if (ss == NULL || *n >= 32) {
++	if (ss == NULL || sample->n >= 32) {
 +		return;
 +	}
-+	printf(" %llx/%llx", (unsigned long long)(get_saved_state_pc(ss) & 0x00007fffffffffffULL),
++	printf(" | %llx/%llx", (unsigned long long)(get_saved_state_pc(ss) & 0x00007fffffffffffULL),
 +	    (unsigned long long)(get_saved_state_lr(ss) & 0x00007fffffffffffULL));
-+	(*n)++;
++	/* The first thread (the main thread) gets its frame chain too. */
++	uint64_t fp = sample->n == 0 ? get_saved_state_fp(ss) : 0;
++	for (int i = 0; i < 14 && fp && !(fp & 7) && sample->map; ++i) {
++		uint64_t frame[2] = {0, 0};
++		if (vm_map_read_user(sample->map, (vm_map_address_t)fp, frame, (vm_size_t)sizeof(frame)) != KERN_SUCCESS || !frame[1]) {
++			break;
++		}
++		printf(" %llx", (unsigned long long)(frame[1] & 0x00007fffffffffffULL));
++		if (frame[0] <= fp) {
++			break;
++		}
++		fp = frame[0];
++	}
++	sample->n++;
 +}
 +
 +void
@@ -46,10 +64,10 @@ index c2d9356..4f2e680 100644
 +				(void)vm_shared_region_start_address(sr, &start);
 +				vm_shared_region_deallocate(sr);
 +			}
-+			int n = 0;
++			struct gts8_sample sample = { 0, t ? get_task_map(t) : NULL };
 +			printf("gts8-sample %s[%d] sc=%llx pc/lr:", name, pid, (unsigned long long)start);
 +			if (t) {
-+				task_act_iterate_wth_args(t, gts8_sample_thread, &n);
++				task_act_iterate_wth_args(t, gts8_sample_thread, &sample);
 +			}
 +			printf("\n");
 +		}
