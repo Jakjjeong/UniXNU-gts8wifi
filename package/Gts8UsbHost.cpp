@@ -517,6 +517,7 @@ void ccConfigure(const char *why) {
 bool gVbusOn, gLinkSeen;
 // OTG_ILIM code (1 = 900 mA), the last VBADC logged with the boost on, polls with a bypass overcurrent in a row.
 unsigned gIlim = 1, gLastVbadc = 0xff, gBypTicks, gOverTicks;
+bool gIlimArg;
 uint64_t gHoldOffUntil;   // mach time before which a sink does not turn the boost on again (after a protection stop)
 unsigned gDetached, gWdtTicks;
 uint64_t gBoostTicks;   // 500 ms polls with the boost on
@@ -548,8 +549,8 @@ void boost(bool on) {
         // OTG_ILIM: 900 mA (Samsung's max77705_set_otg). gts8-usb-ilim=1200 or 1500 (the charger's two higher settings, its largest is
         // 1.5 A) for a hub with a bus-powered SSD; nothing above.
         unsigned ilim = 900;
-        PE_parse_boot_argn("gts8-usb-ilim", &ilim, sizeof ilim);
-        gIlim = ilim >= 1500 ? 3 : ilim >= 1200 ? 2 : 1;
+        gIlimArg = PE_parse_boot_argn("gts8-usb-ilim", &ilim, sizeof ilim);
+        if (gIlimArg || gIlim < 1) gIlim = ilim >= 1500 ? 3 : ilim >= 1200 ? 2 : 1;
         regWrite(kCharger, 0xb9, uint8_t((c2 & ~0xc0) | (gIlim << 6)));
         regWrite(kCharger, 0xb7, uint8_t((c0 & ~0x0f) | 0x0a));           // mode 0x0A: boost and OTG, no buck, no charging
         switchToAp();
@@ -688,6 +689,16 @@ void vbusPoll() {
             // Samsung's max77705_bypass_irq does at once. Either holds the boost off for 30 s.
             const unsigned vbadc = st1 >= 0 ? (st1 >> 4) & 15 : 0;
             gBypTicks = (d2 & 1) ? gBypTicks + 1 : 0;
+            // v97: a bus-powered hub with an audio interface behind it pulled VBUS down every ~1.15 s at 900 mA (VBADC 2 -> 0 with
+            // BYP_DTLS bit 0, the boost's current limit), and the hub reconnected each time. A bypass overcurrent with the boost on
+            // raises OTG_ILIM once to 1.5 A, the MAX77705's largest OTG setting, and keeps it for later boosts (gts8-usb-ilim overrides).
+            if ((d2 & 1) && gIlim < 3 && !gIlimArg) {
+                const int c2 = regRead(kCharger, 0xb9);
+                if (c2 >= 0 && regWrite(kCharger, 0xb9, uint8_t((c2 & ~0xc0) | 0xc0))) {
+                    LOG("vbus: bypass overcurrent at OTG_ILIM code %u (DETAILS_02 %02x): OTG_ILIM -> 1.5 A", gIlim, d2 & 0xff);
+                    gIlim = 3;
+                }
+            }
             // v83: one reading of VBADC 3 (5.5-6.5 V) right after the boost came on with a C device cut it; an overshoot. VBADC 3 must
             // hold for two polls (500 ms); VBADC >= 4 (above 6.5 V) still cuts at once.
             gOverTicks = vbadc >= 3 ? gOverTicks + 1 : 0;
@@ -1212,7 +1223,8 @@ void shimPass() {
 // Port watch: PORTSC 1 and 2 sampled every millisecond, each change logged with a millisecond timestamp (with PORTPMSC/PORTLI),
 // at most 2000 lines; the event TRBs are dumped from here too. v92: after the connect PORTSC reads 0x0e000663 (PED 1, FS, PLS 3 = U3) through every attempt, and a USB 2 port
 // in U3 runs no transfers. gts8-usb-u0 (default 1): a connected, enabled port seen in U3 is resumed as xHCI 4.15.2.3 has software do
-// it for USB 2: PLS = Resume (15) with LWS, 20 ms, then PLS = U0 with LWS; at most once a second per port, each logged.
+// it for USB 2: PLS = Resume (15) with LWS, 20 ms, then PLS = U0 with LWS; at most once a second per port, each logged; only before
+// the first device is enumerated.
 constexpr uint32_t kPortRO = 1u << 0 | 1u << 3 | 0xfu << 10 | 1u << 30, kPortRWS = 0xfu << 5 | 1u << 9 | 3u << 14 | 7u << 25;
 uint64_t msNow() {uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns / 1000000;}
 void portWrite(vm_offset_t reg, uint32_t pls) {
@@ -1241,7 +1253,11 @@ void portThread(void *, wait_result_t) {
                     (v >> 21) & 1u, (v >> 22) & 1u, rd(reg, 4), rd(reg, 8));
             }
             last[p] = v;
-            if (u0 && (v & 3u) == 3u && ((v >> 5) & 15u) == 3u && !(v & (1u << 4))) {
+            // Only while nothing on the bus has been enumerated yet (no IOUSBHostDevice): v97 forced a hub that Apple had put into
+            // selective suspend (no devices behind it) back to U0; Apple, believing it suspended, no longer polled its status-change
+            // endpoint, and the suspended-hub remote wakeup that would report a new device never came. Once a device exists, Apple's
+            // own suspend and resume run untouched.
+            if (u0 && gts8_usb_stats[13] == 0 && (v & 3u) == 3u && ((v >> 5) & 15u) == 3u && !(v & (1u << 4))) {
                 const uint64_t now = msNow();
                 if (now - lastResume[p] >= 1000) {
                     lastResume[p] = now;
@@ -1278,6 +1294,25 @@ void portThread(void *, wait_result_t) {
             if (rts && rts + 0x40 <= 0x8000) {
                 const uint64_t erdp = rd(xhciRegs, rts + 0x38) | uint64_t(rd(xhciRegs, rts + 0x3c)) << 32;
                 dumpEvents(rd(xhciRegs, rts + 0x30) | uint64_t(rd(xhciRegs, rts + 0x34)) << 32, erdp);
+            }
+            // Interrupter 1 (Apple's transfer completions): the events consumed since the last look, at most 600 lines: slot, endpoint,
+            // code, residual length. A hub's status-change endpoint completing (a short IN on its interrupt endpoint) shows a port change.
+            if (rts && rts + 0x60 <= 0x8000) {
+                static uint64_t last1;
+                static unsigned lines1;
+                const uint64_t deq = (rd(xhciRegs, rts + 0x58) | uint64_t(rd(xhciRegs, rts + 0x5c)) << 32) & ~0xfull;
+                if (deq && deq != last1 && lines1 < 600) {
+                    uint64_t from = last1 && last1 < deq && deq - last1 <= 16 * 16 ? last1 : (deq >= 16 * 4 ? deq - 16 * 4 : deq);
+                    if ((from & ~0x3fffull) != (deq & ~0x3fffull)) from = deq & ~0x3fffull;
+                    for (uint64_t at = from; at < deq && lines1 < 600; at += 16) {
+                        uint32_t t[4] = {};
+                        if (!readPhys(at, t, 16)) break;
+                        ++lines1;
+                        LOG("xhci: i1 event @%llx: type %u code %u slot %u ep %u residual %u ptr %08x%08x", at, (t[3] >> 10) & 63u, t[2] >> 24,
+                            t[3] >> 24, (t[3] >> 16) & 31u, t[2] & 0xffffffu, t[1], t[0]);
+                    }
+                }
+                if (deq) last1 = deq;
             }
         }
         IOSleep(1);
