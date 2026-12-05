@@ -233,6 +233,13 @@ void coreHost() {
     setClr(globals, 0x110, 1u << 12 | 1u, 3u << 12);     // PRTCAPDIR host, DSBLCLKGTNG
     setClr(globals, 0x200, 0, 1u << 6 | 1u << 8);        // SUSPHY, ENBLSLPM off
     setClr(globals, 0x2c0, 0, 1u << 17);                 // SUSPHY off
+    // dwc3_core_init (Linux) for a host-capable core: GUCTL.HSTINAUTORETRY (bit 14), "host IN auto retry": the core retries an IN that
+    // failed (CRC / timeout) by itself instead of ending it. Without it an FS device's first GET_DESCRIPTOR (v87: Address Device OK,
+    // then the EP0 transfer never completed and was stopped, code 27) may never finish.
+    const uint32_t guctl = rd(globals, 0x12c);
+    setClr(globals, 0x12c, 1u << 14, 0);
+    LOG("core: GUCTL %08x -> %08x (HSTINAUTORETRY), GUCTL1 %08x, GUCTL2 %08x, GFLADJ %08x, GUSB2PHYCFG %08x, GUSB3PIPECTL %08x", guctl,
+        rd(globals, 0x12c), rd(globals, 0x11c), rd(globals, 0x608), rd(globals, 0x630), rd(globals, 0x200), rd(globals, 0x2c0));
     gts8_usb_stats[29] = rd(globals, 0x110); gts8_usb_stats[30] = rd(globals, 0x200);
 }
 
@@ -871,6 +878,23 @@ void dumpEvents(uint64_t erstba, uint64_t erdp) {
         if (!readPhys(at, t, 16)) break;
         LOG("xhci: event @%llx: type %u code %u slot %u ep %u ptr %08x%08x param %06x C %u", at, (t[3] >> 10) & 63u, t[2] >> 24, t[3] >> 24,
             (t[3] >> 16) & 31u, t[1], t[0], t[2] & 0xffffffu, t[3] & 1u);
+        // A transfer that did not end in success or short packet: the SMMU context's fault state, the global fault state, and the
+        // transfer ring around the TRB it stopped at (what Apple queued: setup / data / status stages).
+        const unsigned type = (t[3] >> 10) & 63u, code = t[2] >> 24;
+        if (type == 32 && code != 1 && code != 13) {
+            if (gSmmuBank != 0xffffffffu) {
+                const vm_offset_t cb = smmu + (gSmmuPages + gSmmuBank) * 4096u;
+                LOG("xhci: transfer code %u: SMMU bank %u FSR %08x FAR %08x%08x FSYNR0 %08x FSYNR1 %08x | GFSR %08x GFSYNR0 %08x", code, gSmmuBank,
+                    rd(cb, 0x58), rd(cb, 0x64), rd(cb, 0x60), rd(cb, 0x68), rd(cb, 0x6c), rd(smmu, 0x48), rd(smmu, 0x50));
+            }
+            const uint64_t trbAt = (t[0] | uint64_t(t[1]) << 32) & ~0xfull;
+            for (uint64_t r = trbAt >= 0x30 ? trbAt - 0x30 : trbAt; r <= trbAt + 0x10; r += 16) {
+                uint32_t q[4] = {};
+                if (!readPhys(r, q, 16)) break;
+                LOG("xhci: ring @%llx%s: %08x %08x %08x %08x (type %u, C %u)", r, r == trbAt ? " (stopped here)" : "", q[0], q[1], q[2], q[3],
+                    (q[3] >> 10) & 63u, q[3] & 1u);
+            }
+        }
     }
     lastDeq = deq;
 }
