@@ -605,7 +605,7 @@ void vbusPoll() {
             ccConfigure("periodic");
     }
     if (cc < 0 || c0 < 0 || d0 < 0) return;
-    const unsigned ccstat = cc & 7, pin = (cc >> 6) & 3;
+    const unsigned ccstat = cc & 7;
     if (ccstat == 2 && !gVbusOn) {
         // cc_SOURCE missed by the watch (or refused there): the same guard.
         if (((d0 >> 5) & 3) == 3) {gts8_usb_stats[32] = gts8_usb_stats[32] + 1; return;}
