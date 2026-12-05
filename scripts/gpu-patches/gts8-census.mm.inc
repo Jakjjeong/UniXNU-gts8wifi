@@ -95,6 +95,8 @@ static thread_local GcTexSnap tGcTex[16];
 static thread_local GcSmpSnap tGcSmp[16];
 static std::set<std::string> gGcFocusRows;
 static std::vector<std::string> gGcDumpRows;   // gpu-focus-dump=1 (gts8-focus.mm.inc)
+static std::unordered_map<const void *,uint64_t> gGcReplaced;   // texture handle -> bytes per row of its last replaceRegion
+static void censusNoteReplace(const void *handle,uint64_t row) {std::lock_guard<std::mutex> lock(gGcLock);if(gGcReplaced.size()<4096)gGcReplaced[handle]=row;}
 static void censusBindTexture(unsigned slot,bool bound,const NmbTextureDescriptor &d,unsigned base,unsigned kind) {
  if(slot>=16)return;
  tGcTex[slot]={bound,(uint32_t)d.width,(uint32_t)d.height,(uint32_t)d.levels,(uint32_t)d.format,(uint32_t)d.type,base,kind,(uint32_t)d.usage};

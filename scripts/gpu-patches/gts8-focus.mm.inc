@@ -12,9 +12,7 @@ static thread_local bool tGcRebinding,tGcOverriding;
 static int focusSlot() {static const int slot=[]{const char *v=getenv("NATIVE_METAL_FOCUS_TEX");return v?atoi(v):-1;}();return slot;}
 static char focusMode() {static const char mode=[]{const char *v=getenv("NATIVE_METAL_FOCUS_TEX");const char *c=v?strchr(v,':'):nullptr;return c?c[1]:'n';}();return mode;}
 static bool focusDump() {static const bool on=getenv("NATIVE_METAL_FOCUS_DUMP")!=nullptr;return on;}
-static std::unordered_map<const void *,uint64_t> gGcReplaced;   // texture handle -> bytes per row of its last replaceRegion
 static std::set<const void *> gGcDumped;
-static void censusNoteReplace(const void *handle,uint64_t row) {std::lock_guard<std::mutex> lock(gGcLock);if(gGcReplaced.size()<4096)gGcReplaced[handle]=row;}
 static bool focusBound() {return tGcRender>=0 && (gGc[tGcRender].flags&kGcFocus);}
 static NBTexture *focusConstant(char mode) {
  static NBTexture *made[3];
