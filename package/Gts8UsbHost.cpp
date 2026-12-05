@@ -662,8 +662,10 @@ void vbusPoll() {
             // hold for two polls (500 ms); VBADC >= 4 (above 6.5 V) still cuts at once.
             gOverTicks = vbadc >= 3 ? gOverTicks + 1 : 0;
             if (vbadc >= 4 || gOverTicks >= 2 || gBypTicks >= 10) {
-                LOG("vbus: %s (VBADC %u, DETAILS_02 %02x): boost off, 30 s hold", vbadc >= 3 ? "VBUS above 5.5 V" : "bypass overcurrent for 5 s",
-                    vbadc, d2 & 0xff);
+                LOG("vbus: %s (VBADC %u, DETAILS_02 %02x): boost off, 30 s hold | USBC_STATUS1 %02x BC %02x CC_STATUS0 %02x DETAILS_00 %02x "
+                    "DETAILS_01 %02x CNFG_00 %02x CNFG_11 %02x CNFG_12 %02x", vbadc >= 3 ? "VBUS above 5.5 V" : "bypass overcurrent for 5 s",
+                    vbadc, d2 & 0xff, st1 & 0xff, regRead(kUsbc, 0x08) & 0xff, cc & 0xff, d0 & 0xff, regRead(kCharger, 0xb4) & 0xff, c0 & 0xff,
+                    regRead(kCharger, 0xc2) & 0xff, regRead(kCharger, 0xc3) & 0xff);
                 boost(false);
                 uint64_t hold;
                 nanoseconds_to_absolutetime(30ull * 1000000000ull, &hold);
@@ -873,10 +875,18 @@ void hostStats() {
 }
 bool bringUp() {
     stage(1);
-    globals = ml_io_map(kGlobals, 0x1000); xhciRegs = ml_io_map(kCore, 0x8000);   // the whole xHCI window: the runtime registers may lie past the first page scratch = ml_io_map(kQscratch & ~0xfffull, 0x1000);
+    // The whole xHCI window (0x0-0x7fff): the runtime registers may lie past the first page. v84: an edit put the QSCRATCH map into
+    // this line's comment, so scratch stayed 0 and the start stopped at stage -1; each map is now its own statement and logged.
+    globals = ml_io_map(kGlobals, 0x1000);
+    xhciRegs = ml_io_map(kCore, 0x8000);
+    scratch = ml_io_map(kQscratch & ~0xfffull, 0x1000);
     hsphy = ml_io_map(kHsPhy, 0x1000);
     const vm_offset_t eud = ml_io_map(kEud, 0x1000);
-    if (!gcc || !tlmm || !globals || !xhciRegs || !scratch || !hsphy || !smmu || !eud) {stage(-1); return false;}
+    if (!gcc || !tlmm || !globals || !xhciRegs || !scratch || !hsphy || !smmu || !eud) {
+        LOG("map: gcc %lx tlmm %lx globals %lx xhci %lx scratch %lx hsphy %lx smmu %lx eud %lx", (unsigned long)gcc, (unsigned long)tlmm,
+            (unsigned long)globals, (unsigned long)xhciRegs, (unsigned long)scratch, (unsigned long)hsphy, (unsigned long)smmu, (unsigned long)eud);
+        stage(-1); return false;
+    }
     scratch += kQscratch & 0xfff;
     gts8_usb_stats[5] = rd(eud, 0);
     if (gts8_usb_stats[5] & 1u) LOG("EUD is enabled (%08x): the HS lines may be held by the debug hub", gts8_usb_stats[5]);
