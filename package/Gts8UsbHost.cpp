@@ -54,8 +54,11 @@ void gts8_usb_static_init(void) __asm__("__GLOBAL__sub_I_Gts8UsbHost.cpp");
 // [15] host power state, [16] I2C: 1 up, negative the step that failed, [17] CC_STATUS0, [18] BC_STATUS, [19] CHG_CNFG_00,
 // [20] CHG_DETAILS_00, [21] CHG_DETAILS_02, [22] VBUS boost on, [23] boost on count, [24] I2C errors, [25] CONTROL1 written (0x100 |
 // value), [26] watchdog kicks, [27] MAX77705 PMICID1 | PMICREV << 8, [28] HCSPARAMS1, [29] GCTL, [30] GUSB2PHYCFG, [31] the SMMU
-// context's FSR, [32] boost refused (CHGIN valid) count, [33] the QUP stream's SMMU state, [34] CHG_CNFG_02, [35] CHG_CNFG_06.
-volatile uint32_t gts8_usb_stats[36];
+// context's FSR, [32] boost refused (CHGIN valid) count, [33] the QUP stream's SMMU state, [34] CHG_CNFG_02, [35] CHG_CNFG_06,
+// [36] CC_STATUS1 | USBC_STATUS2 (SYSMsg) << 8 | PD_STATUS1 << 16, [37] the port firmware's CCCTRL1 | CCCTRL2 << 8 | CCCTRL3 << 16 |
+// CTRLREG3 << 24 (opcode reads, 0xff unknown), [38] CC configuration writes (DRP and detection on, force-error and lock-error off),
+// [39] UIC_INT | CC_INT << 8 | PD_INT << 16 | VDM_INT << 24 last seen non-zero (read clears them), [40] UIC_FW_REV | HW_REV << 8.
+volatile uint32_t gts8_usb_stats[41];
 }
 
 namespace {
@@ -427,7 +430,67 @@ int i2cInit() {
     const int id = regRead(kTop, 0x00), rev = regRead(kTop, 0x01);
     gts8_usb_stats[27] = uint32_t(id & 0xff) | uint32_t(rev & 0xff) << 8;
     LOG("i2c: SE5 fw %08x level %u, MAX77705 PMICID1 %d PMICREV %d", fw, level, id, rev);
-    return id < 0 ? -7 : 1;
+    if (id < 0) return -7;
+    const int hw = regRead(kUsbc, 0x00), fwRev = regRead(kUsbc, 0x01);
+    gts8_usb_stats[40] = uint32_t(fwRev & 0xff) | uint32_t(hw & 0xff) << 8;
+    LOG("i2c: USB-C UIC_HW_REV %02x UIC_FW_REV %02x", hw & 0xff, fwRev & 0xff);
+    return 1;
+}
+
+// ---- The port firmware's opcode window (max77705_usbc.c max77705_i2c_opcode_write / _read) ----
+// An opcode and its data go to OPCODE_WRITE (0x21), a 0 to OPCODE_WRITE_END (0x41) ends it; the answer waits at OPCODE_READ (0x51),
+// the opcode first.
+constexpr uint8_t kOpWrite = 0x21, kOpWriteEnd = 0x41, kOpRead = 0x51, kOpCtrl1R = 0x05, kOpCcCtrl1R = 0x0b, kOpCcCtrl1W = 0x0c,
+    kOpCcCtrl2R = 0x0d, kOpCcCtrl2W = 0x0e, kOpCcCtrl3R = 0x0f, kOpCtrlReg3R = 0x1c, kOpCtrlReg3W = 0x1d;
+// CC Control1 (max77705.h): CCSrcSnk 4, CCSnkSrc 3 (the two halves of DRP toggling), CCDetEn 0. max77705_usbc_probe's default
+// op_ctrl1_w is all three. CC Control2 bit 7 forces the CC error state (max77705_set_CCForceError writes 0x84: the CC lines open);
+// CTRLREG3 bit 1 is LOCK_ERROR_EN (max77705_cc_open_work_func clears it to leave that state).
+constexpr uint8_t kCcSrcSnk = 1u << 4, kCcSnkSrc = 1u << 3, kCcDetEn = 1u << 0, kCcForceError = 1u << 7, kLockErrorEn = 1u << 1;
+bool opcodeSend(const uint8_t *data, unsigned length) {
+    uint8_t w[8] = {kOpWrite};
+    if (length > 6) return false;
+    for (unsigned i = 0; i < length; ++i) w[1 + i] = data[i];
+    static const uint8_t end[2] = {kOpWriteEnd, 0};
+    return i2cXfer(kUsbc, w, length + 1, nullptr, 0) && i2cXfer(kUsbc, end, 2, nullptr, 0);
+}
+// The answer to opcode op (its first data byte), or -1 when none came in 100 ms.
+int opcodeAnswer(uint8_t op) {
+    for (unsigned i = 0; i < 10; ++i) {
+        IOSleep(10);
+        uint8_t reg = kOpRead, answer[2] = {0, 0};
+        if (i2cXfer(kUsbc, &reg, 1, answer, 2) && answer[0] == op) return answer[1];
+    }
+    return -1;
+}
+int opcodeRead(uint8_t op) {return opcodeSend(&op, 1) ? opcodeAnswer(op) : -1;}
+bool opcodeWrite(uint8_t op, uint8_t value) {
+    const uint8_t b[2] = {op, value};
+    if (!opcodeSend(b, 2)) return false;
+    opcodeAnswer(op);   // CCCTRL1_W answers (read_length 1); the others may not: either way the window is free again
+    return true;
+}
+uint32_t ccControls() {
+    const int c1 = opcodeRead(kOpCcCtrl1R), c2 = opcodeRead(kOpCcCtrl2R), c3 = opcodeRead(kOpCcCtrl3R), r3 = opcodeRead(kOpCtrlReg3R);
+    return uint32_t(c1 & 0xff) | uint32_t(c2 & 0xff) << 8 | uint32_t(c3 & 0xff) << 16 | uint32_t(r3 & 0xff) << 24;
+}
+// What Samsung's driver leaves the port in: DRP toggling with detection on, no forced CC error, no error lock. Only bits that differ
+// are written; the log has the values before and after.
+void ccConfigure(const char *why) {
+    const int c1 = opcodeRead(kOpCcCtrl1R), c2 = opcodeRead(kOpCcCtrl2R), r3 = opcodeRead(kOpCtrlReg3R), sw = opcodeRead(kOpCtrl1R);
+    LOG("cc (%s): CCCTRL1 %02x CCCTRL2 %02x CTRLREG3 %02x CONTROL1 %02x", why, c1 & 0xff, c2 & 0xff, r3 & 0xff, sw & 0xff);
+    bool wrote = false;
+    if (r3 >= 0 && (r3 & kLockErrorEn)) {wrote = opcodeWrite(kOpCtrlReg3W, uint8_t(r3 & ~kLockErrorEn)) || wrote; LOG("cc: LOCK_ERROR_EN cleared");}
+    if (c2 >= 0 && (c2 & kCcForceError)) {wrote = opcodeWrite(kOpCcCtrl2W, uint8_t(c2 & ~kCcForceError)) || wrote; LOG("cc: CC force error cleared");}
+    const uint8_t want = kCcSrcSnk | kCcSnkSrc | kCcDetEn;
+    if (c1 < 0 || (c1 & want) != want) {
+        // Unread (no answer): Samsung's default value itself.
+        const uint8_t value = c1 < 0 ? want : uint8_t(c1 | want);
+        wrote = opcodeWrite(kOpCcCtrl1W, value) || wrote;
+        LOG("cc: CCCTRL1 %02x -> %02x (DRP, detection on)", c1 & 0xff, value);
+    }
+    if (wrote) gts8_usb_stats[38] = gts8_usb_stats[38] + 1;
+    gts8_usb_stats[37] = ccControls();
+    LOG("cc: now CCCTRL1/2/3/CTRLREG3 %08x", gts8_usb_stats[37]);
 }
 
 // ---- VBUS: the MAX77705's boost when the port firmware sees a sink ----
@@ -464,10 +527,42 @@ void boost(bool on) {
 void vbusPoll() {
     const int cc = regRead(kUsbc, 0x0a), bc = regRead(kUsbc, 0x08), c0 = regRead(kCharger, 0xb7), d0 = regRead(kCharger, 0xb3),
               d2 = regRead(kCharger, 0xb5);
+    {
+        // The raw port state, logged on every change: CC_STATUS0/1, BC_STATUS, USBC_STATUS1/2, PD_STATUS0/1, the interrupt
+        // registers (cleared by the read; nothing else reads them), CHGIN.
+        uint8_t reg = 0x02, ints[4] = {}, st[12] = {};
+        const bool gotInts = i2cXfer(kUsbc, &reg, 1, ints, 4);
+        reg = 0x06;
+        const bool gotSt = i2cXfer(kUsbc, &reg, 1, st, 8);   // 0x06..0x0d
+        const uint32_t intWord = uint32_t(ints[0]) | uint32_t(ints[1]) << 8 | uint32_t(ints[2]) << 16 | uint32_t(ints[3]) << 24;
+        if (gotInts && intWord) gts8_usb_stats[39] = intWord;
+        if (gotSt) gts8_usb_stats[36] = uint32_t(st[5]) | uint32_t(st[1]) << 8 | uint32_t(st[7]) << 16;
+        static uint8_t last[8];
+        static int lastD0 = -2;
+        bool changed = gotSt && (memcmp(last, st, 8) != 0);
+        changed = changed || (d0 != lastD0) || (gotInts && intWord);
+        if (changed) {
+            LOG("port: CC_STATUS0 %02x CC_STATUS1 %02x BC %02x USBC_STATUS1 %02x SYSMsg %02x PD_STATUS0 %02x PD_STATUS1 %02x | INT uic %02x "
+                "cc %02x pd %02x vdm %02x | DETAILS_00 %02x CNFG_00 %02x", st[4], st[5], st[2], st[0], st[1], st[6], st[7], ints[0], ints[1],
+                ints[2], ints[3], d0 & 0xff, c0 & 0xff);
+            if (gotSt) memcpy(last, st, 8);
+            lastD0 = d0;
+        }
+    }
     gts8_usb_stats[17] = uint32_t(cc); gts8_usb_stats[18] = uint32_t(bc); gts8_usb_stats[19] = uint32_t(c0);
     gts8_usb_stats[20] = uint32_t(d0); gts8_usb_stats[21] = uint32_t(d2);
     static unsigned slow;
     if (!(slow++ % 20)) {gts8_usb_stats[34] = uint32_t(regRead(kCharger, 0xb9)); gts8_usb_stats[35] = uint32_t(regRead(kCharger, 0xbd));}
+    // Every 30 s with nothing attached: the CC configuration read back, and put back if the firmware dropped it.
+    if (!(slow % 60) && cc >= 0 && !(cc & 7)) {
+        const uint32_t now = ccControls();
+        const uint8_t c1 = now & 0xff, c2 = (now >> 8) & 0xff, r3 = now >> 24;
+        if (now != gts8_usb_stats[37]) LOG("cc: CCCTRL1/2/3/CTRLREG3 %08x -> %08x", gts8_usb_stats[37], now);
+        gts8_usb_stats[37] = now;
+        const uint8_t want = kCcSrcSnk | kCcSnkSrc | kCcDetEn;
+        if ((c1 != 0xff && (c1 & want) != want) || (c2 != 0xff && (c2 & kCcForceError)) || (r3 != 0xff && (r3 & kLockErrorEn)))
+            ccConfigure("periodic");
+    }
     if (cc < 0 || c0 < 0 || d0 < 0) return;
     const bool sink = (cc & 7) == 2;   // cc_SOURCE: this port sources, a sink (Rd) is on the cable
     if (sink && !gVbusOn) {
@@ -666,7 +761,7 @@ void usbThread(void *, wait_result_t) {
     tlmm = ml_io_map(kTlmm, 0x300000); gcc = ml_io_map(kGcc, 0x1f0000); smmu = ml_io_map(kSmmu, 0xd0000);
     const int i2c = gcc && tlmm && smmu ? i2cInit() : -1;
     gts8_usb_stats[16] = uint32_t(i2c);
-    if (i2c == 1) vbusPoll();
+    if (i2c == 1) {vbusPoll(); ccConfigure("start"); vbusPoll();}
     if (bringUp()) {
         // AppleUSBXHCI has no personality that matches here: its load runs its constructors and IOUSBHostFamily's.
         const OSReturn loaded = OSKextLoadKextWithIdentifier("com.apple.driver.usb.AppleUSBXHCI");
