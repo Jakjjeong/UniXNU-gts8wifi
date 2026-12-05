@@ -990,33 +990,43 @@ void cachePhys(uint64_t pa, uint64_t len, bool invalidate) {
         pa += n; len -= n;
     }
 }
-struct ShimRing {uint32_t slot, dci; uint64_t page; uint8_t *copy;};
+// A ring is followed from the endpoint's TR Dequeue Pointer (exact address, DCS masked) forward, at most 64 TRBs, up to and including a
+// Link TRB (type 6), and never past its 16 KiB page. (v89 scanned the whole 16 KiB page and took Apple's other structures in it, page
+// pointer lists, for TRBs.)
+constexpr unsigned kShimTrbs = 64;
+struct ShimRing {uint32_t slot, dci; uint64_t start; uint8_t *copy;};
 ShimRing gRings[16];
 unsigned gShimLogs;
 void shimRing(ShimRing &r, unsigned epType, bool running) {
-    const uintptr_t va = shimVa(r.page);
+    const uintptr_t va = shimVa(r.start);
     if (!va) return;
+    const unsigned room = unsigned((0x4000 - (r.start & 0x3fff)) / 16), count = room < kShimTrbs ? room : kShimTrbs;
     const uint8_t *now = reinterpret_cast<const uint8_t *>(va);
     bool changed = false;
-    for (unsigned off = 0; off < 0x4000; off += 16) {
-        if (!memcmp(now + off, r.copy + off, 16)) continue;
-        changed = true;
-        memcpy(r.copy + off, now + off, 16);
+    for (unsigned i = 0; i < count; ++i) {
+        const unsigned off = i * 16;
         uint32_t t[4];
         memcpy(t, now + off, 16);
         const unsigned type = (t[3] >> 10) & 63u;
-        // Normal, Data stage, Isoch: the buffer (not immediate data, IDT bit 6). Direction: a Data stage's DIR (bit 16), else the endpoint type.
-        if ((type == 1 || type == 3 || type == 5) && !(t[3] & (1u << 6))) {
-            const uint64_t buf = t[0] | uint64_t(t[1]) << 32;
-            const uint32_t len = t[2] & 0x1ffffu;
-            const bool in = type == 3 ? (t[3] >> 16) & 1u : epType >= 5;
-            if (buf && len) {cachePhys(buf, len, in); gts8_usb_stats[52] = gts8_usb_stats[52] + 1;}
+        if (memcmp(now + off, r.copy + off, 16)) {
+            changed = true;
+            memcpy(r.copy + off, now + off, 16);
+            // Normal, Data stage, Isoch: the buffer (not immediate data, IDT bit 6). Direction: a Data stage's DIR (bit 16), else the
+            // endpoint type (5-7 IN).
+            if ((type == 1 || type == 3 || type == 5) && !(t[3] & (1u << 6))) {
+                const uint64_t buf = t[0] | uint64_t(t[1]) << 32;
+                const uint32_t len = t[2] & 0x1ffffu;
+                const bool in = type == 3 ? (t[3] >> 16) & 1u : epType >= 5;
+                if (buf && len) {cachePhys(buf, len, in); gts8_usb_stats[52] = gts8_usb_stats[52] + 1;}
+            }
+            cacheOp(va + off, 16, false);
+            if (gShimLogs < 40) {
+                ++gShimLogs;
+                LOG("shim: slot %u dci %u TRB @%llx: %08x %08x %08x %08x (type %u, C %u)", r.slot, r.dci, r.start + off, t[0], t[1], t[2], t[3],
+                    type, t[3] & 1u);
+            }
         }
-        cacheOp(va + off, 16, false);
-        if (gShimLogs < 40) {
-            ++gShimLogs;
-            LOG("shim: slot %u dci %u TRB @%llx: %08x %08x %08x %08x (type %u, C %u)", r.slot, r.dci, r.page + off, t[0], t[1], t[2], t[3], type, t[3] & 1u);
-        }
+        if (type == 6) break;   // Link TRB: the segment ends here
     }
     if (!changed) return;
     __asm__ volatile("dsb sy" ::: "memory");
@@ -1025,19 +1035,20 @@ void shimRing(ShimRing &r, unsigned epType, bool running) {
     // Only a running endpoint: a stopped or halted one is Apple's to restart (its stop / Set TR Dequeue sequence must not be crossed).
     if (running && dboff && dboff + 4 * 64 <= 0x8000) {wr(xhciRegs, dboff + 4 * r.slot, r.dci); gts8_usb_stats[51] = gts8_usb_stats[51] + 1;}
 }
-void shimTrack(uint32_t slot, uint32_t dci, uint64_t page) {
-    for (ShimRing &r : gRings) if (r.copy && r.slot == slot && r.dci == dci && r.page == page) return;
+void shimTrack(uint32_t slot, uint32_t dci, uint64_t start) {
+    for (ShimRing &r : gRings) if (r.copy && r.slot == slot && r.dci == dci && r.start == start) return;
     ShimRing *use = nullptr;
-    for (ShimRing &r : gRings) if (!r.copy || (r.slot == slot && r.dci == dci)) {use = &r; break;}
+    for (ShimRing &r : gRings) if (r.copy && r.slot == slot && r.dci == dci) {use = &r; break;}
+    if (!use) for (ShimRing &r : gRings) if (!r.copy) {use = &r; break;}
     if (!use) return;
-    if (!use->copy) use->copy = static_cast<uint8_t *>(IOMallocZero(0x4000));
+    if (!use->copy) use->copy = static_cast<uint8_t *>(IOMallocZero(kShimTrbs * 16));
     if (!use->copy) return;
-    bzero(use->copy, 0x4000);   // everything non-zero in the page counts as new the first time
-    use->slot = slot; use->dci = dci; use->page = page;
+    bzero(use->copy, kShimTrbs * 16);   // every non-zero TRB counts as new the first time
+    use->slot = slot; use->dci = dci; use->start = start;
     unsigned n = 0;
-    for (ShimRing &r : gRings) n += r.copy && r.page;
+    for (ShimRing &r : gRings) n += r.copy && r.start;
     gts8_usb_stats[53] = n;
-    if (gShimLogs < 40) {++gShimLogs; LOG("shim: tracking slot %u dci %u ring page %llx", slot, dci, page);}
+    if (gShimLogs < 40) {++gShimLogs; LOG("shim: tracking slot %u dci %u ring at %llx", slot, dci, start);}
 }
 void shimPass() {
     const uint32_t cap = rd(xhciRegs, 0);
@@ -1059,7 +1070,7 @@ void shimPass() {
             if (!(ep[0] & 7u)) continue;   // disabled
             const uint64_t deq = (ep[2] | uint64_t(ep[3]) << 32) & ~0xfull;
             if (!deq) continue;
-            shimTrack(slot, dci, deq & ~0x3fffull);
+            shimTrack(slot, dci, deq);
             for (ShimRing &r : gRings) if (r.copy && r.slot == slot && r.dci == dci) shimRing(r, (ep[1] >> 3) & 7u, (ep[0] & 7u) == 1);
         }
     }
