@@ -497,7 +497,9 @@ void ccConfigure(const char *why) {
 
 // ---- VBUS: the MAX77705's boost when the port firmware sees a sink ----
 bool gVbusOn, gLinkSeen;
-unsigned gIlim = 1, gLastVbadc = 0xff;   // OTG_ILIM code (1 = 900 mA), the last VBADC logged with the boost on
+// OTG_ILIM code (1 = 900 mA), the last VBADC logged with the boost on, polls with a bypass overcurrent in a row.
+unsigned gIlim = 1, gLastVbadc = 0xff, gBypTicks;
+uint64_t gHoldOffUntil;   // mach time before which a sink does not turn the boost on again (after a protection stop)
 unsigned gDetached, gWdtTicks;
 uint64_t gBoostTicks;   // 500 ms polls with the boost on
 bool chargerUnlock() {
@@ -511,24 +513,34 @@ void switchToAp() {
     static const uint8_t w1[3] = {0x21, 0x06, 0x09}, w2[2] = {0x41, 0x00};
     if (i2cXfer(kUsbc, w1, 3, nullptr, 0) && i2cXfer(kUsbc, w2, 2, nullptr, 0)) gts8_usb_stats[25] = 0x109;
 }
+// Samsung's OTG path (max77705_charger.c): OTG_ILIM 900 mA (CNFG_02 7:6), the mode from the state table (no input: 0 -> 0x0A, boost and
+// OTG only), VBYPSET 0 = 5.0 V (CNFG_11 6:0, set at init; wireless TX raises it), and CHGINSEL off while the port sources
+// (CNFG_12 bit 5: max77705_change_charge_path / PRSWAP_SNKTOSWAP; cc_SINK sets it again). v82 ran mode 0x0F (buck and charger on
+// as well) with whatever VBYPSET and CHGINSEL were: BYP_DTLS bit 0 ("bypass overcurrent limit", max77705_bypass_irq) hiccuped VBUS
+// every ~0.56 s with only a keyboard, and VBADC once read 4 (6.5-7.5 V). Off restores the mode and CHGINSEL that were there.
+int gSavedMode = -1, gSavedCnfg12 = -1;
 void boost(bool on) {
     if (!chargerUnlock()) {LOG("vbus: charger lock not opened"); return;}
-    const int c2 = regRead(kCharger, 0xb9), c0 = regRead(kCharger, 0xb7);
-    if (c2 < 0 || c0 < 0) return;
+    const int c2 = regRead(kCharger, 0xb9), c0 = regRead(kCharger, 0xb7), c11 = regRead(kCharger, 0xc2), c12 = regRead(kCharger, 0xc3);
+    if (c2 < 0 || c0 < 0 || c11 < 0 || c12 < 0) {LOG("vbus: charger registers not readable"); return;}
     if (on) {
+        gSavedMode = c0 & 0x0f; gSavedCnfg12 = c12;
+        regWrite(kCharger, 0xc2, uint8_t(c11 & ~0x7f));                   // VBYPSET 5.0 V
+        regWrite(kCharger, 0xc3, uint8_t(c12 & ~0x20));                   // CHGINSEL off: CHGIN is our output now
         regWrite(kCharger, 0xb9, uint8_t((c2 & ~0xc0) | (gIlim << 6)));   // OTG_ILIM 900 mA (1.5 A after a BYP fault)
-        regWrite(kCharger, 0xb7, uint8_t(c0 | 0x0a));             // mode: OTG and boost on
+        regWrite(kCharger, 0xb7, uint8_t((c0 & ~0x0f) | 0x0a));           // mode 0x0A: boost and OTG, no buck, no charging
         switchToAp();
         gts8_usb_stats[23] = gts8_usb_stats[23] + 1;
     } else {
-        regWrite(kCharger, 0xb7, uint8_t(c0 & ~0x0a));
+        regWrite(kCharger, 0xb7, uint8_t((c0 & ~0x0f) | (gSavedMode >= 0 ? (gSavedMode & ~0x0a) : (c0 & 0x0f & ~0x0a))));
+        if (gSavedCnfg12 >= 0) regWrite(kCharger, 0xc3, uint8_t(gSavedCnfg12));
     }
     gVbusOn = on;
-    gBoostTicks = 0; gLinkSeen = false; gDetached = 0;
+    gBoostTicks = 0; gLinkSeen = false; gDetached = 0; gBypTicks = 0;
     if (!on) gts8_usb_stats[44] = 0;
     gts8_usb_stats[22] = on;
-    const int after = regRead(kCharger, 0xb7);
-    LOG("vbus: boost %s: CNFG_00 %02x -> %02x, CNFG_02 %02x", on ? "ON" : "off", c0, after, c2);
+    LOG("vbus: boost %s: CNFG_00 %02x -> %02x, CNFG_02 %02x -> %02x, CNFG_11 %02x -> %02x, CNFG_12 %02x -> %02x", on ? "ON" : "off", c0,
+        regRead(kCharger, 0xb7) & 0xff, c2, regRead(kCharger, 0xb9) & 0xff, c11, regRead(kCharger, 0xc2) & 0xff, c12, regRead(kCharger, 0xc3) & 0xff);
 }
 // Every 20 ms: UIC/CC/PD/VDM_INT, USBC_STATUS1/2, BC_STATUS and CC_STATUS0 in one read (0x02..0x0a). The interrupt bits are kept
 // for vbusPoll's log (the read clears them).
@@ -555,7 +567,7 @@ void sourceWatch() {
             b[1], gVbusOn ? "on" : "off");
     }
     if (ccstat == 2) {gts8_usb_stats[43] = gts8_usb_stats[43] + 1; gSourceSeen = true;}
-    if (gVbusOn || (ccstat != 2 && !srcErr)) return;
+    if (gVbusOn || (ccstat != 2 && !srcErr) || mach_absolute_time() < gHoldOffUntil) return;
     const int d0 = regRead(kCharger, 0xb3);
     if (ccstat == 1 || vbadc >= 2 || d0 < 0 || ((d0 >> 5) & 3) == 3) {
         gts8_usb_stats[32] = gts8_usb_stats[32] + 1;
@@ -608,7 +620,7 @@ void vbusPoll() {
     }
     if (cc < 0 || c0 < 0 || d0 < 0) return;
     const unsigned ccstat = cc & 7;
-    if (ccstat == 2 && !gVbusOn) {
+    if (ccstat == 2 && !gVbusOn && mach_absolute_time() >= gHoldOffUntil) {
         // cc_SOURCE missed by the watch (or refused there): the same guard.
         if (((d0 >> 5) & 3) == 3) {gts8_usb_stats[32] = gts8_usb_stats[32] + 1; return;}
         LOG("vbus: sink attached (CC_STATUS0 %02x, BC %02x)", cc, bc);
@@ -634,20 +646,26 @@ void vbusPoll() {
             boost(false);
         }
         if (gVbusOn) {
-            // VBUS under load: USBC_STATUS1 VBADC (2 = 4.5-5.5 V) and DETAILS_02 BYP_DTLS (the boost's limits). A BYP fault at 900 mA
-            // raises OTG_ILIM once to 1.5 A, the charger's highest setting (CNFG_02 bits 7:6 = 3).
+            // VBUS under load: USBC_STATUS1 VBADC (2 = 4.5-5.5 V) and DETAILS_02 BYP_DTLS (bit 0: bypass overcurrent limit).
             const int st1 = regRead(kUsbc, 0x06);
             gts8_usb_stats[45] = uint32_t(st1 >= 0 ? (st1 >> 4) & 15 : 0xff) | uint32_t(d2 & 0xff) << 8 | gIlim << 16;
             if (st1 >= 0 && ((st1 >> 4) & 15) != gLastVbadc) {
                 LOG("vbus: VBADC %d -> %d (DETAILS_02 %02x, ILIM code %u)", int(gLastVbadc), (st1 >> 4) & 15, d2 & 0xff, gIlim);
                 gLastVbadc = (st1 >> 4) & 15;
             }
-            if ((d2 & 0x0f) && gIlim < 3) {
-                const int c2 = regRead(kCharger, 0xb9);
-                if (c2 >= 0 && regWrite(kCharger, 0xb9, uint8_t((c2 & ~0xc0) | 0xc0))) {
-                    gIlim = 3;
-                    LOG("vbus: BYP_DTLS %02x under the boost: OTG_ILIM 900 mA -> 1.5 A", d2 & 0xff);
-                }
+            // Protection: VBUS above 5.5 V (VBADC >= 3) off at once; a bypass overcurrent (BYP_DTLS bit 0) held for 5 s off, as
+            // Samsung's max77705_bypass_irq does at once. Either holds the boost off for 30 s.
+            const unsigned vbadc = st1 >= 0 ? (st1 >> 4) & 15 : 0;
+            gBypTicks = (d2 & 1) ? gBypTicks + 1 : 0;
+            if (vbadc >= 3 || gBypTicks >= 10) {
+                LOG("vbus: %s (VBADC %u, DETAILS_02 %02x): boost off, 30 s hold", vbadc >= 3 ? "VBUS above 5.5 V" : "bypass overcurrent for 5 s",
+                    vbadc, d2 & 0xff);
+                boost(false);
+                uint64_t hold;
+                nanoseconds_to_absolutetime(30ull * 1000000000ull, &hold);
+                gHoldOffUntil = mach_absolute_time() + hold;
+                gts8_usb_stats[32] = gts8_usb_stats[32] + 1;
+                return;
             }
             // The D+/D- switch read back every 10 s; COM_USB (0x09) written again if the firmware moved it.
             if (!(gBoostTicks % 20)) {
@@ -815,9 +833,16 @@ void hostStats() {
                 OSSafeReleaseNULL(map); OSSafeReleaseNULL(md);
             }
             if (iman != lastIman || uint32_t(erdp) != lastErdp || cmd != lastCmd || sts != lastSts) {
-                LOG("xhci: USBCMD %08x USBSTS %08x IMAN %08x ERDP %llx (EHB %u) TRB@ERDP %08x %08x %08x %08x (type %u, C %u)%s", cmd, sts, iman,
-                    erdp, unsigned(erdp >> 3) & 1u, after[0], after[1], after[2], after[3], (after[3] >> 10) & 63u, after[3] & 1u,
+                LOG("xhci: USBCMD %08x USBSTS %08x RTSOFF %x IMAN0 %08x ERDP0 %llx (EHB %u) TRB@ERDP %08x %08x %08x %08x (type %u, C %u)%s", cmd, sts,
+                    rts, iman, erdp, unsigned(erdp >> 3) & 1u, after[0], after[1], after[2], after[3], (after[3] >> 10) & 63u, after[3] & 1u,
                     probed ? "" : " (not read)");
+                // Every interrupter the controller has (HCSPARAMS1 MaxIntrs, bits 18:8): Apple's driver may put its event rings on others.
+                const unsigned intrs = (rd(xhciRegs, 4) >> 8) & 0x7ff;
+                for (unsigned i = 0; i < intrs && i < 8 && rts + 0x20 + 32 * i + 0x20 <= 0x1000; ++i) {
+                    const uint32_t b = rts + 0x20 + 32 * i;
+                    LOG("xhci: interrupter %u: IMAN %08x IMOD %08x ERSTSZ %08x ERSTBA %08x%08x ERDP %08x%08x", i, rd(xhciRegs, b), rd(xhciRegs, b + 4),
+                        rd(xhciRegs, b + 8), rd(xhciRegs, b + 0x14), rd(xhciRegs, b + 0x10), rd(xhciRegs, b + 0x1c), rd(xhciRegs, b + 0x18));
+                }
                 lastIman = iman; lastErdp = uint32_t(erdp); lastCmd = cmd; lastSts = sts;
             }
             gts8_usb_stats[46] = iman; gts8_usb_stats[47] = uint32_t(erdp);
