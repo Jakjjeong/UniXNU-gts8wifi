@@ -644,6 +644,9 @@ void gts8LogThread(void *, wait_result_t)
             if (gts8_sample_process) {
                 gts8_sample_process("WindowServer");
                 gts8_sample_process("loginwindow");
+                static char extra[32]; static bool parsed;
+                if (!parsed) { parsed = true; if (!PE_parse_boot_argn("gts8-sample", extra, sizeof(extra))) extra[0] = 0; }
+                if (extra[0]) gts8_sample_process(extra);
             }
         }
         IOSleep(2000);
