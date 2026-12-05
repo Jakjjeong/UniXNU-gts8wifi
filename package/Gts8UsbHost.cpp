@@ -235,12 +235,18 @@ void coreHost() {
     setClr(globals, 0x110, 1u << 12 | 1u, 3u << 12);     // PRTCAPDIR host, DSBLCLKGTNG
     setClr(globals, 0x200, 0, 1u << 6 | 1u << 8);        // SUSPHY, ENBLSLPM off
     setClr(globals, 0x2c0, 0, 1u << 17);                 // SUSPHY off
-    // dwc3_core_init (Linux) for a host-capable core: GUCTL.HSTINAUTORETRY (bit 14), "host IN auto retry": the core retries an IN that
-    // failed (CRC / timeout) by itself instead of ending it. Without it an FS device's first GET_DESCRIPTOR (v87: Address Device OK,
-    // then the EP0 transfer never completed and was stopped, code 27) may never finish.
+    // GUCTL.HSTINAUTORETRY (bit 14, host IN auto retry): the core retries a failed IN itself without counting it against the
+    // endpoint's error count. v88 found it already set by the hardware. v91: every GET_DESCRIPTOR stays in progress until Apple's
+    // 5 s timeout stops it (code 27, attempts ~8 s apart): with auto retry a data stage that keeps failing on the bus never ends.
+    // Off by default now, so a failing IN ends in a transfer event with its completion code (4 transaction error, 6 stall, ...);
+    // gts8-usb-autoretry=1 keeps it on. gts8-usb-toutcal=<0-7> sets GUSB2PHYCFG TOUTCAL (bits 2:0, the HS/FS inter-packet timeout
+    // calibration in PHY clocks), which Linux leaves at the reset value.
     const uint32_t guctl = rd(globals, 0x12c);
-    setClr(globals, 0x12c, 1u << 14, 0);
-    LOG("core: GUCTL %08x -> %08x (HSTINAUTORETRY), GUCTL1 %08x, GUCTL2 %08x, GFLADJ %08x, GUSB2PHYCFG %08x, GUSB3PIPECTL %08x", guctl,
+    unsigned autoretry = 0, toutcal = 0xff;
+    PE_parse_boot_argn("gts8-usb-autoretry", &autoretry, sizeof autoretry);
+    setClr(globals, 0x12c, autoretry ? 1u << 14 : 0, autoretry ? 0 : 1u << 14);
+    if (PE_parse_boot_argn("gts8-usb-toutcal", &toutcal, sizeof toutcal) && toutcal <= 7) setClr(globals, 0x200, toutcal, 7u);
+    LOG("core: GUCTL %08x -> %08x (HSTINAUTORETRY bit 14), GUCTL1 %08x, GUCTL2 %08x, GFLADJ %08x, GUSB2PHYCFG %08x, GUSB3PIPECTL %08x", guctl,
         rd(globals, 0x12c), rd(globals, 0x11c), rd(globals, 0x608), rd(globals, 0x630), rd(globals, 0x200), rd(globals, 0x2c0));
     gts8_usb_stats[29] = rd(globals, 0x110); gts8_usb_stats[30] = rd(globals, 0x200);
 }
