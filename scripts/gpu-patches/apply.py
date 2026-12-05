@@ -11,7 +11,7 @@ recorded after UniXNU's own translator patches; the glass-noise instrumentation 
 (that pipeline's draws left out), gpu-poison=N (new textures filled: 1 magenta, 2 zero into automatic heaps' textures, 3 magenta into
 those alone), m2v-safe=1 (every runtime optimisation with a kill switch off) and tu-linear=N (Turnip's colour images linear instead of tiled,
 turnip-gts8-linear-switch.patch); m2v-emu-simd=1 (metal2vulkan's emulated 32-lane simdgroups for every kernel, 0016-*.patch beside
-this script); gpu-census-focus=<text> (the textures and samplers a pipeline's draws bind, GT rows); ir3-nofp16=1."""
+this script); gpu-census-focus=<text> (the textures and samplers a pipeline's draws bind, GT rows); ir3-nofp16=1; gpu-focus-tex=<slot>:<z|g|w|n|v> and gpu-focus-dump=1 (gts8-focus.mm.inc beside this script)."""
 import shutil
 import sys
 from pathlib import Path
@@ -88,13 +88,23 @@ replace(frontend, old, " if(censusOn())censusCompute(handle,d.computeFunction.na
 replace(frontend, "nmb_render_pipeline_release(_handle);}", "censusForget(_handle);nmb_render_pipeline_release(_handle);}")
 replace(frontend, "nmb_compute_pipeline_release(_handle);}", "censusForget(_handle);nmb_compute_pipeline_release(_handle);}")
 old = 'if(![(id)state isKindOfClass:[NBRenderPipeline class]]){[self.commandBuffer refuse:@"foreign render pipeline"];return;}\n'
-replace(frontend, old, old + " if(censusOn())censusBind(((NBRenderPipeline *)state).handle,false);\n")
+replace(frontend, old, old + " if(censusOn())censusBind(((NBRenderPipeline *)state).handle,false);\n" + (
+    " if(censusOn() && focusSlot()>=0 && focusSlot()<16) {\n"
+    "  const int fs=focusSlot();\n"
+    "  if(focusBound()){id<MTLTexture> real=(__bridge id<MTLTexture>)tGcReal[fs];tGcRebinding=true;[self texture:focusReplacement(real) index:(NSUInteger)fs stage:2];tGcRebinding=false;tGcOverriding=true;}\n"
+    "  else if(tGcOverriding){tGcRebinding=true;[self texture:(__bridge id<MTLTexture>)tGcReal[fs] index:(NSUInteger)fs stage:2];tGcRebinding=false;tGcOverriding=false;}\n"
+    " }\n"))
+old = "@implementation NBEncoder\n"
+replace(frontend, old, (here / 'gts8-focus.mm.inc').read_text() + old)
+old = "- (void)replaceRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice withBytes:(const void *)bytes bytesPerRow:(NSUInteger)row bytesPerImage:(NSUInteger)image {\n"
+replace(frontend, old, old + " if(censusOn())censusNoteReplace(_handle,row);\n")
 old = 'if(![(id)state isKindOfClass:[NBComputePipeline class]]){[self.commandBuffer refuse:@"foreign compute pipeline"];return;}\n'
 replace(frontend, old, old + " if(censusOn())censusBind(((NBComputePipeline *)state).handle,true);\n")
 old = "- (BOOL)skipDraw {\n"
 replace(frontend, old, old + " if(censusOn() && censusDraw(_targetW,_targetH))return YES;\n")
 old = 'if(texture && ![(id)texture isKindOfClass:[NBTexture class]]){[_commandBuffer refuse:@"foreign texture"];return;}\n'
 replace(frontend, old, old + (
+    " if(censusOn() && stage==2)texture=focusTexture(index,texture);\n"
     " if(censusOn() && stage==2 && index<16) {\n"
     "  NBTexture *ct=(NBTexture *)texture;NmbTextureDescriptor cd={};if(ct)cd=ct.descriptor;\n"
     "  censusBindTexture((unsigned)index,ct!=nil,cd,ct?(unsigned)ct.parentRelativeLevel:0u,\n"
@@ -132,6 +142,8 @@ replace(plugin, old, old + (
     "        {char v[16] = {}; if (bootArgValue(\"gpu-poison=\", v, sizeof v) && v[0]) setenv(\"NATIVE_METAL_POISON\", v, 1); else unsetenv(\"NATIVE_METAL_POISON\");}\n"
     "        {char v[16] = {}; if (bootArgValue(\"tu-linear=\", v, sizeof v) && v[0]) setenv(\"TU_GTS8_LINEAR\", v, 1); else unsetenv(\"TU_GTS8_LINEAR\");}\n"
     "        {char v[48] = {}; if (bootArgValue(\"gpu-census-focus=\", v, sizeof v) && v[0]) setenv(\"NATIVE_METAL_CENSUS_FOCUS\", v, 1); else unsetenv(\"NATIVE_METAL_CENSUS_FOCUS\");}\n"
+    "        {char v[16] = {}; if (bootArgValue(\"gpu-focus-tex=\", v, sizeof v) && v[0]) setenv(\"NATIVE_METAL_FOCUS_TEX\", v, 1); else unsetenv(\"NATIVE_METAL_FOCUS_TEX\");}\n"
+    "        if (bootArgSet(\"gpu-focus-dump=1\")) setenv(\"NATIVE_METAL_FOCUS_DUMP\", \"1\", 1); else unsetenv(\"NATIVE_METAL_FOCUS_DUMP\");\n"
     "        // ir3-nofp16=1: ir3 without its fp16 lowering of mediump fragment inputs and 16-bit ALU optimisation (IR3_SHADER_DEBUG=nofp16;\n"
     "        // part of Turnip's pipeline cache key, so cached programs are rebuilt).\n"
     "        if (bootArgSet(\"ir3-nofp16=1\")) setenv(\"IR3_SHADER_DEBUG\", \"nofp16\", 1);\n"

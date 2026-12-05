@@ -94,6 +94,7 @@ struct GcSmpSnap {bool bound;uint32_t min,mag,mip,normalized,s,t;float lodMin,lo
 static thread_local GcTexSnap tGcTex[16];
 static thread_local GcSmpSnap tGcSmp[16];
 static std::set<std::string> gGcFocusRows;
+static std::vector<std::string> gGcDumpRows;   // gpu-focus-dump=1 (gts8-focus.mm.inc)
 static void censusBindTexture(unsigned slot,bool bound,const NmbTextureDescriptor &d,unsigned base,unsigned kind) {
  if(slot>=16)return;
  tGcTex[slot]={bound,(uint32_t)d.width,(uint32_t)d.height,(uint32_t)d.levels,(uint32_t)d.format,(uint32_t)d.type,base,kind,(uint32_t)d.usage};
@@ -212,6 +213,7 @@ static void censusTable(const std::function<void(const char *)> &emit) {
   (unsigned long long)gGcPoisonFailed.load(),(unsigned long long)gGcPoisonSkipped.load(),(unsigned long long)gGcSkipped.load());
  emit(text);
  for(const std::string &row:gGcFocusRows)emit(row.c_str());
+ for(const std::string &row:gGcDumpRows)emit(row.c_str());
  const unsigned count=std::min<unsigned>(gGcCount.load(),384);
  std::vector<unsigned> order(count);
  for(unsigned i=0;i<count;i++)order[i]=i;
@@ -221,7 +223,7 @@ static void censusTable(const std::function<void(const char *)> &emit) {
   if(ra!=rb)return ra<rb;
   return gGc[a].work.load()>gGc[b].work.load();
  });
- for(unsigned i=0;i<count && i+gGcFocusRows.size()<44;i++) {
+ for(unsigned i=0;i<count && i+gGcFocusRows.size()+gGcDumpRows.size()<44;i++) {
   const GcEntry &e=gGc[order[i]];
   if(e.kind=='K')
    snprintf(text,sizeof text,"GK %.40s%s w%u tg%u tm%u d%llu b%llu p%llu",e.name,(e.flags&kGcSkip)?" S":"",e.width,e.group.load(),e.memory.load(),
