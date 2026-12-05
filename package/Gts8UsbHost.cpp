@@ -43,6 +43,7 @@ extern "C" {
 vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 vm_offset_t phystokv(uint64_t pa);          // osfmk/arm/pmap/pmap.h: the physical aperture of managed RAM
 int pmap_valid_address(uint64_t pa);
+boolean_t ml_set_interrupts_enabled(boolean_t enable);
 int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
 int armcpu_spi_mask(uint32_t, bool) __attribute__((weak_import));
 extern kmod_info_t g_kernel_kmod_info;
@@ -61,8 +62,9 @@ void gts8_usb_static_init(void) __asm__("__GLOBAL__sub_I_Gts8UsbHost.cpp");
 // CTRLREG3 << 24 (opcode reads, 0xff unknown), [38] CC configuration writes (DRP and detection on, force-error and lock-error off),
 // [39] UIC_INT | CC_INT << 8 | PD_INT << 16 | VDM_INT << 24 last seen non-zero (read clears them), [40] UIC_FW_REV | HW_REV << 8,
 // [44] seconds the boost has been on, [45] VBADC | DETAILS_02 << 8 | OTG_ILIM code << 16 with the boost on, [46] IMAN,
-// [47] ERDP low (bit 3 EHB), [50] coherence shim ring changes cleaned, [51] doorbells rung by it, [52] data buffers cleaned, [53] rings tracked, [48] event ring stale reads (cached TRB differed from memory), [49] GSBUSCFG0, [41] AttachSrcErr interrupts seen, [42] firmware auto VBUS (3 switched off at start, 4 write failed), [43] cc_SOURCE reads.
-volatile uint32_t gts8_usb_stats[54];
+// [47] ERDP low (bit 3 EHB), [50] coherence shim ring changes cleaned, [51] doorbells rung by it, [52] data buffers cleaned, [53] rings tracked, [54] nub sources registered | enabled << 8 | ever enabled << 16, [55] interrupter kicks by the
+// 1 ms watch, [56] kicks that found no handler for the interrupter, [48] event ring stale reads (cached TRB differed from memory), [49] GSBUSCFG0, [41] AttachSrcErr interrupts seen, [42] firmware auto VBUS (3 switched off at start, 4 write failed), [43] cc_SOURCE reads.
+volatile uint32_t gts8_usb_stats[57];
 }
 
 namespace {
@@ -761,8 +763,23 @@ class Gts8UsbNub : public IOService {
             held = held || (everEnabled[i] && !enabled[i]);
         }
         if (armcpu_spi_mask) armcpu_spi_mask(kIrq, !(any && !held));
+        uint32_t m = 0;
+        for (int i = 0; i < kSources; ++i) m |= (action[i] ? 1u : 0) << i | (enabled[i] ? 1u : 0) << (8 + i) | (everEnabled[i] ? 1u : 0) << (16 + i);
+        gts8_usb_stats[54] = m;
     }
 public:
+    // v95: only interrupter 0 raises SPI 133 (the vendor DT gives the DWC3 core one interrupt; its other interrupters' outputs are
+    // not wired), so interrupter 1, where Apple's transfer completions go, stayed pending for seconds. The 1 ms watch calls this for
+    // an interrupter whose IMAN.IP is set: its own source's handler if Apple registered and enabled one, as from the interrupt, with
+    // interrupts masked on this CPU. Returns false when there is no handler for it.
+    static bool kick(int interrupter) {
+        Gts8UsbNub *self = active;
+        if (!self || interrupter < 0 || interrupter >= kSources || !self->action[interrupter] || !self->enabled[interrupter]) return false;
+        const boolean_t was = ml_set_interrupts_enabled(FALSE);
+        self->action[interrupter](self->target[interrupter], self->refcon[interrupter], self, interrupter);
+        ml_set_interrupts_enabled(was);
+        return true;
+    }
     IOReturn getInterruptType(int source, int *type) override {
         if (source < 0 || source >= kSources || !type) return kIOReturnNoInterrupt;
         *type = kIOInterruptTypeLevel;
@@ -1223,6 +1240,9 @@ void portThread(void *, wait_result_t) {
                 const uint64_t now = msNow();
                 if (!(iman & 1u)) {pendingSince[i] = 0; continue;}
                 if (!pendingSince[i]) pendingSince[i] = now;
+                // Pending: run the interrupter's handler now (it acknowledges IMAN.IP and consumes the events). Once a millisecond at most.
+                if (Gts8UsbNub::kick(int(i))) gts8_usb_stats[55] = gts8_usb_stats[55] + 1;
+                else gts8_usb_stats[56] = gts8_usb_stats[56] + 1;
                 if (now - pendingSince[i] > 50 && now - lastSaid[i] > 5000) {
                     lastSaid[i] = now;
                     LOG("xhci: interrupter %u IMAN %08x pending for %llu ms, ERDP %08x%08x", i, iman, now - pendingSince[i],
