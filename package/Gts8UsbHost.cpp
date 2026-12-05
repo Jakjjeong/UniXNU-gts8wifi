@@ -58,8 +58,9 @@ void gts8_usb_static_init(void) __asm__("__GLOBAL__sub_I_Gts8UsbHost.cpp");
 // [36] CC_STATUS1 | USBC_STATUS2 (SYSMsg) << 8 | PD_STATUS1 << 16, [37] the port firmware's CCCTRL1 | CCCTRL2 << 8 | CCCTRL3 << 16 |
 // CTRLREG3 << 24 (opcode reads, 0xff unknown), [38] CC configuration writes (DRP and detection on, force-error and lock-error off),
 // [39] UIC_INT | CC_INT << 8 | PD_INT << 16 | VDM_INT << 24 last seen non-zero (read clears them), [40] UIC_FW_REV | HW_REV << 8,
-// [44] seconds the boost has been on, [41] AttachSrcErr interrupts seen, [42] firmware auto VBUS (3 switched off at start, 4 write failed), [43] cc_SOURCE reads.
-volatile uint32_t gts8_usb_stats[45];
+// [44] seconds the boost has been on, [45] VBADC | DETAILS_02 << 8 | OTG_ILIM code << 16 with the boost on, [46] IMAN,
+// [47] ERDP low (bit 3 EHB), [48] event ring stale reads (cached TRB differed from memory), [49] GSBUSCFG0, [41] AttachSrcErr interrupts seen, [42] firmware auto VBUS (3 switched off at start, 4 write failed), [43] cc_SOURCE reads.
+volatile uint32_t gts8_usb_stats[50];
 }
 
 namespace {
@@ -496,6 +497,7 @@ void ccConfigure(const char *why) {
 
 // ---- VBUS: the MAX77705's boost when the port firmware sees a sink ----
 bool gVbusOn, gLinkSeen;
+unsigned gIlim = 1, gLastVbadc = 0xff;   // OTG_ILIM code (1 = 900 mA), the last VBADC logged with the boost on
 unsigned gDetached, gWdtTicks;
 uint64_t gBoostTicks;   // 500 ms polls with the boost on
 bool chargerUnlock() {
@@ -514,7 +516,7 @@ void boost(bool on) {
     const int c2 = regRead(kCharger, 0xb9), c0 = regRead(kCharger, 0xb7);
     if (c2 < 0 || c0 < 0) return;
     if (on) {
-        regWrite(kCharger, 0xb9, uint8_t((c2 & ~0xc0) | 0x40));   // OTG_ILIM 900 mA
+        regWrite(kCharger, 0xb9, uint8_t((c2 & ~0xc0) | (gIlim << 6)));   // OTG_ILIM 900 mA (1.5 A after a BYP fault)
         regWrite(kCharger, 0xb7, uint8_t(c0 | 0x0a));             // mode: OTG and boost on
         switchToAp();
         gts8_usb_stats[23] = gts8_usb_stats[23] + 1;
@@ -619,18 +621,40 @@ void vbusPoll() {
         // comes within 30 s of the boost (then the hub's Rd, seen with VBUS off, turns it on again: one retry every ~30 s).
         // Off at once on cc_SINK (a source partner), and never on if CHGIN was valid before the boost (the guard at turn-on).
         const bool link = (gts8_usb_stats[11] & 1u) || (gts8_usb_stats[12] & 1u);
-        const uint64_t onFor = gBoostTicks;
         if (ccstat == 1) {
             LOG("vbus: cc_SINK with the boost on (CC_STATUS0 %02x): boost off", cc);
             boost(false);
         } else if (link) {
             gLinkSeen = true;
             gDetached = 0;
-        } else if (gLinkSeen) {
-            if (++gDetached >= 4) {LOG("vbus: USB link gone for 2 s (PORTSC %08x/%08x): boost off", gts8_usb_stats[11], gts8_usb_stats[12]); boost(false);}
-        } else if (onFor >= 60) {
-            LOG("vbus: no USB link in 30 s of VBUS (PORTSC %08x/%08x, CC_STATUS0 %02x): boost off", gts8_usb_stats[11], gts8_usb_stats[12], cc);
+        } else if (++gDetached >= 60) {
+            // v81: devices whose link flaps (CCS 1 -> 0 -> 1) lost VBUS with the 2 s rule. Off only after 30 s without any connect.
+            LOG("vbus: no USB connect for 30 s (link seen %u, PORTSC %08x/%08x, CC_STATUS0 %02x): boost off", gLinkSeen,
+                gts8_usb_stats[11], gts8_usb_stats[12], cc);
             boost(false);
+        }
+        if (gVbusOn) {
+            // VBUS under load: USBC_STATUS1 VBADC (2 = 4.5-5.5 V) and DETAILS_02 BYP_DTLS (the boost's limits). A BYP fault at 900 mA
+            // raises OTG_ILIM once to 1.5 A, the charger's highest setting (CNFG_02 bits 7:6 = 3).
+            const int st1 = regRead(kUsbc, 0x06);
+            gts8_usb_stats[45] = uint32_t(st1 >= 0 ? (st1 >> 4) & 15 : 0xff) | uint32_t(d2 & 0xff) << 8 | gIlim << 16;
+            if (st1 >= 0 && ((st1 >> 4) & 15) != gLastVbadc) {
+                LOG("vbus: VBADC %d -> %d (DETAILS_02 %02x, ILIM code %u)", int(gLastVbadc), (st1 >> 4) & 15, d2 & 0xff, gIlim);
+                gLastVbadc = (st1 >> 4) & 15;
+            }
+            if ((d2 & 0x0f) && gIlim < 3) {
+                const int c2 = regRead(kCharger, 0xb9);
+                if (c2 >= 0 && regWrite(kCharger, 0xb9, uint8_t((c2 & ~0xc0) | 0xc0))) {
+                    gIlim = 3;
+                    LOG("vbus: BYP_DTLS %02x under the boost: OTG_ILIM 900 mA -> 1.5 A", d2 & 0xff);
+                }
+            }
+            // The D+/D- switch read back every 10 s; COM_USB (0x09) written again if the firmware moved it.
+            if (!(gBoostTicks % 20)) {
+                const int sw = opcodeRead(kOpCtrl1R);
+                if (sw >= 0 && sw != 0x09) {LOG("vbus: CONTROL1 %02x, COM_USB again", sw); switchToAp();}
+                if (sw >= 0) gts8_usb_stats[25] = 0x100 | uint32_t(sw);
+            }
         }
         if (gVbusOn) {gBoostTicks = gBoostTicks + 1; gts8_usb_stats[44] = uint32_t(gBoostTicks / 2);}
     }
@@ -761,6 +785,44 @@ void hostStats() {
             p1 & 1u, p2 & 1u, (p1 >> 10) & 15u, (p1 >> 5) & 15u, rd(op, 4));
     gts8_usb_stats[11] = p1; gts8_usb_stats[12] = p2;
     gts8_usb_stats[28] = rd(xhciRegs, 4);
+    {
+        // Interrupter 0 (RTSOFF + 0x20): IMAN, ERDP (bit 3 EHB). The event TRB at ERDP read through a cached mapping, then again after
+        // a clean+invalidate of its line: a difference means the controller's writes did not reach the CPU's view (no coherence), which
+        // Apple's driver, doing no cache maintenance, cannot see.
+        const uint32_t rts = rd(xhciRegs, 0x18) & ~0x1fu, cmd = rd(op, 0), sts = rd(op, 4);
+        if (rts && rts + 0x40 <= 0x1000) {
+            const uint32_t iman = rd(xhciRegs, rts + 0x20);
+            const uint64_t erdp = rd(xhciRegs, rts + 0x38) | uint64_t(rd(xhciRegs, rts + 0x3c)) << 32;
+            static uint32_t lastIman = 0xffffffffu, lastErdp, lastCmd, lastSts;
+            uint32_t before[4] = {}, after[4] = {};
+            bool probed = false;
+            const uint64_t pa = erdp & ~0xfull;
+            if (pa >= 0x80000000ull) {
+                IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress((IOPhysicalAddress)(pa & ~0xfffull), 4096, kIODirectionInOut);
+                IOMemoryMap *map = md ? md->map() : nullptr;
+                if (map) {
+                    volatile uint32_t *trb = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress() + (pa & 0xfff));
+                    for (unsigned i = 0; i < 4; ++i) before[i] = trb[i];
+                    __asm__ volatile("dc civac, %0\n dsb sy" :: "r"(trb) : "memory");
+                    for (unsigned i = 0; i < 4; ++i) after[i] = trb[i];
+                    probed = true;
+                    if (memcmp(before, after, sizeof before)) {
+                        gts8_usb_stats[48] = gts8_usb_stats[48] + 1;
+                        LOG("xhci: event TRB at %llx stale in the cache: %08x %08x %08x %08x -> %08x %08x %08x %08x", pa, before[0], before[1],
+                            before[2], before[3], after[0], after[1], after[2], after[3]);
+                    }
+                }
+                OSSafeReleaseNULL(map); OSSafeReleaseNULL(md);
+            }
+            if (iman != lastIman || uint32_t(erdp) != lastErdp || cmd != lastCmd || sts != lastSts) {
+                LOG("xhci: USBCMD %08x USBSTS %08x IMAN %08x ERDP %llx (EHB %u) TRB@ERDP %08x %08x %08x %08x (type %u, C %u)%s", cmd, sts, iman,
+                    erdp, unsigned(erdp >> 3) & 1u, after[0], after[1], after[2], after[3], (after[3] >> 10) & 63u, after[3] & 1u,
+                    probed ? "" : " (not read)");
+                lastIman = iman; lastErdp = uint32_t(erdp); lastCmd = cmd; lastSts = sts;
+            }
+            gts8_usb_stats[46] = iman; gts8_usb_stats[47] = uint32_t(erdp);
+        }
+    }
     if (gSmmuBank != 0xffffffffu) gts8_usb_stats[31] = rd(smmu, (gSmmuPages + gSmmuBank) * 4096u + 0x58);
     if (gHost) gts8_usb_stats[15] = (uint32_t)gHost->getPowerState();
     // What the system's stack enumerated: how many devices now, the last one's vendor and product (kept after it leaves).
@@ -806,6 +868,15 @@ bool bringUp() {
         LOG("core: GSNPSID %08x is not a DWC3", id); stage(-7); return false;
     }
     coreHost();
+    {
+        // GSBUSCFG0 (0xc100): bits 31:16 are the AXI cache attributes of the core's data/descriptor reads and writes (REQINFO).
+        // gts8-usb-cache=<hex 16 bits> sets them (an experiment for coherence; the SMMU context's write-back attributes are the default way).
+        const uint32_t before = rd(globals, 0x100);
+        unsigned cache = 0;
+        if (PE_parse_boot_argn("gts8-usb-cache", &cache, sizeof cache)) wr(globals, 0x100, (before & 0xffffu) | (cache & 0xffffu) << 16);
+        gts8_usb_stats[49] = rd(globals, 0x100);
+        LOG("core: GSBUSCFG0 %08x -> %08x, GSBUSCFG1 %08x", before, gts8_usb_stats[49], rd(globals, 0x104));
+    }
     stage(8);
     LOG("core %08x in host mode: GCTL %08x GUSB2PHYCFG %08x HCSPARAMS1 %08x, HS PHY %06x", id, gts8_usb_stats[29], gts8_usb_stats[30],
         rd(xhciRegs, 4), gts8_usb_stats[6]);
