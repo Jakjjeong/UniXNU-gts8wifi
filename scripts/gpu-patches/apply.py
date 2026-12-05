@@ -11,7 +11,8 @@ recorded after UniXNU's own translator patches; the glass-noise instrumentation 
 (that pipeline's draws left out), gpu-poison=N (new textures filled: 1 magenta, 2 zero into automatic heaps' textures, 3 magenta into
 those alone), m2v-safe=1 (every runtime optimisation with a kill switch off) and tu-linear=N (Turnip's colour images linear instead of tiled,
 turnip-gts8-linear-switch.patch); m2v-emu-simd=1 (metal2vulkan's emulated 32-lane simdgroups for every kernel, 0016-*.patch beside
-this script); gpu-census-focus=<text> (the textures and samplers a pipeline's draws bind, GT rows); ir3-nofp16=1; ir3-debug=<flags> (IR3_SHADER_DEBUG); gpu-focus-tex=<slot>:<z|g|w|n|v> and gpu-focus-dump=1 (gts8-focus.mm.inc beside this script)."""
+this script); gpu-census-focus=<text> (the textures and samplers a pipeline's draws bind, GT rows); ir3-nofp16=1; ir3-debug=<flags> (IR3_SHADER_DEBUG); ir3 without alias.tex/alias.rt (ir3-gts8-no-alias.patch, ir3-alias=tex|rt|all to
+re-enable); gpu-focus-tex=<slot>:<z|g|w|n|v> and gpu-focus-dump=1 (gts8-focus.mm.inc beside this script)."""
 import shutil
 import sys
 from pathlib import Path
@@ -128,10 +129,13 @@ plugin = 'drivers/AdrenoMetal/NativeAdrenoMetalPlugin.mm'
 # Turnip's TU_GTS8_LINEAR (turnip-gts8-linear-switch.patch beside this script, recorded last in the Mesa patch list): tu-linear=N lays
 # colour images out linearly (1 all, 2 mutable-format ones, 4 copy destinations that are not render targets, 8 render targets).
 import json
-shutil.copy(here / 'turnip-gts8-linear-switch.patch', root / 'patches/mesa/')
+# ir3 without a7xx alias.tex and alias.rt (ir3-gts8-no-alias.patch: the glass_background_*_lph block speckle, v61/v62); ir3-alias=tex,
+# rt or all brings them back.
 inputs = root / 'scripts/data/adreno-compiler-inputs.json'
 pins = json.loads(inputs.read_text())
-pins['patches'].append('patches/mesa/turnip-gts8-linear-switch.patch')
+for name in ('turnip-gts8-linear-switch.patch', 'ir3-gts8-no-alias.patch'):
+    shutil.copy(here / name, root / 'patches/mesa/')
+    pins['patches'].append('patches/mesa/' + name)
 inputs.write_text(json.dumps(pins, indent=2) + '\n')
 print('patched scripts/data/adreno-compiler-inputs.json')
 old = '        if (bootArgSet("metal-tile=1")) setenv("NATIVE_METAL_TILE", "1", 1); else unsetenv("NATIVE_METAL_TILE");\n'
@@ -150,6 +154,8 @@ replace(plugin, old, old + (
     "        // ir3-debug=<flags>: IR3_SHADER_DEBUG for every Metal process, e.g. fullsync,noaliastex,nodescprefetch (the codegen flags are\n"
     "        // in ir3's hash key, so cached programs are rebuilt); it takes the place of ir3-nofp16=1.\n"
     "        {char v[160] = {}; if (bootArgValue(\"ir3-debug=\", v, sizeof v) && v[0]) setenv(\"IR3_SHADER_DEBUG\", v, 1);}\n"
+    "        // ir3-alias=tex|rt|all: ir3's a7xx alias.tex / alias.rt back on (ir3-gts8-no-alias.patch turns both off).\n"
+    "        {char v[16] = {}; if (bootArgValue(\"ir3-alias=\", v, sizeof v) && v[0]) setenv(\"IR3_GTS8_ALIAS\", v, 1); else unsetenv(\"IR3_GTS8_ALIAS\");}\n"
     "        // m2v-emu-simd=1: every kernel with SIMD-group operations runs metal2vulkan's emulated simdgroups (0016-*.patch).\n"
     "        if (bootArgSet(\"m2v-emu-simd=1\")) setenv(\"METAL2VULKAN_FORCE_EMULATED_SIMD\", \"1\", 1); else unsetenv(\"METAL2VULKAN_FORCE_EMULATED_SIMD\");\n"
     "        // gts8 m2v-safe=1: every runtime optimisation with a kill switch off at once (pass fusion, in-pass feedback barriers, dynamic\n"
