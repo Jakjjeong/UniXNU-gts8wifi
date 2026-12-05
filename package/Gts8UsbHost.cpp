@@ -569,9 +569,10 @@ void sourceWatch() {
     if (ccstat == 2) {gts8_usb_stats[43] = gts8_usb_stats[43] + 1; gSourceSeen = true;}
     if (gVbusOn || (ccstat != 2 && !srcErr) || mach_absolute_time() < gHoldOffUntil) return;
     const int d0 = regRead(kCharger, 0xb3);
-    if (ccstat == 1 || vbadc >= 2 || d0 < 0 || ((d0 >> 5) & 3) == 3) {
+    // VBUS already there in any amount (VBADC >= 1, 3.8 V and up, or BC_STATUS VBUSDet): someone else sources it; do not boost on top.
+    if (ccstat == 1 || vbadc >= 1 || (b[6] & 0x80) || d0 < 0 || ((d0 >> 5) & 3) == 3) {
         gts8_usb_stats[32] = gts8_usb_stats[32] + 1;
-        LOG("vbus: %s but CCStat %u VBADC %u DETAILS_00 %02x: no boost", srcErr ? "AttachSrcErr" : "cc_SOURCE", ccstat, vbadc, d0 & 0xff);
+        LOG("vbus: %s but CCStat %u VBADC %u BC %02x DETAILS_00 %02x: no boost", srcErr ? "AttachSrcErr" : "cc_SOURCE", ccstat, vbadc, b[6], d0 & 0xff);
         return;
     }
     LOG("vbus: %s (CC_STATUS0 %02x, VBADC %u, DETAILS_00 %02x): boost on", srcErr ? "AttachSrcErr" : "cc_SOURCE", cc, vbadc, d0);
@@ -623,7 +624,8 @@ void vbusPoll() {
     const unsigned ccstat = cc & 7;
     if (ccstat == 2 && !gVbusOn && mach_absolute_time() >= gHoldOffUntil) {
         // cc_SOURCE missed by the watch (or refused there): the same guard.
-        if (((d0 >> 5) & 3) == 3) {gts8_usb_stats[32] = gts8_usb_stats[32] + 1; return;}
+        const int st1 = regRead(kUsbc, 0x06);
+        if (((d0 >> 5) & 3) == 3 || bc < 0 || (bc & 0x80) || st1 < 0 || ((st1 >> 4) & 15) >= 1) {gts8_usb_stats[32] = gts8_usb_stats[32] + 1; return;}
         LOG("vbus: sink attached (CC_STATUS0 %02x, BC %02x)", cc, bc);
         boost(true);
         gDetached = 0;
