@@ -733,8 +733,8 @@ void vbusPoll() {
 // offers), commands and port changes to 0. On a Mac each interrupter has its own MSI vector; this nub gave Apple one source, so
 // interrupter 1's events were never handled and every transfer ended in Apple's 5 s timeout (code 27) although it had run.
 // Now the nub offers kSources sources, all on the one SPI 133 (the DWC3 ORs its interrupters onto it): every interrupt calls every
-// registered, enabled source's handler, and each checks its own interrupter. The line is unmasked only while every registered source
-// is enabled (a level source that Apple disables until its work loop runs must not leave the line asserted and unmasked).
+// registered, enabled source's handler, and each checks its own interrupter. The line is unmasked only while no source that was enabled
+// is disabled (a level source that Apple disables until its work loop runs must not leave the line asserted and unmasked).
 constexpr int kSources = 4;
 class Gts8UsbNub : public IOService {
     OSDeclareDefaultStructors(Gts8UsbNub)
@@ -750,10 +750,17 @@ class Gts8UsbNub : public IOService {
         for (int i = 0; i < kSources; ++i)
             if (self->action[i] && self->enabled[i]) self->action[i](self->target[i], self->refcon[i], self, i);
     }
+    bool everEnabled[kSources] = {};
+    // Unmasked while some source is enabled and no source that was ever enabled is disabled now (a source registered but never
+    // enabled does not hold the line masked).
     void unmask() {
-        bool any = false, all = true;
-        for (int i = 0; i < kSources; ++i) if (action[i]) {any = true; all = all && enabled[i];}
-        if (armcpu_spi_mask) armcpu_spi_mask(kIrq, !(any && all));
+        bool any = false, held = false;
+        for (int i = 0; i < kSources; ++i) {
+            if (!action[i]) continue;
+            any = any || enabled[i];
+            held = held || (everEnabled[i] && !enabled[i]);
+        }
+        if (armcpu_spi_mask) armcpu_spi_mask(kIrq, !(any && !held));
     }
 public:
     IOReturn getInterruptType(int source, int *type) override {
@@ -782,7 +789,7 @@ public:
     }
     IOReturn unregisterInterrupt(int source) override {
         if (source < 0 || source >= kSources) return kIOReturnNoInterrupt;
-        enabled[source] = false;
+        enabled[source] = false; everEnabled[source] = false;
         action[source] = nullptr; target[source] = nullptr; refcon[source] = nullptr;
         unmask();
         return kIOReturnSuccess;
@@ -790,6 +797,7 @@ public:
     IOReturn enableInterrupt(int source) override {
         if (source < 0 || source >= kSources) return kIOReturnNoInterrupt;
         enabled[source] = true;
+        if (!everEnabled[source]) {everEnabled[source] = true; LOG("nub: interrupt source %d enabled", source);}
         unmask();
         return kIOReturnSuccess;
     }
