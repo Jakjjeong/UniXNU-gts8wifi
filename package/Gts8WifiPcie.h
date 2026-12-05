@@ -39,7 +39,8 @@ constexpr uint64_t kGcc = 0x00100000, kTlmm = 0x0f100000, kParf = 0x01c00000, kP
 // mux (clk_regmap_phy_mux: 0 the PHY's pipe clock, 2 TCXO); block resets.
 constexpr uint32_t kGdsc = 0x7b004, kVote8 = 0x62008, kVote0 = 0x62000, kClkref = 0x9c004, kAuxRcg = 0x7b064, kRchngRcg = 0x7b048,
                    kPipeMux = 0x7b060, kPcieBcr = 0x7b000, kPhyBcr = 0x7c01c;
-constexpr uint32_t kVote8Bits = 0x3f, kVote0Bits = 1u << 12 | 1u << 19 | 1u << 22;
+// 0x62000 also carries aggre_noc_pcie_1 (bit 11): mainline's sm8450 pcie0 node takes GCC_AGGRE_NOC_PCIE_1_AXI_CLK too.
+constexpr uint32_t kVote8Bits = 0x3f, kVote0Bits = 1u << 11 | 1u << 12 | 1u << 19 | 1u << 22;
 // halt registers of: slv_axi, mstr_axi, cfg_ahb, aux, pipe, slv_q2a, aggre_noc_pcie_0, ddrss_pcie_sf_tbu, phy_rchng
 constexpr uint32_t kBranches[] = {0x7b020, 0x7b028, 0x7b030, 0x7b034, 0x7b03c, 0x7b01c, 0x7b08c, 0x9d094, 0x7b044};
 constexpr uint32_t kPipeBranch = 4;

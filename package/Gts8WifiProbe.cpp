@@ -19,7 +19,13 @@
 //
 // Other boot arguments: gts8-wifi-delay=<s> (wait after the touch start before touching the SMMU or the WCN6855 pins, default 20; the
 // Bluetooth start powers the same chip), gts8-wifi-gen=<1|2|3> (target link speed, default 2 as the vendor's qcom,target-link-speed),
-// gts8-wifi-rails=1 (vote WCN6855 rails that read off; default: only the PCIe PHY rails are voted when off).
+// gts8-wifi-retry=<n> (link attempts, default 2; a failed attempt cycles WLAN_EN and PERST#), gts8-wifi-wlan-low=<ms> (how long
+// WLAN_EN is held low before it rises, default 150; 0: raised without a low phase when it already reads low), gts8-wifi-xo=1 (the
+// XO request GPIO 204 stays high after the WLAN_EN edge instead of dropping 5 ms later).
+//
+// Rails are only read. The WCN6855 bucks (smpe2, smpb10/11/12, smpc1) also feed other SoC blocks: voting them hung the whole
+// system on the device (v70), so nothing here votes them. Only the PCIe PHY LDOs (ldob5 0.88 V, ldob6 1.2 V) are voted, and only
+// when the PMIC answers and says they are off; a rail that cannot be read is left alone.
 //
 // Not here yet: M3 (QRTR over MHI channels 20/21, QMI, M3 and board data, WMI, the interface, scans) and M4 (association, DHCP): the
 // mainline ath11k + mac80211 + cfg80211 stack would come in through the same shim as UniXNU-sheng's Ath12kWifi.
@@ -72,8 +78,8 @@ enum Step : int {
   kMission = 25,
 };
 
-unsigned gMode, gDelay = 20, gGen = 2, gRailsVote;
-vm_offset_t gcc, parf, phy, dbi, atu, cfg, smmu, spmiCore, spmiObs, bar, tlmmPin[5];
+unsigned gMode, gDelay = 20, gGen = 2, gRetry = 2, gWlanLow = 150, gXoHold;
+vm_offset_t gcc, parf, phy, dbi, atu, cfg, smmu, spmiCore, spmiObs, bar, tlmmPin[7];
 uint32_t gBarBytes;
 void stage(int s) { gts8_wifi_stats[0] = uint32_t(s); }
 void barrier() { __asm__ volatile("dsb sy" ::: "memory"); }
@@ -96,9 +102,9 @@ uint64_t nowMs() {
 }
 
 // ---- TLMM (pinctrl-sm8450.c: 0x1000 per GPIO; CTL: pull 1:0, function 5:2, drive 8:6 (mA / 2 - 1), OE 9; IO: in 0, out 1) ----
-constexpr unsigned kPins[5] = {kWlanEn, kPerst, kClkReq, kWake, kXo};
+constexpr unsigned kPins[7] = {kWlanEn, kPerst, kClkReq, kWake, kXo, kBtEn, kSwCtrl};   // BT_EN and SW_CTRL are only read
 vm_offset_t pinBase(unsigned gpio) {
-  for (unsigned i = 0; i < 5; ++i)
+  for (unsigned i = 0; i < 7; ++i)
     if (kPins[i] == gpio) return tlmmPin[i];
   return 0;
 }
@@ -140,9 +146,10 @@ const Rail kRails[] = {
     {"pm8350 l5 (PCIe PHY 0.88 V)", "ldob5", 1, 0x4400, 880, true},  {"pm8350 l6 (PCIe PHY 1.2 V)", "ldob6", 1, 0x4500, 1200, true},
 };
 constexpr unsigned kRailCount = sizeof kRails / sizeof kRails[0];
-// Returns bit i set for rail i that reads off (or unreadable).
+// Returns bit i set for rail i that the PMIC says is off. A rail that cannot be read is not counted as off.
 unsigned readRails() {
   if (!spmiCore || !spmiObs || rd(spmiCore, 0) < 0x70000000u) { LOG("rails: SPMI arbiter not v7, rails not read"); return 0; }
+  LOG("rails: SPMI arbiter version %08x features %08x (APIDs %u)", rd(spmiCore, 0), rd(spmiCore, 4), rd(spmiCore, 4) & 0x7ff);
   unsigned off = 0;
   for (unsigned i = 0; i < kRailCount; ++i) {
     const Rail &r = kRails[i];
@@ -151,8 +158,8 @@ unsigned readRails() {
               msb = spmiRead(apid, 0x41);
     const bool known = type == 0x03 || type == 0x04 || type == 0x1c || type == 0x21 || type == 0x22;
     const bool on = known && status >= 0 && en >= 0 && ((en & 0x80) || (status & 0x80));
-    gts8_wifi_stats[4] = (gts8_wifi_stats[4] & ~(0x101u << i)) | (on ? 1u << i : 1u << (8 + i));
-    if (!on) off |= 1u << i;
+    gts8_wifi_stats[4] = (gts8_wifi_stats[4] & ~(0x101u << i)) | (on ? 1u << i : known ? 1u << (8 + i) : 0);
+    if (known && !on) off |= 1u << i;
     LOG("rails: %s: SID %u %04x apid %d type %02x status %02x en %02x %u mV: %s", r.name, r.sid, r.base, apid, type & 0xff, status & 0xff,
         en & 0xff, unsigned(lsb & 0xff) | unsigned(msb & 0xff) << 8, !known ? "unknown" : on ? "on" : "OFF");
   }
@@ -185,6 +192,7 @@ bool rpmhVote(unsigned mask, bool bcm) {
     for (uint32_t i = 0; i < kCmdDbSize; i += 4) { const uint32_t w = rd(dbw, i); memcpy(db + i, &w, 4); }
     for (unsigned i = 0; i < kRailCount; ++i) {
       if (!(mask & (1u << i))) continue;
+      if (!kRails[i].phy) { LOG("rails: %s is a shared buck/LDO of the WCN6855: never voted", kRails[i].rpmh); continue; }
       QcomRpmhResource res;
       const int found = qcom_cmd_db_find(db, kCmdDbSize, kRails[i].rpmh, &res);
       if (found) { LOG("rails: %s not in the command DB (%d)", kRails[i].rpmh, found); ok = false; continue; }
@@ -318,12 +326,12 @@ uint8_t findCap(vm_offset_t space, uint8_t id) {
   return 0;
 }
 bool powerAndLink() {
-  // 1. Rails: the PCIe PHY's (shared with the UFS and USB PHYs) voted when off; the WCN6855 rails only with gts8-wifi-rails=1.
+  // 1. Rails, read only; the PCIe PHY LDOs (shared with the UFS and USB PHYs) are voted only when the PMIC says they are off.
   const unsigned off = readRails();
   unsigned vote = 0;
   for (unsigned i = 0; i < kRailCount; ++i)
-    if ((off & (1u << i)) && (kRails[i].phy || gRailsVote)) vote |= 1u << i;
-  if (off & ~vote) LOG("rails: %x read off and are not voted (gts8-wifi-rails=1 votes them)", off & ~vote);
+    if ((off & (1u << i)) && kRails[i].phy) vote |= 1u << i;
+  if (off & ~vote) LOG("rails: %x read off; WCN6855 rails are never voted here (Bluetooth runs on them)", off & ~vote);
   if (vote) { rpmhVote(vote, false); IOSleep(5); readRails(); }
 
   // 2. WLAN_EN: PERST# held low, CLKREQ# to its PCIe function, WAKE# an input; WLAN_EN low 150 ms (the chip may still run what an earlier
@@ -331,17 +339,22 @@ bool powerAndLink() {
   setPin(kPerst, 1u | 1u << 9, 0);
   setPin(kClkReq, 3u | 1u << 2, -1);
   setPin(kWake, 3u, -1);
-  setPin(kWlanEn, 1u | 7u << 6 | 1u << 9, 0);
-  IOSleep(150);
+  LOG("power: before: WLAN_EN %u BT_EN %u SW_CTRL %u CLKREQ# %u WAKE# %u", pinIo(kWlanEn), pinIo(kBtEn), pinIo(kSwCtrl), pinIo(kClkReq),
+      pinIo(kWake));
+  if (gWlanLow || (pinIo(kWlanEn) & 1u)) {
+    setPin(kWlanEn, 1u | 7u << 6 | 1u << 9, 0);
+    IOSleep(gWlanLow ? gWlanLow : 150);
+  }
   const uint32_t xoCtl = rd(pinBase(kXo), 0);
   setPin(kXo, (xoCtl & ~0x3cu) | 1u << 9, 1);
   IODelay(200);
   setPin(kWlanEn, 3u | 7u << 6 | 1u << 9, 1);
   IOSleep(5);
-  setPin(kXo, (xoCtl & ~0x3cu) | 1u << 9, 0);
+  if (!gXoHold) setPin(kXo, (xoCtl & ~0x3cu) | 1u << 9, 0);
   IOSleep(60);
-  LOG("power: WLAN_EN %u (ctl %03x) PERST# %u CLKREQ# ctl %03x XO ctl %03x", pinIo(kWlanEn), rd(pinBase(kWlanEn), 0) & 0x3ff,
-      pinIo(kPerst), rd(pinBase(kClkReq), 0) & 0x3ff, rd(pinBase(kXo), 0) & 0x3ff);
+  LOG("power: WLAN_EN %u (ctl %03x) PERST# %u CLKREQ# %u (ctl %03x) WAKE# %u SW_CTRL %u BT_EN %u XO ctl %03x", pinIo(kWlanEn),
+      rd(pinBase(kWlanEn), 0) & 0x3ff, pinIo(kPerst), pinIo(kClkReq), rd(pinBase(kClkReq), 0) & 0x3ff, pinIo(kWake), pinIo(kSwCtrl),
+      pinIo(kBtEn), rd(pinBase(kXo), 0) & 0x3ff);
   if (!(pinIo(kWlanEn) & 2u)) { LOG("stop: WLAN_EN does not read back high (pin write dropped?)"); stage(-kWlanEnHigh); return false; }
   stage(kWlanEnHigh);
 
@@ -428,29 +441,76 @@ bool powerAndLink() {
   }
   stage(kPhyReady);
 
-  // 9. qcom_ep_reset_deassert: PERST# low for at least 100 ms, then high; the LTSSM (qcom_pcie_2_3_2_ltssm_enable); L0.
+  // 9. qcom_ep_reset_deassert: PERST# low for at least 100 ms, then high; the LTSSM (qcom_pcie_2_3_2_ltssm_enable); L0. A failed
+  // attempt (gts8-wifi-retry) turns the LTSSM off, holds PERST#, cycles WLAN_EN with the XO request, and tries again for longer.
   IOSleep(100);
-  setPin(kPerst, 1u | 1u << 9, 1);
-  IODelay(1000);
-  stage(kPerstReleased);
-  setClr(parf, kParfLtssm, 1u << 8, 0);
-  const uint64_t t0 = nowMs();
-  unsigned ms = 0;
-  for (; ms < 1000; ++ms) {
-    if ((rd(dbi, kPortDebug1) & (1u << 4)) && !(rd(dbi, kPortDebug1) & (1u << 29)) && (rd(dbi, kPortDebug0) & 0x3f) == 0x11) break;
-    IOSleep(1);
+  bool up = false;
+  for (unsigned attempt = 1; attempt <= gRetry && !up; ++attempt) {
+    if (attempt > 1) {
+      setClr(parf, kParfLtssm, 0, 1u << 8);
+      setPin(kPerst, 1u | 1u << 9, 0);
+      setPin(kWlanEn, 1u | 7u << 6 | 1u << 9, 0);
+      IOSleep(200);
+      const uint32_t xo = rd(pinBase(kXo), 0);
+      setPin(kXo, (xo & ~0x3cu) | 1u << 9, 1);
+      IODelay(200);
+      setPin(kWlanEn, 3u | 7u << 6 | 1u << 9, 1);
+      IOSleep(5);
+      if (!gXoHold) setPin(kXo, (xo & ~0x3cu) | 1u << 9, 0);
+      IOSleep(200);
+      LOG("link: attempt %u: WLAN_EN cycled (%u), SW_CTRL %u CLKREQ# %u", attempt, pinIo(kWlanEn), pinIo(kSwCtrl), pinIo(kClkReq));
+    }
+    const uint32_t clkreqBefore = pinIo(kClkReq);
+    setPin(kPerst, 1u | 1u << 9, 1);
+    IODelay(1000);
+    stage(kPerstReleased);
+    setClr(parf, kParfLtssm, 1u << 8, 0);
+    // The LTSSM states the port passes through (DETECT_QUIET 0, DETECT_ACT 1, POLL_ACTIVE 2, POLL_COMPLIANCE 3, POLL_CONFIG 4,
+    // CFG_* 6-0x10, L0 0x11, RCVRY_* 0x0d-0x10 ...): a port that never leaves 0/1 has seen no receiver on the lane.
+    uint8_t states[24];
+    uint16_t times[24];
+    unsigned changes = 0;
+    uint8_t lastState = 0xff;
+    const unsigned limit = attempt == 1 ? 1000 : 2000;
+    const uint64_t t0 = nowMs();
+    unsigned ms = 0;
+    for (; ms < limit; ++ms) {
+      const uint32_t d0 = rd(dbi, kPortDebug0), d1 = rd(dbi, kPortDebug1);
+      const uint8_t state = uint8_t(d0 & 0x3f);
+      if (state != lastState && changes < 24) { states[changes] = state; times[changes] = uint16_t(nowMs() - t0); ++changes; lastState = state; }
+      if ((d1 & (1u << 4)) && !(d1 & (1u << 29)) && state == 0x11) { up = true; break; }
+      // the detect pass is short: look again a few times within this millisecond
+      for (unsigned k = 0; k < 4 && changes < 24; ++k) {
+        IODelay(200);
+        const uint8_t again = uint8_t(rd(dbi, kPortDebug0) & 0x3f);
+        if (again != lastState) { states[changes] = again; times[changes] = uint16_t(nowMs() - t0); ++changes; lastState = again; }
+      }
+    }
+    gts8_wifi_stats[5] = uint32_t(nowMs() - t0);
+    gts8_wifi_stats[6] = rd(dbi, kPortDebug0);
+    gts8_wifi_stats[7] = rd(dbi, kPortDebug1);
+    char trail[24 * 10 + 1];
+    unsigned at = 0;
+    for (unsigned i = 0; i < changes && at + 10 < sizeof trail; ++i) {
+      static const char hex[] = "0123456789abcdef";
+      trail[at++] = hex[states[i] >> 4]; trail[at++] = hex[states[i] & 15]; trail[at++] = '@';
+      unsigned t = times[i], digits = 1;
+      for (unsigned v = t; v >= 10; v /= 10) ++digits;
+      for (unsigned d = digits; d--;) { trail[at + d] = char('0' + t % 10); t /= 10; }
+      at += digits;
+      trail[at++] = ' ';
+    }
+    trail[at] = 0;
+    const uint8_t pcie = findCap(dbi, 0x10);
+    const uint32_t link = pcie ? rd(dbi, pcie + 0x10) : 0;
+    gts8_wifi_stats[8] = link;
+    gts8_wifi_stats[31] = (link >> 16 & 0xf) | (link >> 20 & 0x3f) << 4;
+    LOG("link: attempt %u %s after %u ms: debug %08x/%08x LTSSM %08x link control/status %08x (Gen%u x%u), PERST# %u, CLKREQ# %u -> %u, "
+        "WAKE# %u SW_CTRL %u; states %s", attempt, up ? "up" : "DOWN", gts8_wifi_stats[5], gts8_wifi_stats[6], gts8_wifi_stats[7],
+        rd(parf, kParfLtssm), link, link >> 16 & 0xf, link >> 20 & 0x3f, pinIo(kPerst), clkreqBefore, pinIo(kClkReq), pinIo(kWake),
+        pinIo(kSwCtrl), trail);
   }
-  gts8_wifi_stats[5] = uint32_t(nowMs() - t0);
-  gts8_wifi_stats[6] = rd(dbi, kPortDebug0);
-  gts8_wifi_stats[7] = rd(dbi, kPortDebug1);
-  const uint8_t pcie = findCap(dbi, 0x10);
-  const uint32_t link = pcie ? rd(dbi, pcie + 0x10) : 0;
-  gts8_wifi_stats[8] = link;
-  gts8_wifi_stats[31] = (link >> 16 & 0xf) | (link >> 20 & 0x3f) << 4;
-  LOG("link: %s after %u ms: debug %08x/%08x LTSSM %08x link control/status %08x (Gen%u x%u), PERST# %u", ms < 1000 ? "up" : "DOWN",
-      gts8_wifi_stats[5], gts8_wifi_stats[6], gts8_wifi_stats[7], rd(parf, kParfLtssm), link, link >> 16 & 0xf, link >> 20 & 0x3f,
-      pinIo(kPerst));
-  if (ms == 1000) { stage(-kLinkUp); return false; }
+  if (!up) { stage(-kLinkUp); return false; }
   stage(kLinkUp);
 
   // 10. Outbound iATU region 0 (unrolled at the ATU base, 0x200 per region): the 1 MiB config window as type 0 accesses to bus 1 device 0.
@@ -807,11 +867,11 @@ void wifiThread(void *, wait_result_t) {
   smmu = ml_io_map(kSmmu, 0xd0000);
   spmiCore = ml_io_map(kSpmiCore, 0x3000);
   spmiObs = ml_io_map(kSpmiObs, 0x8000);
-  for (unsigned i = 0; i < 5; ++i) tlmmPin[i] = ml_io_map(kTlmm + kPins[i] * 0x1000ull, 0x1000);
+  for (unsigned i = 0; i < 7; ++i) tlmmPin[i] = ml_io_map(kTlmm + kPins[i] * 0x1000ull, 0x1000);
   bool mapped = gcc && parf && phy && dbi && atu && cfg && smmu && spmiCore && spmiObs;
-  for (unsigned i = 0; i < 5; ++i) mapped = mapped && tlmmPin[i];
+  for (unsigned i = 0; i < 7; ++i) mapped = mapped && tlmmPin[i];
   if (!mapped) { LOG("stop: registers not mapped"); stage(-kLooked); thread_terminate(current_thread()); return; }
-  LOG("start (gts8-wifi=%u, delay %u s, Gen%u target, rails vote %u)", gMode, gDelay, gGen, gRailsVote);
+  LOG("start (gts8-wifi=%u, delay %u s, Gen%u target, %u link attempts, WLAN_EN low %u ms; rails read only)", gMode, gDelay, gGen, gRetry, gWlanLow);
   look();
   if (gMode == 1) readRails();
   stage(kLooked);
@@ -852,7 +912,9 @@ extern "C" void gts8_wifi_start(void) {
   unsigned value = 0;
   if (PE_parse_boot_argn("gts8-wifi-delay", &value, sizeof(value)) && value <= 600) gDelay = value;
   if (PE_parse_boot_argn("gts8-wifi-gen", &value, sizeof(value)) && value >= 1 && value <= 3) gGen = value;
-  if (PE_parse_boot_argn("gts8-wifi-rails", &value, sizeof(value))) gRailsVote = value == 1;
+  if (PE_parse_boot_argn("gts8-wifi-xo", &value, sizeof(value))) gXoHold = value == 1;
+  if (PE_parse_boot_argn("gts8-wifi-retry", &value, sizeof(value)) && value >= 1 && value <= 5) gRetry = value;
+  if (PE_parse_boot_argn("gts8-wifi-wlan-low", &value, sizeof(value)) && value <= 2000) gWlanLow = value;
   if (gMode >= 4) preloadFirmware();
   thread_t thread = THREAD_NULL;
   if (kernel_thread_start(wifiThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
