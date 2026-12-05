@@ -146,10 +146,43 @@ const Rail kRails[] = {
     {"pm8350 l5 (PCIe PHY 0.88 V)", "ldob5", 1, 0x4400, 880, true},  {"pm8350 l6 (PCIe PHY 1.2 V)", "ldob6", 1, 0x4500, 1200, true},
 };
 constexpr unsigned kRailCount = sizeof kRails / sizeof kRails[0];
+// What the APID map (core + 0x2000 + 4n, PPID in bits 19:8, as spmi-pmic-arb.c v7 reads it) holds: the number of non-zero entries,
+// the peripherals per SID 0-5 and the first raw words, so that a failed lookup can be told from an empty or filtered map.
+void spmiCensus() {
+  static bool done;
+  if (done) return;
+  done = true;
+  unsigned nonzero = 0, perSid[8] = {};
+  uint32_t first[6] = {};
+  unsigned firstCount = 0;
+  char line[6][160];
+  unsigned at[6] = {};
+  for (unsigned s = 0; s < 6; ++s) line[s][0] = 0;
+  for (uint32_t apid = 0; apid < 1024; ++apid) {
+    const uint32_t v = rd(spmiCore, 0x2000 + 4 * apid);
+    if (!v) continue;
+    ++nonzero;
+    if (firstCount < 6) first[firstCount++] = apid << 20 | (v & 0xfffff);
+    const unsigned sid = (v >> 16) & 0xf, periph = (v >> 8) & 0xff;
+    if (sid < 8) ++perSid[sid];
+    if (sid < 6 && at[sid] + 4 < sizeof line[0]) {
+      static const char hex[] = "0123456789abcdef";
+      line[sid][at[sid]++] = hex[periph >> 4]; line[sid][at[sid]++] = hex[periph & 15]; line[sid][at[sid]++] = ' ';
+      line[sid][at[sid]] = 0;
+    }
+  }
+  LOG("spmi: APID map %u non-zero entries; per SID 0-7: %u %u %u %u %u %u %u %u; first (apid<<20|word): %08x %08x %08x %08x %08x %08x",
+      nonzero, perSid[0], perSid[1], perSid[2], perSid[3], perSid[4], perSid[5], perSid[6], perSid[7], first[0], first[1], first[2],
+      first[3], first[4], first[5]);
+  for (unsigned s = 0; s < 6; ++s)
+    if (at[s]) LOG("spmi: SID %u peripherals: %s", s, line[s]);
+}
 // Returns bit i set for rail i that the PMIC says is off. A rail that cannot be read is not counted as off.
 unsigned readRails() {
   if (!spmiCore || !spmiObs || rd(spmiCore, 0) < 0x70000000u) { LOG("rails: SPMI arbiter not v7, rails not read"); return 0; }
-  LOG("rails: SPMI arbiter version %08x features %08x (APIDs %u)", rd(spmiCore, 0), rd(spmiCore, 4), rd(spmiCore, 4) & 0x7ff);
+  LOG("rails: SPMI arbiter version %08x features %08x (APIDs %u) features1 %08x", rd(spmiCore, 0), rd(spmiCore, 4), rd(spmiCore, 4) & 0x7ff,
+      rd(spmiCore, 8));
+  spmiCensus();
   unsigned off = 0;
   for (unsigned i = 0; i < kRailCount; ++i) {
     const Rail &r = kRails[i];
@@ -345,16 +378,17 @@ bool powerAndLink() {
     setPin(kWlanEn, 1u | 7u << 6 | 1u << 9, 0);
     IOSleep(gWlanLow ? gWlanLow : 150);
   }
-  const uint32_t xoCtl = rd(pinBase(kXo), 0);
-  setPin(kXo, (xoCtl & ~0x3cu) | 1u << 9, 1);
+  // XO request GPIO 204 as mainline's sm8450-hdk xo-clk-state: GPIO function, 16 mA, pull-down, output.
+  const uint32_t xoCtl = 1u | 7u << 6;
+  setPin(kXo, xoCtl | 1u << 9, 1);
   IODelay(200);
   setPin(kWlanEn, 3u | 7u << 6 | 1u << 9, 1);
   IOSleep(5);
-  if (!gXoHold) setPin(kXo, (xoCtl & ~0x3cu) | 1u << 9, 0);
+  if (!gXoHold) setPin(kXo, xoCtl | 1u << 9, 0);
   IOSleep(60);
-  LOG("power: WLAN_EN %u (ctl %03x) PERST# %u CLKREQ# %u (ctl %03x) WAKE# %u SW_CTRL %u BT_EN %u XO ctl %03x", pinIo(kWlanEn),
+  LOG("power: WLAN_EN %u (ctl %03x) PERST# %u CLKREQ# %u (ctl %03x) WAKE# %u SW_CTRL %u BT_EN %u XO %u (ctl %03x)", pinIo(kWlanEn),
       rd(pinBase(kWlanEn), 0) & 0x3ff, pinIo(kPerst), pinIo(kClkReq), rd(pinBase(kClkReq), 0) & 0x3ff, pinIo(kWake), pinIo(kSwCtrl),
-      pinIo(kBtEn), rd(pinBase(kXo), 0) & 0x3ff);
+      pinIo(kBtEn), pinIo(kXo), rd(pinBase(kXo), 0) & 0x3ff);
   if (!(pinIo(kWlanEn) & 2u)) { LOG("stop: WLAN_EN does not read back high (pin write dropped?)"); stage(-kWlanEnHigh); return false; }
   stage(kWlanEnHigh);
 
@@ -451,12 +485,12 @@ bool powerAndLink() {
       setPin(kPerst, 1u | 1u << 9, 0);
       setPin(kWlanEn, 1u | 7u << 6 | 1u << 9, 0);
       IOSleep(200);
-      const uint32_t xo = rd(pinBase(kXo), 0);
-      setPin(kXo, (xo & ~0x3cu) | 1u << 9, 1);
+      const uint32_t xo = 1u | 7u << 6;
+      setPin(kXo, xo | 1u << 9, 1);
       IODelay(200);
       setPin(kWlanEn, 3u | 7u << 6 | 1u << 9, 1);
       IOSleep(5);
-      if (!gXoHold) setPin(kXo, (xo & ~0x3cu) | 1u << 9, 0);
+      if (!gXoHold) setPin(kXo, xo | 1u << 9, 0);
       IOSleep(200);
       LOG("link: attempt %u: WLAN_EN cycled (%u), SW_CTRL %u CLKREQ# %u", attempt, pinIo(kWlanEn), pinIo(kSwCtrl), pinIo(kClkReq));
     }
