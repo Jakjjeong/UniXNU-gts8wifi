@@ -41,6 +41,8 @@
 
 extern "C" {
 vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+vm_offset_t phystokv(uint64_t pa);          // osfmk/arm/pmap/pmap.h: the physical aperture of managed RAM
+int pmap_valid_address(uint64_t pa);
 int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
 int armcpu_spi_mask(uint32_t, bool) __attribute__((weak_import));
 extern kmod_info_t g_kernel_kmod_info;
@@ -828,26 +830,21 @@ bool publishHost() {
     if (!done && nub) OSSafeReleaseNULL(nub);
     return done;
 }
-// A cached mapping of the 16 KiB page holding pa (this kernel's page size: v86 mapped 4 KiB at a 4 KiB-aligned address and read the
-// wrong bytes when pa's 4 KiB block was not the first of its 16 KiB page). Released by the caller.
-IOMemoryMap *mapPhys(uint64_t pa, uintptr_t *va) {
-    if (pa < 0x80000000ull) return nullptr;
-    IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress((IOPhysicalAddress)(pa & ~0x3fffull), 0x4000, kIODirectionInOut);
-    IOMemoryMap *map = md ? md->map() : nullptr;
-    OSSafeReleaseNULL(md);
-    if (map) *va = map->getVirtualAddress() + (pa & 0x3fff);
-    return map;
+// DRAM through the kernel's physical aperture (phystokv), only for addresses pmap manages (pmap_valid_address). v89 panicked in
+// pmap_assert_free: the shim kept IOMemoryMaps of DRAM pages, and when the VM freed such a page our mapping was still there. No
+// mapping of DRAM is ever created now.
+uintptr_t physVa(uint64_t pa) {
+    if (pa < 0x80000000ull || !pmap_valid_address(pa)) return 0;
+    return uintptr_t(phystokv(pa));
 }
-// Reads len bytes of DRAM at pa through a cached mapping after a clean+invalidate of each line (what the controller wrote).
+// Reads len bytes of DRAM at pa after a clean+invalidate of each line (what the controller wrote; nothing the CPU wrote is lost).
 bool readPhys(uint64_t pa, void *out, unsigned len) {
     if (!len || ((pa & 0x3fff) + len) > 0x4000) return false;
-    uintptr_t va = 0;
-    IOMemoryMap *map = mapPhys(pa, &va);
-    if (!map) return false;
+    const uintptr_t va = physVa(pa);
+    if (!va || physVa(pa + len - 1) != va + len - 1) return false;
     for (uintptr_t a = va & ~63ul; a < va + len; a += 64) __asm__ volatile("dc civac, %0" :: "r"(a) : "memory");
     __asm__ volatile("dsb sy" ::: "memory");
     memcpy(out, reinterpret_cast<const void *>(va), len);
-    map->release();
     return true;
 }
 // Event TRBs of interrupter 0 up to its ERDP, read from memory (cache lines invalidated first): each one printed once, at most the 8
@@ -922,21 +919,16 @@ void hostStats() {
             uint32_t before[4] = {}, after[4] = {};
             bool probed = false;
             const uint64_t pa = erdp & ~0xfull;
-            if (pa >= 0x80000000ull) {
-                uintptr_t va = 0;
-                IOMemoryMap *map = mapPhys(pa, &va);
-                if (map) {
-                    volatile uint32_t *trb = reinterpret_cast<volatile uint32_t *>(va);
-                    for (unsigned i = 0; i < 4; ++i) before[i] = trb[i];
-                    __asm__ volatile("dc civac, %0\n dsb sy" :: "r"(trb) : "memory");
-                    for (unsigned i = 0; i < 4; ++i) after[i] = trb[i];
-                    probed = true;
-                    if (memcmp(before, after, sizeof before)) {
-                        gts8_usb_stats[48] = gts8_usb_stats[48] + 1;
-                        LOG("xhci: event TRB at %llx stale in the cache: %08x %08x %08x %08x -> %08x %08x %08x %08x", pa, before[0], before[1],
-                            before[2], before[3], after[0], after[1], after[2], after[3]);
-                    }
-                    map->release();
+            if (const uintptr_t va = physVa(pa)) {
+                volatile uint32_t *trb = reinterpret_cast<volatile uint32_t *>(va);
+                for (unsigned i = 0; i < 4; ++i) before[i] = trb[i];
+                __asm__ volatile("dc civac, %0\n dsb sy" :: "r"(trb) : "memory");
+                for (unsigned i = 0; i < 4; ++i) after[i] = trb[i];
+                probed = true;
+                if (memcmp(before, after, sizeof before)) {
+                    gts8_usb_stats[48] = gts8_usb_stats[48] + 1;
+                    LOG("xhci: event TRB at %llx stale in the cache: %08x %08x %08x %08x -> %08x %08x %08x %08x", pa, before[0], before[1],
+                        before[2], before[3], after[0], after[1], after[2], after[3]);
                 }
             }
             if (iman != lastIman || uint32_t(erdp) != lastErdp || cmd != lastCmd || sts != lastSts) {
@@ -982,21 +974,7 @@ void hostStats() {
 // TRBs are cleaned (OUT) or cleaned and invalidated (IN, so that the CPU later reads what the controller wrote), and the endpoint's
 // doorbell is rung again so that the controller fetches the TRBs it may have read stale (ringing with nothing new is harmless).
 // The output contexts are only read (the controller writes them; their lines are invalidated first).
-struct ShimMap {uint64_t page; IOMemoryMap *map; uintptr_t va;};
-ShimMap gShimMaps[24];
-uintptr_t shimVa(uint64_t pa) {
-    const uint64_t page = pa & ~0x3fffull;
-    if (pa < 0x80000000ull) return 0;
-    for (ShimMap &m : gShimMaps) if (m.map && m.page == page) return m.va + (pa & 0x3fff);
-    ShimMap *slot = nullptr;
-    for (ShimMap &m : gShimMaps) if (!m.map) {slot = &m; break;}
-    if (!slot) {slot = &gShimMaps[0]; slot->map->release(); slot->map = nullptr;}   // full: drop the first
-    uintptr_t va = 0;
-    IOMemoryMap *map = mapPhys(page, &va);
-    if (!map) return 0;
-    slot->page = page; slot->map = map; slot->va = va;
-    return va + (pa & 0x3fff);
-}
+uintptr_t shimVa(uint64_t pa) {return physVa(pa);}
 void cacheOp(uintptr_t va, uint64_t len, bool invalidate) {
     for (uintptr_t a = va & ~63ul; a < va + len; a += 64) {
         if (invalidate) __asm__ volatile("dc civac, %0" :: "r"(a) : "memory");
