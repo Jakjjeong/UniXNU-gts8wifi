@@ -1134,7 +1134,8 @@ constexpr uint32_t kPortRO = 1u << 0 | 1u << 3 | 0xfu << 10 | 1u << 30, kPortRWS
 uint64_t msNow() {uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns / 1000000;}
 void portWrite(vm_offset_t reg, uint32_t pls) {
     const uint32_t v = rd(reg, 0);
-    wr(reg, 0, ((v & kPortRO) | (v & kPortRWS) | 1u << 16) & ~(0xfu << 5) | (pls & 15u) << 5);   // LWS with the new PLS; no RW1C bit set
+    const uint32_t keep = ((v & kPortRO) | (v & kPortRWS) | (1u << 16)) & ~(0xfu << 5);
+    wr(reg, 0, keep | ((pls & 15u) << 5));   // LWS with the new PLS; no RW1C bit set
 }
 void portThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "gts8-usb-port");
