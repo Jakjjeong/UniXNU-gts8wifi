@@ -58,8 +58,8 @@ void gts8_usb_static_init(void) __asm__("__GLOBAL__sub_I_Gts8UsbHost.cpp");
 // [36] CC_STATUS1 | USBC_STATUS2 (SYSMsg) << 8 | PD_STATUS1 << 16, [37] the port firmware's CCCTRL1 | CCCTRL2 << 8 | CCCTRL3 << 16 |
 // CTRLREG3 << 24 (opcode reads, 0xff unknown), [38] CC configuration writes (DRP and detection on, force-error and lock-error off),
 // [39] UIC_INT | CC_INT << 8 | PD_INT << 16 | VDM_INT << 24 last seen non-zero (read clears them), [40] UIC_FW_REV | HW_REV << 8,
-// [41] AttachSrcErr interrupts seen, [42] firmware auto VBUS (3 switched off at start, 4 write failed), [43] cc_SOURCE reads.
-volatile uint32_t gts8_usb_stats[44];
+// [44] seconds the boost has been on, [41] AttachSrcErr interrupts seen, [42] firmware auto VBUS (3 switched off at start, 4 write failed), [43] cc_SOURCE reads.
+volatile uint32_t gts8_usb_stats[45];
 }
 
 namespace {
@@ -495,8 +495,9 @@ void ccConfigure(const char *why) {
 }
 
 // ---- VBUS: the MAX77705's boost when the port firmware sees a sink ----
-bool gVbusOn;
+bool gVbusOn, gLinkSeen;
 unsigned gDetached, gWdtTicks;
+uint64_t gBoostTicks;   // 500 ms polls with the boost on
 bool chargerUnlock() {
     const int c6 = regRead(kCharger, 0xbd);
     if (c6 < 0) return false;
@@ -521,6 +522,8 @@ void boost(bool on) {
         regWrite(kCharger, 0xb7, uint8_t(c0 & ~0x0a));
     }
     gVbusOn = on;
+    gBoostTicks = 0; gLinkSeen = false; gDetached = 0;
+    if (!on) gts8_usb_stats[44] = 0;
     gts8_usb_stats[22] = on;
     const int after = regRead(kCharger, 0xb7);
     LOG("vbus: boost %s: CNFG_00 %02x -> %02x, CNFG_02 %02x", on ? "ON" : "off", c0, after, c2);
@@ -610,19 +613,26 @@ void vbusPoll() {
         boost(true);
         gDetached = 0;
     } else if (gVbusOn) {
+        // v79: with our VBUS up the firmware reports nothing on CC (CC_STATUS0 00) although the hub is there; it shows the pin again
+        // only when VBUS is off. So CC cannot say "gone" while the boost runs. What decides instead is the USB link: the xHCI ports'
+        // connect status (PORTSC CCS, read every second by hostStats). Off when the link that was up drops for 2 s, or when no link
+        // comes within 30 s of the boost (then the hub's Rd, seen with VBUS off, turns it on again: one retry every ~30 s).
+        // Off at once on cc_SINK (a source partner), and never on if CHGIN was valid before the boost (the guard at turn-on).
+        const bool link = (gts8_usb_stats[11] & 1u) || (gts8_usb_stats[12] & 1u);
+        const uint64_t onFor = gBoostTicks;
         if (ccstat == 1) {
-            // A source partner (Rp): never drive against it.
             LOG("vbus: cc_SINK with the boost on (CC_STATUS0 %02x): boost off", cc);
             boost(false);
-        } else if (ccstat == 2 || pin) {
-            // Attached as source, or the hub's Rd still on a CC pin while the firmware retries the attach: keep VBUS.
+        } else if (link) {
+            gLinkSeen = true;
             gDetached = 0;
-        } else if (++gDetached >= 6) {
-            // 3 s with no CC pin attached: the sink is gone.
-            LOG("vbus: sink gone (CC_STATUS0 %02x, source seen %u): boost off", cc, gSourceSeen);
+        } else if (gLinkSeen) {
+            if (++gDetached >= 4) {LOG("vbus: USB link gone for 2 s (PORTSC %08x/%08x): boost off", gts8_usb_stats[11], gts8_usb_stats[12]); boost(false);}
+        } else if (onFor >= 60) {
+            LOG("vbus: no USB link in 30 s of VBUS (PORTSC %08x/%08x, CC_STATUS0 %02x): boost off", gts8_usb_stats[11], gts8_usb_stats[12], cc);
             boost(false);
-            gSourceSeen = false;
         }
+        if (gVbusOn) {gBoostTicks = gBoostTicks + 1; gts8_usb_stats[44] = uint32_t(gBoostTicks / 2);}
     }
     // While the boost runs: the charger's watchdog fed every 10 s if it is on (CNFG_00 bit 4), or it restores its defaults.
     if (gVbusOn && (c0 & 0x10) && ++gWdtTicks >= 20) {
@@ -745,7 +755,11 @@ void hostStats() {
     const uint32_t cap = rd(xhciRegs, 0);
     const vm_offset_t op = xhciRegs + (cap & 0xffu);
     gts8_usb_stats[9] = rd(op, 0); gts8_usb_stats[10] = rd(op, 4);
-    gts8_usb_stats[11] = rd(op, 0x400); gts8_usb_stats[12] = rd(op, 0x410);
+    const uint32_t p1 = rd(op, 0x400), p2 = rd(op, 0x410);
+    if (p1 != gts8_usb_stats[11] || p2 != gts8_usb_stats[12])
+        LOG("xhci: PORTSC %08x/%08x -> %08x/%08x (CCS %u/%u, speed %u, PLS %u), USBSTS %08x", gts8_usb_stats[11], gts8_usb_stats[12], p1, p2,
+            p1 & 1u, p2 & 1u, (p1 >> 10) & 15u, (p1 >> 5) & 15u, rd(op, 4));
+    gts8_usb_stats[11] = p1; gts8_usb_stats[12] = p2;
     gts8_usb_stats[28] = rd(xhciRegs, 4);
     if (gSmmuBank != 0xffffffffu) gts8_usb_stats[31] = rd(smmu, (gSmmuPages + gSmmuBank) * 4096u + 0x58);
     if (gHost) gts8_usb_stats[15] = (uint32_t)gHost->getPowerState();
