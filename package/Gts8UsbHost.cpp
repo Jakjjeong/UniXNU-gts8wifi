@@ -388,7 +388,7 @@ int i2cInit() {
     const uint32_t fw = rd(qse, 0x68);
     if (((fw >> 8) & 0xff) != 3) {LOG("i2c: SE5 firmware %08x is not I2C", fw); return -3;}
     IOBufferMemoryDescriptor *mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
-        kIODirectionInOut | kIOMemoryPhysicallyContiguous, 4096, 0xfffffff000ULL);
+        (IOOptionBits)kIODirectionInOut | (IOOptionBits)kIOMemoryPhysicallyContiguous, 4096, 0xfffffff000ULL);
     if (!mem || mem->prepare() != kIOReturnSuccess) return -4;
     dmaVirt = static_cast<uint8_t *>(mem->getBytesNoCopy());
     dmaPhys = mem->getPhysicalSegment(0, nullptr);
