@@ -550,6 +550,70 @@ extern char native_touch_stage_name[32] __attribute__((weak_import));
 extern volatile uint32_t native_hid_stage __attribute__((weak_import));
 extern volatile uint32_t native_hid_touch_status __attribute__((weak_import));
 }
+extern "C" int sync(proc_t, void *, int32_t *) __attribute__((weak_import));
+extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+namespace {
+// twrp-after=<seconds> / twrp-app=<process name>: restart into recovery (TWRP) that long after boot, or as soon as a process of
+// that name runs (open the app to go to TWRP). Filesystems are synced and the log written first; then restart reason 1
+// ("recovery", qcom-reboot-reason: PMK8350 SDAM 0x7100 + 0x48 bits 7:1) through the SPMI arbiter v7 write channel EE 0 owns for
+// SID 0 peripheral 0x71, and PSCI SYSTEM_RESET (the iPadOS panic-twrp path, Gts8TouchProbe.cpp + xnu-panic-screen.c).
+uint32_t twrpRd(vm_offset_t b, uint32_t o) { return *(volatile uint32_t *)(b + o); }
+void twrpWr(vm_offset_t b, uint32_t o, uint32_t v) { *(volatile uint32_t *)(b + o) = v; __asm__ volatile("dsb sy" ::: "memory"); }
+vm_offset_t twrpChannel()
+{
+    vm_offset_t core = ml_io_map(0x0c400000, 0x3000), cnfg = ml_io_map(0x0c42d000, 0x4000);
+    if (!core || !cnfg || twrpRd(core, 0) < 0x70000000u) return 0;
+    const uint32_t count = twrpRd(core, 4) & 0x7ff;
+    for (uint32_t apid = 0; apid < count && 0x2000 + 4 * apid < 0x3000; ++apid) {
+        if (((twrpRd(core, 0x2000 + 4 * apid) >> 8) & 0xfff) == 0x071 && (twrpRd(cnfg, 4 * apid) & 7) == 0)
+            return ml_io_map(0x0c500000 + 0x1000ull * apid, 0x1000);
+    }
+    return 0;
+}
+bool twrpAppRunning(const char *name)
+{
+    char buf[64];
+    for (int pid = 2; pid < 3000; ++pid) {
+        proc_t p = proc_find(pid);
+        if (!p) continue;
+        proc_name(pid, buf, sizeof(buf));
+        proc_rele(p);
+        if (strncmp(buf, name, sizeof(buf)) == 0) return true;
+    }
+    return false;
+}
+// Called every 2 s by the log thread, after the log write. Returns only if it is not time yet.
+void twrpCheck()
+{
+    static unsigned after = 0; static char app[32]; static bool parsed = false; static vm_offset_t ch = 0;
+    if (!parsed) {
+        parsed = true;
+        PE_parse_boot_argn("twrp-after", &after, sizeof(after));
+        if (!PE_parse_boot_argn("twrp-app", app, sizeof(app))) app[0] = 0;
+        if (after || app[0]) ch = twrpChannel();
+        printf("gts8-twrp: after=%u app=%s channel=%s\n", after, app[0] ? app : "-", ch ? "found" : "MISSING");
+    }
+    static int countdown = -1;
+    if (!ch) return;
+    if (countdown < 0) {
+        uint64_t now = 0; absolutetime_to_nanoseconds(mach_absolute_time(), &now);
+        const bool timeUp = after && now / 1000000000ull >= after;
+        if (!timeUp && !(app[0] && twrpAppRunning(app))) return;
+        printf("gts8-twrp: restarting into recovery (%s)\n", timeUp ? "timer" : app);
+        if (sync) { int32_t r = 0; sync(nullptr, nullptr, &r); }
+        countdown = 2;   // two more log rounds (4 s) reach userdata first
+        return;
+    }
+    if (countdown-- > 0) return;
+    if (sync) { int32_t r = 0; sync(nullptr, nullptr, &r); }
+    IOSleep(1000);
+    twrpWr(ch, 0x10, 0x02);    // WDATA0: reason 1 << 1
+    twrpWr(ch, 0x00, 0x480);   // EXT_WRITEL, offset 0x48, one byte
+    for (unsigned i = 0; i < 1000 && !(twrpRd(ch, 0x08) & 1u); ++i) IODelay(1);
+    register uint64_t x0 __asm__("x0") = 0x84000009;   // PSCI SYSTEM_RESET
+    __asm__ volatile("smc #0" : "+r"(x0) :: "memory");
+}
+}
 namespace {
 struct Gts8MsgBuf { int magic, size, bufx, bufr; char *bufc; };
 void gts8LogThread(void *, wait_result_t)
@@ -607,6 +671,7 @@ void gts8LogThread(void *, wait_result_t)
             native_ufs_log_sync();
             if (&boot_log_rounds) boot_log_rounds = boot_log_rounds + 1;
         }
+        twrpCheck();
         if (gts8_log_sequence % 5 == 0) {
             // Every 10 s: what the window server asked of the display.
             printf("gts8-fb: stage=%u pm=%u/%d client=%u type=%u pid=%d swap valid=%u res=%u why=%u ok=%u rej=%u rejwhy=%u "
