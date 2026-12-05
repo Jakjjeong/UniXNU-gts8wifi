@@ -58,7 +58,7 @@ void gts8_usb_static_init(void) __asm__("__GLOBAL__sub_I_Gts8UsbHost.cpp");
 // [36] CC_STATUS1 | USBC_STATUS2 (SYSMsg) << 8 | PD_STATUS1 << 16, [37] the port firmware's CCCTRL1 | CCCTRL2 << 8 | CCCTRL3 << 16 |
 // CTRLREG3 << 24 (opcode reads, 0xff unknown), [38] CC configuration writes (DRP and detection on, force-error and lock-error off),
 // [39] UIC_INT | CC_INT << 8 | PD_INT << 16 | VDM_INT << 24 last seen non-zero (read clears them), [40] UIC_FW_REV | HW_REV << 8,
-// [41] AttachSrcErr interrupts seen, [42] firmware auto VBUS (1 asked on), [43] cc_SOURCE caught by the 20 ms watch.
+// [41] AttachSrcErr interrupts seen, [42] firmware auto VBUS (3 switched off at start, 4 write failed), [43] cc_SOURCE reads.
 volatile uint32_t gts8_usb_stats[44];
 }
 
@@ -525,16 +525,39 @@ void boost(bool on) {
     const int after = regRead(kCharger, 0xb7);
     LOG("vbus: boost %s: CNFG_00 %02x -> %02x, CNFG_02 %02x", on ? "ON" : "off", c0, after, c2);
 }
-// Every 20 ms: CC_STATUS0 alone. cc_SOURCE lasts only until the firmware's VBUS timeout (Type-C tVBUSON is 275 ms), so the 500 ms
-// poll missed it (v74: CCStat changes and AttachSrcErr interrupts, CCStat 2 never read). The same CHGIN guard as vbusPoll.
+// Every 20 ms: UIC/CC/PD/VDM_INT, USBC_STATUS1/2, BC_STATUS and CC_STATUS0 in one read (0x02..0x0a). The interrupt bits are kept
+// for vbusPoll's log (the read clears them).
+//
+// v74/v76 (ORICO hub): the firmware sees the hub's Rd, goes to Attached.SRC and reports CC_INT AttachSrcErrI (0x20) without CCStat ever
+// reading 2, even at 20 ms: it wants VBUS at vSafe5V before it reports the attach, where Samsung's AP has the boost running already.
+// With the firmware's auto VBUS (opcode 0x54 = 2) it closed its CHGIN switch onto the un-boosted BYP node: VBUS at battery level
+// (USBC_STATUS1 VBADC 1 = 3.8-4.5 V, BYP_DTLS 1, CC_INT VSAFE0VI), the attach failed again and the hub blinked.
+// So an AttachSrcErr is taken as "a sink is on the cable": the boost (OTG at 900 mA, CNFG_00 | 0x0A) goes on at once, as for
+// cc_SOURCE. AttachSrcErr comes only from a sink (Rd); a source (Rp, a charger) gives cc_SINK. Never while VBUS is already above
+// 4.5 V (VBADC >= 2) or CHGIN is valid, never with CCStat = SINK.
+uint8_t gPendingInts[4];
+bool gSourceSeen;
 void sourceWatch() {
-    if (gVbusOn) return;
-    const int cc = regRead(kUsbc, 0x0a);
-    if (cc < 0 || (cc & 7) != 2) return;
+    uint8_t reg = 0x02, b[9] = {};
+    if (!i2cXfer(kUsbc, &reg, 1, b, 9)) return;
+    for (unsigned i = 0; i < 4; ++i) gPendingInts[i] |= b[i];
+    const uint8_t st1 = b[4], cc = b[8];
+    const unsigned vbadc = st1 >> 4, ccstat = cc & 7;
+    const bool srcErr = b[1] & 0x20;
+    if (srcErr) {
+        gts8_usb_stats[41] = gts8_usb_stats[41] + 1;
+        LOG("cc: AttachSrcErr (%u): CC_STATUS0 %02x USBC_STATUS1 %02x BC %02x CC_INT %02x, boost %s", gts8_usb_stats[41], cc, st1, b[6],
+            b[1], gVbusOn ? "on" : "off");
+    }
+    if (ccstat == 2) {gts8_usb_stats[43] = gts8_usb_stats[43] + 1; gSourceSeen = true;}
+    if (gVbusOn || (ccstat != 2 && !srcErr)) return;
     const int d0 = regRead(kCharger, 0xb3);
-    gts8_usb_stats[43] = gts8_usb_stats[43] + 1;
-    if (d0 < 0 || ((d0 >> 5) & 3) == 3) {gts8_usb_stats[32] = gts8_usb_stats[32] + 1; LOG("vbus: cc_SOURCE (%02x) but CHGIN %02x: no boost", cc, d0 & 0xff); return;}
-    LOG("vbus: cc_SOURCE caught (CC_STATUS0 %02x, DETAILS_00 %02x)", cc, d0);
+    if (ccstat == 1 || vbadc >= 2 || d0 < 0 || ((d0 >> 5) & 3) == 3) {
+        gts8_usb_stats[32] = gts8_usb_stats[32] + 1;
+        LOG("vbus: %s but CCStat %u VBADC %u DETAILS_00 %02x: no boost", srcErr ? "AttachSrcErr" : "cc_SOURCE", ccstat, vbadc, d0 & 0xff);
+        return;
+    }
+    LOG("vbus: %s (CC_STATUS0 %02x, VBADC %u, DETAILS_00 %02x): boost on", srcErr ? "AttachSrcErr" : "cc_SOURCE", cc, vbadc, d0);
     boost(true);
     gDetached = 0;
 }
@@ -546,23 +569,11 @@ void vbusPoll() {
         // registers (cleared by the read; nothing else reads them), CHGIN.
         uint8_t reg = 0x02, ints[4] = {}, st[12] = {};
         const bool gotInts = i2cXfer(kUsbc, &reg, 1, ints, 4);
+        for (unsigned i = 0; i < 4; ++i) {ints[i] |= gPendingInts[i]; gPendingInts[i] = 0;}
         reg = 0x06;
         const bool gotSt = i2cXfer(kUsbc, &reg, 1, st, 8);   // 0x06..0x0d
         const uint32_t intWord = uint32_t(ints[0]) | uint32_t(ints[1]) << 8 | uint32_t(ints[2]) << 16 | uint32_t(ints[3]) << 24;
         if (gotInts && intWord) gts8_usb_stats[39] = intWord;
-        if (gotInts && (ints[1] & 0x20)) {
-            // CC_INT AttachSrcErrI: the firmware went to Attached.SRC and gave up (no VBUS in time). Nothing in Samsung's driver
-            // handles it: there the AP turns the boost on within milliseconds of the cc_SOURCE interrupt. The 20 ms watch below does
-            // that; if errors keep coming without one catch, the firmware's own VBUS control is switched on (max77705_usbc_enable_
-            // auto_vbus: OPCODE_SAMSUNG_FACTORY_TEST 0x54, 0x02), which Samsung's vbus_turn_on_ctrl leaves the boost to.
-            gts8_usb_stats[41] = gts8_usb_stats[41] + 1;
-            LOG("cc: AttachSrcErr (%u), cc_SOURCE caught %u", gts8_usb_stats[41], gts8_usb_stats[43]);
-            if (gts8_usb_stats[41] >= 3 && !gts8_usb_stats[43] && !gts8_usb_stats[42]) {
-                const bool ok = opcodeWrite(0x54, 0x02);
-                gts8_usb_stats[42] = ok ? 1 : 2;
-                LOG("cc: firmware auto VBUS %s", ok ? "asked on" : "write failed");
-            }
-        }
         if (gotSt) gts8_usb_stats[36] = uint32_t(st[5]) | uint32_t(st[1]) << 8 | uint32_t(st[7]) << 16;
         static uint8_t last[8];
         static int lastD0 = -2;
@@ -591,20 +602,27 @@ void vbusPoll() {
             ccConfigure("periodic");
     }
     if (cc < 0 || c0 < 0 || d0 < 0) return;
-    const bool sink = (cc & 7) == 2;   // cc_SOURCE: this port sources, a sink (Rd) is on the cable
-    if (sink && !gVbusOn) {
-        if (((d0 >> 5) & 3) == 3) {
-            // CHGIN already valid: something else powers VBUS. Never drive against it.
-            gts8_usb_stats[32] = gts8_usb_stats[32] + 1;
-            return;
-        }
+    const unsigned ccstat = cc & 7, pin = (cc >> 6) & 3;
+    if (ccstat == 2 && !gVbusOn) {
+        // cc_SOURCE missed by the watch (or refused there): the same guard.
+        if (((d0 >> 5) & 3) == 3) {gts8_usb_stats[32] = gts8_usb_stats[32] + 1; return;}
         LOG("vbus: sink attached (CC_STATUS0 %02x, BC %02x)", cc, bc);
         boost(true);
         gDetached = 0;
-    } else if (!sink && gVbusOn) {
-        if (++gDetached >= 2) {LOG("vbus: sink gone (CC_STATUS0 %02x)", cc); boost(false);}
-    } else {
-        gDetached = 0;
+    } else if (gVbusOn) {
+        if (ccstat == 1) {
+            // A source partner (Rp): never drive against it.
+            LOG("vbus: cc_SINK with the boost on (CC_STATUS0 %02x): boost off", cc);
+            boost(false);
+        } else if (ccstat == 2 || pin) {
+            // Attached as source, or the hub's Rd still on a CC pin while the firmware retries the attach: keep VBUS.
+            gDetached = 0;
+        } else if (++gDetached >= 6) {
+            // 3 s with no CC pin attached: the sink is gone.
+            LOG("vbus: sink gone (CC_STATUS0 %02x, source seen %u): boost off", cc, gSourceSeen);
+            boost(false);
+            gSourceSeen = false;
+        }
     }
     // While the boost runs: the charger's watchdog fed every 10 s if it is on (CNFG_00 bit 4), or it restores its defaults.
     if (gVbusOn && (c0 & 0x10) && ++gWdtTicks >= 20) {
@@ -788,7 +806,16 @@ void usbThread(void *, wait_result_t) {
     tlmm = ml_io_map(kTlmm, 0x300000); gcc = ml_io_map(kGcc, 0x1f0000); smmu = ml_io_map(kSmmu, 0xd0000);
     const int i2c = gcc && tlmm && smmu ? i2cInit() : -1;
     gts8_usb_stats[16] = uint32_t(i2c);
-    if (i2c == 1) {vbusPoll(); ccConfigure("start"); vbusPoll();}
+    if (i2c == 1) {
+        vbusPoll();
+        // The firmware's own VBUS control off (max77705_usbc_disable_auto_vbus, Samsung's probe default): v76 turned it on, and the
+        // firmware keeps it across an AP restart. It switches VBUS without the boost (battery level on VBUS).
+        const bool off = opcodeWrite(0x54, 0x00);
+        gts8_usb_stats[42] = off ? 3 : 4;
+        LOG("cc: firmware auto VBUS %s", off ? "off" : "off: write failed");
+        ccConfigure("start");
+        vbusPoll();
+    }
     if (bringUp()) {
         // AppleUSBXHCI has no personality that matches here: its load runs its constructors and IOUSBHostFamily's.
         const OSReturn loaded = OSKextLoadKextWithIdentifier("com.apple.driver.usb.AppleUSBXHCI");
