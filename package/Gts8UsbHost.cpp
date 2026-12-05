@@ -59,8 +59,8 @@ void gts8_usb_static_init(void) __asm__("__GLOBAL__sub_I_Gts8UsbHost.cpp");
 // CTRLREG3 << 24 (opcode reads, 0xff unknown), [38] CC configuration writes (DRP and detection on, force-error and lock-error off),
 // [39] UIC_INT | CC_INT << 8 | PD_INT << 16 | VDM_INT << 24 last seen non-zero (read clears them), [40] UIC_FW_REV | HW_REV << 8,
 // [44] seconds the boost has been on, [45] VBADC | DETAILS_02 << 8 | OTG_ILIM code << 16 with the boost on, [46] IMAN,
-// [47] ERDP low (bit 3 EHB), [48] event ring stale reads (cached TRB differed from memory), [49] GSBUSCFG0, [41] AttachSrcErr interrupts seen, [42] firmware auto VBUS (3 switched off at start, 4 write failed), [43] cc_SOURCE reads.
-volatile uint32_t gts8_usb_stats[50];
+// [47] ERDP low (bit 3 EHB), [50] coherence shim ring changes cleaned, [51] doorbells rung by it, [52] data buffers cleaned, [53] rings tracked, [48] event ring stale reads (cached TRB differed from memory), [49] GSBUSCFG0, [41] AttachSrcErr interrupts seen, [42] firmware auto VBUS (3 switched off at start, 4 write failed), [43] cc_SOURCE reads.
+volatile uint32_t gts8_usb_stats[54];
 }
 
 namespace {
@@ -973,6 +973,127 @@ void hostStats() {
     gts8_usb_stats[13] = count;
     OSSafeReleaseNULL(devices); OSSafeReleaseNULL(match);
 }
+// ---- Coherence shim (gts8-usb-shim, default 1) ----
+// v87/v88: Enable Slot and Address Device complete, but the first EP0 transfer never runs: the controller stops at a TRB it reads as
+// empty (cycle bit not matching) and Apple ends it (code 27). AppleUSBXHCI does no cache maintenance (Apple's fabric is coherent).
+// Here, every millisecond while a port has a device: each enabled endpoint's transfer ring page (found from the output device
+// contexts: DCBAAP -> DCBAA[slot] -> endpoint context TR Dequeue Pointer) is compared with the copy taken last time in the CPU's
+// view; changed TRBs are cleaned to memory (DC CVAC, never invalidate: nothing Apple wrote is lost), the data buffers of new transfer
+// TRBs are cleaned (OUT) or cleaned and invalidated (IN, so that the CPU later reads what the controller wrote), and the endpoint's
+// doorbell is rung again so that the controller fetches the TRBs it may have read stale (ringing with nothing new is harmless).
+// The output contexts are only read (the controller writes them; their lines are invalidated first).
+struct ShimMap {uint64_t page; IOMemoryMap *map; uintptr_t va;};
+ShimMap gShimMaps[24];
+uintptr_t shimVa(uint64_t pa) {
+    const uint64_t page = pa & ~0x3fffull;
+    if (pa < 0x80000000ull) return 0;
+    for (ShimMap &m : gShimMaps) if (m.map && m.page == page) return m.va + (pa & 0x3fff);
+    ShimMap *slot = nullptr;
+    for (ShimMap &m : gShimMaps) if (!m.map) {slot = &m; break;}
+    if (!slot) {slot = &gShimMaps[0]; slot->map->release(); slot->map = nullptr;}   // full: drop the first
+    uintptr_t va = 0;
+    IOMemoryMap *map = mapPhys(page, &va);
+    if (!map) return 0;
+    slot->page = page; slot->map = map; slot->va = va;
+    return va + (pa & 0x3fff);
+}
+void cacheOp(uintptr_t va, uint64_t len, bool invalidate) {
+    for (uintptr_t a = va & ~63ul; a < va + len; a += 64) {
+        if (invalidate) __asm__ volatile("dc civac, %0" :: "r"(a) : "memory");
+        else __asm__ volatile("dc cvac, %0" :: "r"(a) : "memory");
+    }
+}
+// A physical range in 16 KiB pieces.
+void cachePhys(uint64_t pa, uint64_t len, bool invalidate) {
+    while (len) {
+        const uint64_t n = 0x4000 - (pa & 0x3fff) < len ? 0x4000 - (pa & 0x3fff) : len;
+        const uintptr_t va = shimVa(pa);
+        if (va) cacheOp(va, n, invalidate);
+        pa += n; len -= n;
+    }
+}
+struct ShimRing {uint32_t slot, dci; uint64_t page; uint8_t *copy;};
+ShimRing gRings[16];
+unsigned gShimLogs;
+void shimRing(ShimRing &r, unsigned epType, bool running) {
+    const uintptr_t va = shimVa(r.page);
+    if (!va) return;
+    const uint8_t *now = reinterpret_cast<const uint8_t *>(va);
+    bool changed = false;
+    for (unsigned off = 0; off < 0x4000; off += 16) {
+        if (!memcmp(now + off, r.copy + off, 16)) continue;
+        changed = true;
+        memcpy(r.copy + off, now + off, 16);
+        uint32_t t[4];
+        memcpy(t, now + off, 16);
+        const unsigned type = (t[3] >> 10) & 63u;
+        // Normal, Data stage, Isoch: the buffer (not immediate data, IDT bit 6). Direction: a Data stage's DIR (bit 16), else the endpoint type.
+        if ((type == 1 || type == 3 || type == 5) && !(t[3] & (1u << 6))) {
+            const uint64_t buf = t[0] | uint64_t(t[1]) << 32;
+            const uint32_t len = t[2] & 0x1ffffu;
+            const bool in = type == 3 ? (t[3] >> 16) & 1u : epType >= 5;
+            if (buf && len) {cachePhys(buf, len, in); gts8_usb_stats[52] = gts8_usb_stats[52] + 1;}
+        }
+        cacheOp(va + off, 16, false);
+        if (gShimLogs < 40) {
+            ++gShimLogs;
+            LOG("shim: slot %u dci %u TRB @%llx: %08x %08x %08x %08x (type %u, C %u)", r.slot, r.dci, r.page + off, t[0], t[1], t[2], t[3], type, t[3] & 1u);
+        }
+    }
+    if (!changed) return;
+    __asm__ volatile("dsb sy" ::: "memory");
+    gts8_usb_stats[50] = gts8_usb_stats[50] + 1;
+    const uint32_t dboff = rd(xhciRegs, 0x14) & ~3u;
+    // Only a running endpoint: a stopped or halted one is Apple's to restart (its stop / Set TR Dequeue sequence must not be crossed).
+    if (running && dboff && dboff + 4 * 64 <= 0x8000) {wr(xhciRegs, dboff + 4 * r.slot, r.dci); gts8_usb_stats[51] = gts8_usb_stats[51] + 1;}
+}
+void shimTrack(uint32_t slot, uint32_t dci, uint64_t page) {
+    for (ShimRing &r : gRings) if (r.copy && r.slot == slot && r.dci == dci && r.page == page) return;
+    ShimRing *use = nullptr;
+    for (ShimRing &r : gRings) if (!r.copy || (r.slot == slot && r.dci == dci)) {use = &r; break;}
+    if (!use) return;
+    if (!use->copy) use->copy = static_cast<uint8_t *>(IOMallocZero(0x4000));
+    if (!use->copy) return;
+    bzero(use->copy, 0x4000);   // everything non-zero in the page counts as new the first time
+    use->slot = slot; use->dci = dci; use->page = page;
+    unsigned n = 0;
+    for (ShimRing &r : gRings) n += r.copy && r.page;
+    gts8_usb_stats[53] = n;
+    if (gShimLogs < 40) {++gShimLogs; LOG("shim: tracking slot %u dci %u ring page %llx", slot, dci, page);}
+}
+void shimPass() {
+    const uint32_t cap = rd(xhciRegs, 0);
+    const vm_offset_t op = xhciRegs + (cap & 0xffu);
+    const uint64_t dcbaap = (rd(op, 0x30) | uint64_t(rd(op, 0x34)) << 32) & ~0x3full;
+    if (!dcbaap) return;
+    const unsigned ctx = (rd(xhciRegs, 0x10) & (1u << 2)) ? 64 : 32;
+    const uintptr_t dva = shimVa(dcbaap);
+    if (!dva) return;
+    cacheOp(dva, 8 * 9, true);   // CPU-written: clean and invalidate keeps it
+    for (uint32_t slot = 1; slot <= 8; ++slot) {
+        const uint64_t devctx = *reinterpret_cast<volatile uint64_t *>(dva + 8 * slot) & ~0x3full;
+        if (!devctx) continue;
+        const uintptr_t cva = shimVa(devctx);
+        if (!cva) continue;
+        cacheOp(cva, ctx * 32, true);   // the output context: written by the controller only
+        for (uint32_t dci = 1; dci < 32; ++dci) {
+            const volatile uint32_t *ep = reinterpret_cast<const volatile uint32_t *>(cva + ctx * dci);
+            if (!(ep[0] & 7u)) continue;   // disabled
+            const uint64_t deq = (ep[2] | uint64_t(ep[3]) << 32) & ~0xfull;
+            if (!deq) continue;
+            shimTrack(slot, dci, deq & ~0x3fffull);
+            for (ShimRing &r : gRings) if (r.copy && r.slot == slot && r.dci == dci) shimRing(r, (ep[1] >> 3) & 7u, (ep[0] & 7u) == 1);
+        }
+    }
+}
+void shimThread(void *, wait_result_t) {
+    thread_set_thread_name(current_thread(), "gts8-usb-shim");
+    for (;;) {
+        const bool device = (gts8_usb_stats[11] & 1u) || (gts8_usb_stats[12] & 1u);
+        if (gts8_usb_stats[0] == 12 && device) {shimPass(); IOSleep(1);}
+        else IOSleep(50);
+    }
+}
 bool bringUp() {
     stage(1);
     // The whole xHCI window (0x0-0x7fff): the runtime registers may lie past the first page. v84: an edit put the QSCRATCH map into
@@ -1058,6 +1179,13 @@ void usbThread(void *, wait_result_t) {
                 stage(11);
                 const bool started = publishHost();
                 stage(started ? 12 : -11);
+                unsigned shim = 1;
+                PE_parse_boot_argn("gts8-usb-shim", &shim, sizeof shim);
+                if (started && shim) {
+                    thread_t t = THREAD_NULL;
+                    if (kernel_thread_start(shimThread, nullptr, &t) == KERN_SUCCESS) thread_deallocate(t);
+                    LOG("shim: coherence shim on (gts8-usb-shim=0 turns it off)");
+                }
                 LOG("AppleUSBXHCI load %x, host controller %s", loaded, started ? "started" : "FAILED to start");
                 LOG("xhci: CAPLENGTH/HCIVERSION %08x HCSPARAMS1 %08x HCSPARAMS2 %08x HCCPARAMS1 %08x DBOFF %08x RTSOFF %08x HCCPARAMS2 %08x",
                     rd(xhciRegs, 0), rd(xhciRegs, 4), rd(xhciRegs, 8), rd(xhciRegs, 0x10), rd(xhciRegs, 0x14), rd(xhciRegs, 0x18), rd(xhciRegs, 0x1c));
