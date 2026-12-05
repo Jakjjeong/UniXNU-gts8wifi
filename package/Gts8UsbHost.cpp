@@ -608,8 +608,9 @@ void vbusPoll() {
     gts8_usb_stats[20] = uint32_t(d0); gts8_usb_stats[21] = uint32_t(d2);
     static unsigned slow;
     if (!(slow++ % 20)) {gts8_usb_stats[34] = uint32_t(regRead(kCharger, 0xb9)); gts8_usb_stats[35] = uint32_t(regRead(kCharger, 0xbd));}
-    // Every 30 s with nothing attached: the CC configuration read back, and put back if the firmware dropped it.
-    if (!(slow % 60) && cc >= 0 && !(cc & 7)) {
+    // Every 30 s with nothing attached and the boost off: the CC configuration read back, and put back if the firmware dropped it.
+    // (v83: with the boost on, CC_STATUS0 reads 0 and the firmware had cleared CCSnkSrc itself; rewriting it then is wrong.)
+    if (!(slow % 60) && cc >= 0 && !(cc & 7) && !gVbusOn) {
         const uint32_t now = ccControls();
         const uint8_t c1 = now & 0xff, c2 = (now >> 8) & 0xff, r3 = now >> 24;
         if (now != gts8_usb_stats[37]) LOG("cc: CCCTRL1/2/3/CTRLREG3 %08x -> %08x", gts8_usb_stats[37], now);
