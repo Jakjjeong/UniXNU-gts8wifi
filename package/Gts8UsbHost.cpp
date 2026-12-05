@@ -661,9 +661,24 @@ void vbusPoll() {
             // v83: one reading of VBADC 3 (5.5-6.5 V) right after the boost came on with a C device cut it; an overshoot. VBADC 3 must
             // hold for two polls (500 ms); VBADC >= 4 (above 6.5 V) still cuts at once.
             gOverTicks = vbadc >= 3 ? gOverTicks + 1 : 0;
-            if (vbadc >= 4 || gOverTicks >= 2 || gBypTicks >= 10) {
+            // v85: the first VBADC after the boost read 4 (6.5-7.5 V) with CHGIN_DTLS 3 (valid, not over OVLO). VBADC >= 4 is now
+            // read again four times over 120 ms and cuts only if every reading stays >= 4; DETAILS_00 CHGIN_DTLS 2 (over OVLO) cuts at once.
+            bool high = false;
+            if (vbadc >= 4) {
+                high = true;
+                unsigned seen[4] = {};
+                for (unsigned i = 0; i < 4; ++i) {
+                    IOSleep(40);
+                    const int again = regRead(kUsbc, 0x06);
+                    seen[i] = again >= 0 ? (again >> 4) & 15 : 15;
+                    if (again >= 0 && seen[i] < 4) high = false;
+                }
+                LOG("vbus: VBADC %u, then %u %u %u %u over 160 ms: %s", vbadc, seen[0], seen[1], seen[2], seen[3], high ? "stays high" : "a transient");
+            }
+            const bool ovlo = ((d0 >> 5) & 3) == 2;
+            if (high || ovlo || gOverTicks >= 2 || gBypTicks >= 10) {
                 LOG("vbus: %s (VBADC %u, DETAILS_02 %02x): boost off, 30 s hold | USBC_STATUS1 %02x BC %02x CC_STATUS0 %02x DETAILS_00 %02x "
-                    "DETAILS_01 %02x CNFG_00 %02x CNFG_11 %02x CNFG_12 %02x", vbadc >= 3 ? "VBUS above 5.5 V" : "bypass overcurrent for 5 s",
+                    "DETAILS_01 %02x CNFG_00 %02x CNFG_11 %02x CNFG_12 %02x", ovlo ? "CHGIN over OVLO" : vbadc >= 3 ? "VBUS above 5.5 V" : "bypass overcurrent for 5 s",
                     vbadc, d2 & 0xff, st1 & 0xff, regRead(kUsbc, 0x08) & 0xff, cc & 0xff, d0 & 0xff, regRead(kCharger, 0xb4) & 0xff, c0 & 0xff,
                     regRead(kCharger, 0xc2) & 0xff, regRead(kCharger, 0xc3) & 0xff);
                 boost(false);
@@ -799,6 +814,53 @@ bool publishHost() {
     if (!done && nub) OSSafeReleaseNULL(nub);
     return done;
 }
+// Reads len bytes of DRAM at pa through a cached mapping after a clean+invalidate of each line (what the controller wrote).
+bool readPhys(uint64_t pa, void *out, unsigned len) {
+    if (pa < 0x80000000ull || !len || ((pa & 0xfff) + len) > 4096) return false;
+    IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress((IOPhysicalAddress)(pa & ~0xfffull), 4096, kIODirectionInOut);
+    IOMemoryMap *map = md ? md->map() : nullptr;
+    const bool ok = map != nullptr;
+    if (map) {
+        const uintptr_t va = map->getVirtualAddress() + (pa & 0xfff);
+        for (uintptr_t a = va & ~63ul; a < va + len; a += 64) __asm__ volatile("dc civac, %0" :: "r"(a) : "memory");
+        __asm__ volatile("dsb sy" ::: "memory");
+        memcpy(out, reinterpret_cast<const void *>(va), len);
+    }
+    OSSafeReleaseNULL(map); OSSafeReleaseNULL(md);
+    return ok;
+}
+// The event TRBs consumed since the last look (between the previous and the current ERDP of interrupter 0), at most 16 a second:
+// type (dword 3 bits 15:10), completion code (dword 2 bits 31:24), slot (dword 3 bits 31:24), endpoint (bits 20:16), the TRB pointer.
+// Types: 32 transfer, 33 command completion, 34 port status change; codes: 1 success, 4 USB transaction error, 5 TRB error, 6 stall,
+// 13 short packet, 17 parameter error, 19 context state error, 21 event ring full.
+void dumpEvents(uint64_t erstba, uint64_t erdp) {
+    static uint64_t segBase, lastDeq;
+    static uint32_t segCount;
+    if (!segBase) {
+        uint32_t erst[4] = {};
+        if (!readPhys(erstba & ~0x3full, erst, 16)) return;
+        segBase = erst[0] | uint64_t(erst[1]) << 32;
+        segCount = erst[2] & 0xffff;
+        LOG("xhci: event ring segment %llx, %u TRBs", segBase, segCount);
+        if (!segBase || !segCount || segCount * 16 > 4096) {segBase = 0; return;}
+        lastDeq = segBase;
+    }
+    const uint64_t deq = erdp & ~0xfull;
+    if (deq < segBase || deq >= segBase + segCount * 16ull || deq == lastDeq) return;
+    unsigned at = unsigned((lastDeq - segBase) / 16), end = unsigned((deq - segBase) / 16), shown = 0;
+    const unsigned pending = (end + segCount - at) % segCount;
+    if (pending > 16) at = (end + segCount - 16) % segCount;
+    while (at != end && shown < 16) {
+        uint32_t t[4] = {};
+        if (!readPhys(segBase + at * 16ull, t, 16)) break;
+        LOG("xhci: event %u: type %u code %u slot %u ep %u ptr %08x%08x param %06x C %u", at, (t[3] >> 10) & 63u, t[2] >> 24, t[3] >> 24,
+            (t[3] >> 16) & 31u, t[1], t[0], t[2] & 0xffffffu, t[3] & 1u);
+        at = (at + 1) % segCount;
+        ++shown;
+    }
+    if (pending > 16) LOG("xhci: (%u events before these not shown)", pending - 16);
+    lastDeq = deq;
+}
 void hostStats() {
     const uint32_t cap = rd(xhciRegs, 0);
     const vm_offset_t op = xhciRegs + (cap & 0xffu);
@@ -854,6 +916,7 @@ void hostStats() {
                 lastIman = iman; lastErdp = uint32_t(erdp); lastCmd = cmd; lastSts = sts;
             }
             gts8_usb_stats[46] = iman; gts8_usb_stats[47] = uint32_t(erdp);
+            dumpEvents(rd(xhciRegs, rts + 0x30) | uint64_t(rd(xhciRegs, rts + 0x34)) << 32, erdp);
         }
     }
     if (gSmmuBank != 0xffffffffu) gts8_usb_stats[31] = rd(smmu, (gSmmuPages + gSmmuBank) * 4096u + 0x58);
