@@ -572,7 +572,12 @@ void sourceWatch() {
     // VBUS already there in any amount (VBADC >= 1, 3.8 V and up, or BC_STATUS VBUSDet): someone else sources it; do not boost on top.
     if (ccstat == 1 || vbadc >= 1 || (b[6] & 0x80) || d0 < 0 || ((d0 >> 5) & 3) == 3) {
         gts8_usb_stats[32] = gts8_usb_stats[32] + 1;
-        LOG("vbus: %s but CCStat %u VBADC %u BC %02x DETAILS_00 %02x: no boost", srcErr ? "AttachSrcErr" : "cc_SOURCE", ccstat, vbadc, b[6], d0 & 0xff);
+        uint8_t r = 0x0b, more[3] = {};
+        i2cXfer(kUsbc, &r, 1, more, 3);
+        LOG("vbus: %s but CCStat %u VBADC %u BC %02x DETAILS_00 %02x: no boost | CC_STATUS0 %02x CC_STATUS1 %02x PD_STATUS0 %02x PD_STATUS1 %02x",
+            srcErr ? "AttachSrcErr" : "cc_SOURCE", ccstat, vbadc, b[6], d0 & 0xff, cc, more[0], more[1], more[2]);
+        // The partner powers itself (VBUS from its side): D+/D- to the AP anyway, so the link can come up without our boost.
+        switchToAp();
         return;
     }
     LOG("vbus: %s (CC_STATUS0 %02x, VBADC %u, DETAILS_00 %02x): boost on", srcErr ? "AttachSrcErr" : "cc_SOURCE", cc, vbadc, d0);
@@ -816,51 +821,57 @@ bool publishHost() {
     if (!done && nub) OSSafeReleaseNULL(nub);
     return done;
 }
+// A cached mapping of the 16 KiB page holding pa (this kernel's page size: v86 mapped 4 KiB at a 4 KiB-aligned address and read the
+// wrong bytes when pa's 4 KiB block was not the first of its 16 KiB page). Released by the caller.
+IOMemoryMap *mapPhys(uint64_t pa, uintptr_t *va) {
+    if (pa < 0x80000000ull) return nullptr;
+    IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress((IOPhysicalAddress)(pa & ~0x3fffull), 0x4000, kIODirectionInOut);
+    IOMemoryMap *map = md ? md->map() : nullptr;
+    OSSafeReleaseNULL(md);
+    if (map) *va = map->getVirtualAddress() + (pa & 0x3fff);
+    return map;
+}
 // Reads len bytes of DRAM at pa through a cached mapping after a clean+invalidate of each line (what the controller wrote).
 bool readPhys(uint64_t pa, void *out, unsigned len) {
-    if (pa < 0x80000000ull || !len || ((pa & 0xfff) + len) > 4096) return false;
-    IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress((IOPhysicalAddress)(pa & ~0xfffull), 4096, kIODirectionInOut);
-    IOMemoryMap *map = md ? md->map() : nullptr;
-    const bool ok = map != nullptr;
-    if (map) {
-        const uintptr_t va = map->getVirtualAddress() + (pa & 0xfff);
-        for (uintptr_t a = va & ~63ul; a < va + len; a += 64) __asm__ volatile("dc civac, %0" :: "r"(a) : "memory");
-        __asm__ volatile("dsb sy" ::: "memory");
-        memcpy(out, reinterpret_cast<const void *>(va), len);
-    }
-    OSSafeReleaseNULL(map); OSSafeReleaseNULL(md);
-    return ok;
+    if (!len || ((pa & 0x3fff) + len) > 0x4000) return false;
+    uintptr_t va = 0;
+    IOMemoryMap *map = mapPhys(pa, &va);
+    if (!map) return false;
+    for (uintptr_t a = va & ~63ul; a < va + len; a += 64) __asm__ volatile("dc civac, %0" :: "r"(a) : "memory");
+    __asm__ volatile("dsb sy" ::: "memory");
+    memcpy(out, reinterpret_cast<const void *>(va), len);
+    map->release();
+    return true;
 }
-// The event TRBs consumed since the last look (between the previous and the current ERDP of interrupter 0), at most 16 a second:
-// type (dword 3 bits 15:10), completion code (dword 2 bits 31:24), slot (dword 3 bits 31:24), endpoint (bits 20:16), the TRB pointer.
-// Types: 32 transfer, 33 command completion, 34 port status change; codes: 1 success, 4 USB transaction error, 5 TRB error, 6 stall,
-// 13 short packet, 17 parameter error, 19 context state error, 21 event ring full.
+// Event TRBs of interrupter 0 up to its ERDP, read from memory (cache lines invalidated first): each one printed once, at most the 8
+// before ERDP whenever ERDP moved. Type (dword 3 bits 15:10), completion code (dword 2 bits 31:24), slot (dword 3 bits 31:24),
+// endpoint (bits 20:16), the TRB pointer. Types: 32 transfer, 33 command completion, 34 port status change; codes: 1 success,
+// 4 USB transaction error, 5 TRB error, 6 stall, 13 short packet, 17 parameter error, 19 context state error, 21 event ring full.
+// The ERST entry (segment base, size) is logged once, with a note if ERDP lies outside it.
 void dumpEvents(uint64_t erstba, uint64_t erdp) {
-    static uint64_t segBase, lastDeq;
-    static uint32_t segCount;
-    if (!segBase) {
-        uint32_t erst[4] = {};
-        if (!readPhys(erstba & ~0x3full, erst, 16)) return;
-        segBase = erst[0] | uint64_t(erst[1]) << 32;
-        segCount = erst[2] & 0xffff;
-        LOG("xhci: event ring segment %llx, %u TRBs", segBase, segCount);
-        if (!segBase || !segCount || segCount * 16 > 4096) {segBase = 0; return;}
-        lastDeq = segBase;
-    }
+    static bool erstLogged;
+    static uint64_t lastDeq;
     const uint64_t deq = erdp & ~0xfull;
-    if (deq < segBase || deq >= segBase + segCount * 16ull || deq == lastDeq) return;
-    unsigned at = unsigned((lastDeq - segBase) / 16), end = unsigned((deq - segBase) / 16), shown = 0;
-    const unsigned pending = (end + segCount - at) % segCount;
-    if (pending > 16) at = (end + segCount - 16) % segCount;
-    while (at != end && shown < 16) {
-        uint32_t t[4] = {};
-        if (!readPhys(segBase + at * 16ull, t, 16)) break;
-        LOG("xhci: event %u: type %u code %u slot %u ep %u ptr %08x%08x param %06x C %u", at, (t[3] >> 10) & 63u, t[2] >> 24, t[3] >> 24,
-            (t[3] >> 16) & 31u, t[1], t[0], t[2] & 0xffffffu, t[3] & 1u);
-        at = (at + 1) % segCount;
-        ++shown;
+    if (!erstLogged) {
+        uint32_t erst[4] = {};
+        if (readPhys(erstba & ~0x3full, erst, 16)) {
+            erstLogged = true;
+            const uint64_t base = erst[0] | uint64_t(erst[1]) << 32;
+            const uint32_t count = erst[2] & 0xffff;
+            LOG("xhci: ERST %llx entry 0: segment %llx, %u TRBs; ERDP %llx %s", erstba, base, count, erdp,
+                deq >= base && deq < base + count * 16ull ? "inside" : "OUTSIDE the segment");
+        }
     }
-    if (pending > 16) LOG("xhci: (%u events before these not shown)", pending - 16);
+    if (!deq || deq == lastDeq) return;
+    uint64_t from = deq >= 8 * 16 ? deq - 8 * 16 : deq;
+    if (lastDeq && lastDeq < deq && lastDeq > from) from = lastDeq;
+    if ((from & ~0x3fffull) != (deq & ~0x3fffull)) from = deq & ~0x3fffull;   // stay in one page
+    for (uint64_t at = from; at < deq; at += 16) {
+        uint32_t t[4] = {};
+        if (!readPhys(at, t, 16)) break;
+        LOG("xhci: event @%llx: type %u code %u slot %u ep %u ptr %08x%08x param %06x C %u", at, (t[3] >> 10) & 63u, t[2] >> 24, t[3] >> 24,
+            (t[3] >> 16) & 31u, t[1], t[0], t[2] & 0xffffffu, t[3] & 1u);
+    }
     lastDeq = deq;
 }
 void hostStats() {
@@ -888,10 +899,10 @@ void hostStats() {
             bool probed = false;
             const uint64_t pa = erdp & ~0xfull;
             if (pa >= 0x80000000ull) {
-                IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress((IOPhysicalAddress)(pa & ~0xfffull), 4096, kIODirectionInOut);
-                IOMemoryMap *map = md ? md->map() : nullptr;
+                uintptr_t va = 0;
+                IOMemoryMap *map = mapPhys(pa, &va);
                 if (map) {
-                    volatile uint32_t *trb = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress() + (pa & 0xfff));
+                    volatile uint32_t *trb = reinterpret_cast<volatile uint32_t *>(va);
                     for (unsigned i = 0; i < 4; ++i) before[i] = trb[i];
                     __asm__ volatile("dc civac, %0\n dsb sy" :: "r"(trb) : "memory");
                     for (unsigned i = 0; i < 4; ++i) after[i] = trb[i];
@@ -901,8 +912,8 @@ void hostStats() {
                         LOG("xhci: event TRB at %llx stale in the cache: %08x %08x %08x %08x -> %08x %08x %08x %08x", pa, before[0], before[1],
                             before[2], before[3], after[0], after[1], after[2], after[3]);
                     }
+                    map->release();
                 }
-                OSSafeReleaseNULL(map); OSSafeReleaseNULL(md);
             }
             if (iman != lastIman || uint32_t(erdp) != lastErdp || cmd != lastCmd || sts != lastSts) {
                 LOG("xhci: USBCMD %08x USBSTS %08x RTSOFF %x IMAN0 %08x ERDP0 %llx (EHB %u) TRB@ERDP %08x %08x %08x %08x (type %u, C %u)%s", cmd, sts,
@@ -1005,6 +1016,9 @@ void usbThread(void *, wait_result_t) {
         gts8_usb_stats[42] = off ? 3 : 4;
         LOG("cc: firmware auto VBUS %s", off ? "off" : "off: write failed");
         ccConfigure("start");
+        // Host only: D+/D- to the AP from the start (CONTROL1 reads 0x3f, COM_OPEN, at boot), so a partner on its own power links too.
+        switchToAp();
+        LOG("cc: CONTROL1 COM_USB %s", gts8_usb_stats[25] == 0x109 ? "written" : "write failed");
         vbusPoll();
     }
     if (bringUp()) {
