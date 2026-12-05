@@ -847,6 +847,17 @@ bool readPhys(uint64_t pa, void *out, unsigned len) {
     memcpy(out, reinterpret_cast<const void *>(va), len);
     return true;
 }
+// count contexts of ctx bytes at pa, 8 dwords a line; for an Endpoint Context the TR Dequeue Pointer (dwords 2-3) and DCS (bit 0) spelled out.
+void dumpContexts(const char *what, uint64_t pa, unsigned count, unsigned ctx) {
+    for (unsigned i = 0; i < count; ++i) {
+        uint32_t d[16] = {};
+        if (!readPhys(pa + uint64_t(i) * ctx, d, ctx > 64 ? 64 : ctx)) {LOG("xhci: %s context %u at %llx not readable", what, i, pa + uint64_t(i) * ctx); return;}
+        LOG("xhci: %s ctx %u @%llx: %08x %08x %08x %08x %08x %08x %08x %08x", what, i, pa + uint64_t(i) * ctx, d[0], d[1], d[2], d[3], d[4], d[5],
+            d[6], d[7]);
+        if (ctx == 64)
+            LOG("xhci: %s ctx %u +32: %08x %08x %08x %08x %08x %08x %08x %08x", what, i, d[8], d[9], d[10], d[11], d[12], d[13], d[14], d[15]);
+    }
+}
 // Event TRBs of interrupter 0 up to its ERDP, read from memory (cache lines invalidated first): each one printed once, at most the 8
 // before ERDP whenever ERDP moved. Type (dword 3 bits 15:10), completion code (dword 2 bits 31:24), slot (dword 3 bits 31:24),
 // endpoint (bits 20:16), the TRB pointer. Types: 32 transfer, 33 command completion, 34 port status change; codes: 1 success,
@@ -878,6 +889,30 @@ void dumpEvents(uint64_t erstba, uint64_t erdp) {
         // A transfer that did not end in success or short packet: the SMMU context's fault state, the global fault state, and the
         // transfer ring around the TRB it stopped at (what Apple queued: setup / data / status stages).
         const unsigned type = (t[3] >> 10) & 63u, code = t[2] >> 24;
+        // A completed Address Device / Configure Endpoint / Evaluate Context command: the command TRB, the Input Context it named
+        // (Input Control, Slot, EP0: 3 contexts) and the slot's Output Device Context (Slot, EP0), all as dwords, for the EP0 TR Dequeue
+        // Pointer and its DCS bit on both sides (v90: Apple's ring at R, the controller stopped at R + 0x200).
+        if (type == 33 && code == 1) {
+            uint32_t c[4] = {};
+            const uint64_t cmdAt = (t[0] | uint64_t(t[1]) << 32) & ~0xfull;
+            const unsigned ctype = readPhys(cmdAt, c, 16) ? (c[3] >> 10) & 63u : 0;
+            if (ctype == 11 || ctype == 12 || ctype == 13) {
+                const unsigned ctx = (rd(xhciRegs, 0x10) & (1u << 2)) ? 64 : 32, slot = c[3] >> 24;
+                const uint64_t input = (c[0] | uint64_t(c[1]) << 32) & ~0xfull;
+                LOG("xhci: command @%llx type %u slot %u: %08x %08x %08x %08x; input context %llx (contexts %u bytes)", cmdAt, ctype, slot, c[0], c[1],
+                    c[2], c[3], input, ctx);
+                dumpContexts("input", input, 3, ctx);
+                const uint32_t cap = rd(xhciRegs, 0);
+                const vm_offset_t op = xhciRegs + (cap & 0xffu);
+                const uint64_t dcbaap = (rd(op, 0x30) | uint64_t(rd(op, 0x34)) << 32) & ~0x3full;
+                uint32_t entry[2] = {};
+                if (slot && dcbaap && readPhys(dcbaap + 8 * slot, entry, 8)) {
+                    const uint64_t output = (entry[0] | uint64_t(entry[1]) << 32) & ~0x3full;
+                    LOG("xhci: DCBAA[%u] = %llx", slot, output);
+                    dumpContexts("output", output, 2, ctx);
+                }
+            }
+        }
         if (type == 32 && code != 1 && code != 13) {
             if (gSmmuBank != 0xffffffffu) {
                 const vm_offset_t cb = smmu + (gSmmuPages + gSmmuBank) * 4096u;
@@ -1070,6 +1105,16 @@ void shimPass() {
             if (!(ep[0] & 7u)) continue;   // disabled
             const uint64_t deq = (ep[2] | uint64_t(ep[3]) << 32) & ~0xfull;
             if (!deq) continue;
+            if (gShimLogs < 40) {
+                static uint64_t lastRaw[9][32];
+                const uint64_t raw = ep[2] | uint64_t(ep[3]) << 32;
+                if (lastRaw[slot][dci] != raw) {
+                    lastRaw[slot][dci] = raw;
+                    ++gShimLogs;
+                    LOG("shim: slot %u dci %u output EP context: state %u type %u TR Dequeue %llx DCS %u (dwords %08x %08x %08x %08x %08x)", slot, dci,
+                        ep[0] & 7u, (ep[1] >> 3) & 7u, raw & ~0xfull, unsigned(raw & 1u), ep[0], ep[1], ep[2], ep[3], ep[4]);
+                }
+            }
             shimTrack(slot, dci, deq);
             for (ShimRing &r : gRings) if (r.copy && r.slot == slot && r.dci == dci) shimRing(r, (ep[1] >> 3) & 7u, (ep[0] & 7u) == 1);
         }
