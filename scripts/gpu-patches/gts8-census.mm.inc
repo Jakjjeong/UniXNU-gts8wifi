@@ -7,6 +7,9 @@
 // rescued ones.
 // gpu-census-skip=<text> (NATIVE_METAL_CENSUS_SKIP): draws of a pipeline whose fragment (or vertex) function name holds <text>, and
 // dispatches of a kernel whose name holds it, are left out, so one run shows which pipeline puts a block on the screen.
+// gpu-census-focus=<text> (NATIVE_METAL_CENSUS_FOCUS): for draws of a pipeline whose fragment function name holds <text>, each distinct
+// fragment texture and sampler bound (GT rows: the pipeline, the pass's target size, the slot, the texture's size, levels, format, view
+// base level and kind, the sampler's filters, normalisation, addressing and LOD clamps).
 // gpu-poison=N (NATIVE_METAL_POISON), each new texture filled once it is made:
 //   1  magenta into textures of the device and of automatic heaps (the runtime zeroes the device's; a heap's start as its memory was);
 //   2  zero (transparent black) into automatic heaps' textures alone: Metal does not zero them; the candidate fix if 1 shows magenta;
@@ -15,8 +18,9 @@
 // or one over a buffer or surface.
 static bool censusOn() {static const bool on=getenv("NATIVE_METAL_CENSUS")!=nullptr;return on;}
 static unsigned poisonMode() {static const unsigned mode=[]{const char *v=getenv("NATIVE_METAL_POISON");return v?(unsigned)atoi(v):0u;}();return mode;}
+static const char *censusFocus() {static const char *focus=[]{const char *v=getenv("NATIVE_METAL_CENSUS_FOCUS");return v && *v?strdup(v):(char *)nullptr;}();return focus;}
 static const char *censusSkip() {static const char *skip=[]{const char *v=getenv("NATIVE_METAL_CENSUS_SKIP");return v && *v?strdup(v):(char *)nullptr;}();return skip;}
-enum : uint32_t {kGcBlend=1,kGcXrflat=2,kGcNofrag=4,kGcMsaa=8,kGcMulti=16,kGcSkip=32,kGcNoFragment=64};
+enum : uint32_t {kGcBlend=1,kGcXrflat=2,kGcNofrag=4,kGcMsaa=8,kGcMulti=16,kGcSkip=32,kGcNoFragment=64,kGcFocus=128};
 struct GcEntry {
  char kind;   // 'R' render, 'K' compute
  char name[48];
@@ -54,6 +58,8 @@ static void censusRender(const void *handle,MTLRenderPipelineDescriptor *d,uint3
  if(const char *skip=censusSkip())
   if((d.fragmentFunction.name && strstr(d.fragmentFunction.name.UTF8String,skip)) || (d.vertexFunction.name && strstr(d.vertexFunction.name.UTF8String,skip)))
    flags|=kGcSkip;
+ if(const char *focus=censusFocus())
+  if(d.fragmentFunction.name && strstr(d.fragmentFunction.name.UTF8String,focus))flags|=kGcFocus;
  if(rescued&kGcXrflat)gGcXrflat++;
  if(rescued&kGcNofrag)gGcNofrag++;
  gGcRender++;
@@ -82,11 +88,40 @@ static void censusBind(const void *handle,bool compute) {
  (compute?tGcCompute:tGcRender)=at;
  if(at>=0)gGc[at].binds++;
 }
+// The fragment textures and samplers bound on this thread (gpu-census-focus=), as values: a binding outlives nothing it names.
+struct GcTexSnap {bool bound;uint32_t w,h,levels,format,type,base,kind,usage;};
+struct GcSmpSnap {bool bound;uint32_t min,mag,mip,normalized,s,t;float lodMin,lodMax;};
+static thread_local GcTexSnap tGcTex[16];
+static thread_local GcSmpSnap tGcSmp[16];
+static std::set<std::string> gGcFocusRows;
+static void censusBindTexture(unsigned slot,bool bound,const NmbTextureDescriptor &d,unsigned base,unsigned kind) {
+ if(slot>=16)return;
+ tGcTex[slot]={bound,(uint32_t)d.width,(uint32_t)d.height,(uint32_t)d.levels,(uint32_t)d.format,(uint32_t)d.type,base,kind,(uint32_t)d.usage};
+}
+static void censusBindSampler(unsigned slot,bool bound,const NmbSamplerDescriptor &d) {
+ if(slot>=16)return;
+ tGcSmp[slot]={bound,(uint32_t)d.min_filter,(uint32_t)d.mag_filter,(uint32_t)d.mip_filter,(uint32_t)d.normalized,(uint32_t)d.s_address,
+               (uint32_t)d.t_address,d.lod_min,d.lod_max};
+}
+static void censusFocusDraw(const GcEntry &e,uint32_t targetW,uint32_t targetH) {
+ for(unsigned slot=0;slot<16;slot++) {
+  const GcTexSnap &t=tGcTex[slot];const GcSmpSnap &m=tGcSmp[slot];
+  if(!t.bound && !m.bound)continue;
+  char text[160];int n=snprintf(text,sizeof text,"GT %.16s %ux%u %u:",e.name,targetW,targetH,slot);
+  // kind: v a view, s over a surface, b over a buffer, h in a heap
+  if(t.bound)n+=snprintf(text+n,sizeof text-n," %ux%u L%u b%u f%u t%u u%x %s%s%s%s",t.w,t.h,t.levels,t.base,t.format,t.type,t.usage,
+                         (t.kind&1)?"v":"",(t.kind&2)?"s":"",(t.kind&4)?"b":"",(t.kind&8)?"h":"");
+  if(m.bound && n>0 && n<(int)sizeof text)snprintf(text+n,sizeof text-n," |m%u%u%u n%u a%u%u l%g-%g",m.min,m.mag,m.mip,m.normalized,m.s,m.t,m.lodMin,m.lodMax);
+  std::lock_guard<std::mutex> lock(gGcLock);
+  if(gGcFocusRows.size()<24)gGcFocusRows.insert(text);
+ }
+}
 // A draw of the bound render pipeline: true where gpu-census-skip= names it (the draw is left out).
-static bool censusDraw() {
+static bool censusDraw(uint32_t targetW=0,uint32_t targetH=0) {
  if(tGcRender<0)return false;
  GcEntry &e=gGc[tGcRender];
  e.work++;
+ if(e.flags&kGcFocus)censusFocusDraw(e,targetW,targetH);
  if(e.flags&kGcSkip){gGcSkipped++;return true;}
  return false;
 }
@@ -176,6 +211,7 @@ static void censusTable(const std::function<void(const char *)> &emit) {
   (unsigned long long)gGcTex[1].load(),(unsigned long long)gGcTex[2].load(),poisonMode(),(unsigned long long)gGcPoisoned.load(),
   (unsigned long long)gGcPoisonFailed.load(),(unsigned long long)gGcPoisonSkipped.load(),(unsigned long long)gGcSkipped.load());
  emit(text);
+ for(const std::string &row:gGcFocusRows)emit(row.c_str());
  const unsigned count=std::min<unsigned>(gGcCount.load(),384);
  std::vector<unsigned> order(count);
  for(unsigned i=0;i<count;i++)order[i]=i;
@@ -185,7 +221,7 @@ static void censusTable(const std::function<void(const char *)> &emit) {
   if(ra!=rb)return ra<rb;
   return gGc[a].work.load()>gGc[b].work.load();
  });
- for(unsigned i=0;i<count && i<44;i++) {
+ for(unsigned i=0;i<count && i+gGcFocusRows.size()<44;i++) {
   const GcEntry &e=gGc[order[i]];
   if(e.kind=='K')
    snprintf(text,sizeof text,"GK %.40s%s w%u tg%u tm%u d%llu b%llu p%llu",e.name,(e.flags&kGcSkip)?" S":"",e.width,e.group.load(),e.memory.load(),
@@ -199,6 +235,7 @@ static void censusTable(const std::function<void(const char *)> &emit) {
    if(e.flags&kGcMulti)flags[n++]='A';
    if(e.flags&kGcSkip)flags[n++]='S';
    if(e.flags&kGcNoFragment)flags[n++]='V';
+   if(e.flags&kGcFocus)flags[n++]='F';
    snprintf(text,sizeof text,"GR %.40s f%u s%u %s d%llu b%llu p%llu",e.name,e.format,e.samples,n?flags:"-",
             (unsigned long long)e.work.load(),(unsigned long long)e.binds.load(),(unsigned long long)e.pipelines.load());
   }

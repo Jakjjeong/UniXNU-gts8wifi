@@ -11,7 +11,7 @@ recorded after UniXNU's own translator patches; the glass-noise instrumentation 
 (that pipeline's draws left out), gpu-poison=N (new textures filled: 1 magenta, 2 zero into automatic heaps' textures, 3 magenta into
 those alone), m2v-safe=1 (every runtime optimisation with a kill switch off) and tu-linear=N (Turnip's colour images linear instead of tiled,
 turnip-gts8-linear-switch.patch); m2v-emu-simd=1 (metal2vulkan's emulated 32-lane simdgroups for every kernel, 0016-*.patch beside
-this script)."""
+this script); gpu-census-focus=<text> (the textures and samplers a pipeline's draws bind, GT rows); ir3-nofp16=1."""
 import shutil
 import sys
 from pathlib import Path
@@ -92,7 +92,16 @@ replace(frontend, old, old + " if(censusOn())censusBind(((NBRenderPipeline *)sta
 old = 'if(![(id)state isKindOfClass:[NBComputePipeline class]]){[self.commandBuffer refuse:@"foreign compute pipeline"];return;}\n'
 replace(frontend, old, old + " if(censusOn())censusBind(((NBComputePipeline *)state).handle,true);\n")
 old = "- (BOOL)skipDraw {\n"
-replace(frontend, old, old + " if(censusOn() && censusDraw())return YES;\n")
+replace(frontend, old, old + " if(censusOn() && censusDraw(_targetW,_targetH))return YES;\n")
+old = 'if(texture && ![(id)texture isKindOfClass:[NBTexture class]]){[_commandBuffer refuse:@"foreign texture"];return;}\n'
+replace(frontend, old, old + (
+    " if(censusOn() && stage==2 && index<16) {\n"
+    "  NBTexture *ct=(NBTexture *)texture;NmbTextureDescriptor cd={};if(ct)cd=ct.descriptor;\n"
+    "  censusBindTexture((unsigned)index,ct!=nil,cd,ct?(unsigned)ct.parentRelativeLevel:0u,\n"
+    "                    ct?((ct.parent?1u:0u)|(ct.surface?2u:0u)|(ct.buffer?4u:0u)|(ct.parentHeap?8u:0u)):0u);\n"
+    " }\n"))
+old = 'if(sampler && ![(id)sampler isKindOfClass:[NBSampler class]]){[_commandBuffer refuse:@"foreign sampler"];return;}\n if(sampler)[_commandBuffer own:sampler];\n'
+replace(frontend, old, old + " if(censusOn() && stage==2 && index<16){NmbSamplerDescriptor sd={};if(sampler)sd=((NBSampler *)sampler).descriptor;censusBindSampler((unsigned)index,sampler!=nil,sd);}\n")
 old = "- (void)dispatch:(MTLSize)size group:(MTLSize)group threads:(bool)threads {\n"
 replace(frontend, old, old + " if(censusOn() && censusDispatch((uint64_t)group.width*group.height*group.depth))return;\n")
 old = " [self.commandBuffer own:buffer];\n gDispatches++;self.commandBuffer->encodedWork.dispatches++;"
@@ -122,6 +131,10 @@ replace(plugin, old, old + (
     "        {char v[48] = {}; if (bootArgValue(\"gpu-census-skip=\", v, sizeof v) && v[0]) setenv(\"NATIVE_METAL_CENSUS_SKIP\", v, 1); else unsetenv(\"NATIVE_METAL_CENSUS_SKIP\");}\n"
     "        {char v[16] = {}; if (bootArgValue(\"gpu-poison=\", v, sizeof v) && v[0]) setenv(\"NATIVE_METAL_POISON\", v, 1); else unsetenv(\"NATIVE_METAL_POISON\");}\n"
     "        {char v[16] = {}; if (bootArgValue(\"tu-linear=\", v, sizeof v) && v[0]) setenv(\"TU_GTS8_LINEAR\", v, 1); else unsetenv(\"TU_GTS8_LINEAR\");}\n"
+    "        {char v[48] = {}; if (bootArgValue(\"gpu-census-focus=\", v, sizeof v) && v[0]) setenv(\"NATIVE_METAL_CENSUS_FOCUS\", v, 1); else unsetenv(\"NATIVE_METAL_CENSUS_FOCUS\");}\n"
+    "        // ir3-nofp16=1: ir3 without its fp16 lowering of mediump fragment inputs and 16-bit ALU optimisation (IR3_SHADER_DEBUG=nofp16;\n"
+    "        // part of Turnip's pipeline cache key, so cached programs are rebuilt).\n"
+    "        if (bootArgSet(\"ir3-nofp16=1\")) setenv(\"IR3_SHADER_DEBUG\", \"nofp16\", 1);\n"
     "        // m2v-emu-simd=1: every kernel with SIMD-group operations runs metal2vulkan's emulated simdgroups (0016-*.patch).\n"
     "        if (bootArgSet(\"m2v-emu-simd=1\")) setenv(\"METAL2VULKAN_FORCE_EMULATED_SIMD\", \"1\", 1); else unsetenv(\"METAL2VULKAN_FORCE_EMULATED_SIMD\");\n"
     "        // gts8 m2v-safe=1: every runtime optimisation with a kill switch off at once (pass fusion, in-pass feedback barriers, dynamic\n"
