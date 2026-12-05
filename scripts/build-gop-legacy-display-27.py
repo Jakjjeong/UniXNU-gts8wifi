@@ -16,8 +16,10 @@ bound at its fileset address plus the collection slide; no original instruction 
   package/Gts8TouchProbe.cpp, package/HidInputProbe27.cpp the touch controller and the HID start
   package/Gts8BluetoothProbe.cpp, package/Gts8QbtBoot.c    Bluetooth (bluetooth=1) over UniXNU/QcaBluetooth (qbt_core, qbt_geni, btqca,
                                                            and qbt_tty: /dev/cu.BLTH for macOS's bluetoothd)
+  package/Gts8UsbHost.cpp, package/QcomRpmh.c             USB-C host (gts8-usb=1): AppleUSBXHCI subclass (usb-xhci-26C5035r.json), the
+                                                           MAX77705's VBUS boost, the DWC3 and its USB 2 PHY
 
-sheng's keyboard, USB, Wi-Fi, sheng's Bluetooth, video, audio DSP, battery, backlight, GPU power and AES objects are
+sheng's keyboard, USB device mode, Wi-Fi, sheng's Bluetooth, video, audio DSP, battery, backlight, GPU power and AES objects are
 not built. The key store (KeyStoreProbe.cpp, NativeKeyStoreEvents) stays in scripts/build-macos-stubs.py, whose KeyStoreProbe.cpp
 also defines boot_progress_ext. The iPadOS 17 build keeps scripts/build-gop-legacy-display.py and package/LegacyDisplayProbe.cpp.
 """
@@ -683,16 +685,117 @@ compile_cpp(bt_sources['Gts8BluetoothProbe.cpp'][0], BT_OUT / 'Gts8BluetoothProb
 bt_objects.append(BT_OUT / 'Gts8BluetoothProbe.o')
 print(f'Bluetooth: QcaBluetooth {bt_head[:12]} from {bt_component}, {len(bt_objects)} objects')
 
+# USB-C host (gts8-usb=1): package/Gts8UsbHost.cpp, Gts8UsbXhci a subclass of the original AppleUSBXHCI of this collection
+# (usb-xhci-<build>.json, copied from UniXNU-sheng: sheng's QcomDwc3 host section without the device role). Every vtable entry must be
+# signed with the original diversity; every slot the original overrides below IOService's end must reach the original override; every
+# AppleUSBXHCI import is bound to the collection's address. package/QcomRpmh.c (sheng) votes a USB rail that reads off.
+USB_OUT = OUT / 'usb-host'
+USB_OUT.mkdir(exist_ok=True)
+xhci_abi_path = Path(__file__).resolve().with_name(f'usb-xhci-{BUILD}.json')
+xhci_abi = json.loads(xhci_abi_path.read_text())
+require(xhci_abi['kernelcache_sha256'] == abi['kernelcache_sha256'], 'xHCI fixture of the same collection')
+xhci_slots = [(int(t, 16), int(d, 16)) for t, d in xhci_abi['slots']]
+xhci_methods = {int(k): v for k, v in xhci_abi['methods'].items()}
+xhci_names = {int(k): v for k, v in xhci_abi['macros'].items()}
+xhci_header = """// Generated from the reviewed AppleUSBXHCI fixture; opaque private storage only.
+#pragma once
+#include <IOKit/IOService.h>
+"""
+for slot, macro in xhci_names.items():
+    xhci_header += f'#define {macro} {xhci_methods[slot]["name"]}\n'
+xhci_header += f"""class AppleUSBXHCI : public IOService {{
+ OSDeclareAbstractStructors(AppleUSBXHCI)
+ unsigned char originalPrivate[{xhci_abi['instance_size']}-sizeof(IOService)];
+public:
+ void free() override;
+ bool init(OSDictionary *properties=nullptr) override;
+ IOReturn setProperties(OSObject *) override;
+ bool didTerminate(IOService *,IOOptionBits,bool *) override;
+ void systemWillShutdown(IOOptionBits) override;
+ void registerService(IOOptionBits options=0) override;
+ bool start(IOService *) override;
+ void stop(IOService *) override;
+ bool open(IOService *,IOOptionBits options=0,void *arg=nullptr) override;
+ void close(IOService *,IOOptionBits options=0) override;
+ bool handleOpen(IOService *,IOOptionBits,void *) override;
+ void handleClose(IOService *,IOOptionBits) override;
+ bool handleIsOpen(const IOService *) const override;
+ bool terminate(IOOptionBits options=0) override;
+ bool matchPropertyTable(OSDictionary *,SInt32 *) override;
+ bool attach(IOService *) override;
+ IOWorkLoop *getWorkLoop() const override;
+ IOReturn message(UInt32,IOService *,void *arg=nullptr) override;
+ void PMstop() override;
+ IOReturn setPowerState(unsigned long,IOService *) override;
+ unsigned long maxCapabilityForDomainState(IOPMPowerFlags) override;
+ unsigned long initialPowerStateForDomainState(IOPMPowerFlags) override;
+ IOReturn powerStateWillChangeTo(IOPMPowerFlags,unsigned long,IOService *) override;
+ IOReturn powerStateDidChangeTo(IOPMPowerFlags,unsigned long,IOService *) override;
+"""
+XHCI_BASE = xhci_abi.get('base_slots', 168)
+for i in range(XHCI_BASE, len(xhci_slots)):
+    m = xhci_methods[i]
+    xhci_header += f' virtual {m["returns"]} {m["name"]}({m["parameters"]});\n'
+xhci_header += f'}};\nstatic_assert(sizeof(AppleUSBXHCI)=={xhci_abi["instance_size"]},"Original controller instance size");\n'
+(USB_OUT / 'OriginalUsbXhciABI.h').write_text(xhci_header)
+usb_sources = {stem: sorted(ROOT.glob(f'kits/*/{stem}')) for stem in ('Gts8UsbHost.cpp', 'QcomRpmh.c', 'QcomRpmh.h')}
+for stem, found in usb_sources.items():
+    require(len(found) == 1, f'Expected one device package with {stem}, found {found}')
+usb_board = usb_sources['Gts8UsbHost.cpp'][0].parent
+compile_c(usb_sources['QcomRpmh.c'][0], USB_OUT / 'QcomRpmh.o', ('-I', str(usb_board)))
+compile_cpp(usb_sources['Gts8UsbHost.cpp'][0], USB_OUT / 'Gts8UsbHost.o', ('-I', str(USB_OUT), '-I', str(usb_board), '-mgeneral-regs-only'))
+usb_raw = (USB_OUT / 'Gts8UsbHost.o').read_bytes()
+usb_found = object_symbols(usb_raw)
+xhci_bindings = {n: int(v, 16) + slide for n, v in xhci_abi['bindings'].items()}
+xhci_vt = '__ZTV11Gts8UsbXhci'
+xhci_entries = object_vtable(usb_raw, usb_found, xhci_vt, len(xhci_slots))
+require(all(xhci_entries), f'{xhci_vt}: at least the {len(xhci_slots)} AppleUSBXHCI entries')
+for i, (name, word) in enumerate(xhci_entries):
+    require(word >> 63 and word >> 48 & 1 and word >> 49 & 3 == 0 and (word >> 32) & 0xffff == xhci_slots[i][1],
+            f'{xhci_vt} slot {i} ({name}) signed with the original diversity {xhci_slots[i][1]:#x}')
+    if '12AppleUSBXHCI' in name:
+        require(xhci_bindings.setdefault(name, xhci_slots[i][0] + slide) == xhci_slots[i][0] + slide, f'{name}: one original address')
+    elif not name.startswith(('__ZN11Gts8UsbXhci', '__ZNK11Gts8UsbXhci')):
+        require(i < XHCI_BASE, f'{xhci_vt} slot {i} ({name}) is inherited from IOService')
+# Targets below the kernel's text are the original's overrides in its kexts: the subclass must reach them, not IOService's.
+kernel_text = range(*(int(x, 16) for x in xhci_abi['kernel_text']))
+for i in sorted(i for i, (t, _) in enumerate(xhci_slots[:XHCI_BASE]) if t not in kernel_text and i not in (0, 1, 7)):
+    require('12AppleUSBXHCI' in xhci_entries[i][0] or 'Gts8UsbXhci' in xhci_entries[i][0],
+            f'{xhci_vt} slot {i} ({xhci_entries[i][0]}) reaches the original override')
+xhci_slot_by_diversity = {d: i for i, (_, d) in enumerate(xhci_slots)}
+for name in sorted({n for n, _, k in usb_found if k == 1 and '12AppleUSBXHCI' in n} - set(xhci_bindings)):
+    slot = xhci_slot_by_diversity.get(discriminator(name[1:]))
+    require(slot is not None, f'{name}: an original concrete AppleUSBXHCI slot')
+    xhci_bindings[name] = xhci_slots[slot][0] + slide
+USB_DATA = {'__ZN12AppleUSBXHCI10gMetaClassE', '__ZTV12AppleUSBXHCI'}
+usb_text, usb_addresses = '.text\n.p2align 2\n', ''
+for name, va in sorted(xhci_bindings.items()):
+    if name in USB_DATA:
+        usb_addresses += f'.globl {name}\n.set {name}, {va:#x}\n'
+    else:
+        usb_addresses += f'.globl {name}.original\n.set {name}.original, {va:#x}\n'
+        usb_text += f'.globl {name}\n{name}:\n bti c\n b {name}.original\n'
+(USB_OUT / 'usb-bindings.S').write_text(usb_text)
+(USB_OUT / 'usb-addresses.S').write_text(usb_addresses)
+for stem in ('usb-bindings', 'usb-addresses'):
+    run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', USB_OUT / (stem + '.S'), '-o', USB_OUT / (stem + '.o')])
+usb_late = USB_OUT / 'Gts8UsbHost.late.o'
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_Gts8UsbHost.cpp',
+     USB_OUT / 'Gts8UsbHost.o', usb_late])
+usb_objects = [usb_late, USB_OUT / 'usb-bindings.o', USB_OUT / 'usb-addresses.o', USB_OUT / 'QcomRpmh.o']
+print(f'USB host: {len(xhci_bindings)} original AppleUSBXHCI bindings, {xhci_vt} matches the original {len(xhci_slots)} diversities')
+
 archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
 run(['xcrun', 'ar', 'rcs', archive, late, OUT / 'original-bindings.o', OUT / 'original-addresses.o', OUT / 'LegacyDisplayProbe27.o',
-     OUT / 'LegacyDisplaySupport27.o', gop_late, *eth_objects, *hid_objects, *bt_objects])
+     OUT / 'LegacyDisplaySupport27.o', gop_late, *eth_objects, *hid_objects, *bt_objects, *usb_objects])
 sources = [ROOT / 'drivers/GopFramebuffer' / name for name in (
     'NativeLegacyDisplay.cpp', 'NativeLegacyRequest.h', 'NativeGOPPresenter.cpp', 'NativeGOPWire.h', 'NativeGpuTrace.h',
     'NativeHalfCodes.h', 'NativeLatchSchedule.h', 'NativeScanReturn.h', 'NativeSnapshotPin.h', 'NativeTimedPresent.h')]
 sources += [source, ROOT / 'scripts' / ABI_PATH.name, eth_source, eth_abi_path]
 sources += [hid_device_source, hid_abi_path, *touch_sources['Gts8TouchProbe'], *touch_sources['HidInputProbe27']]
 sources += [*bt_sources['Gts8BluetoothProbe.cpp'], *bt_sources['Gts8QbtBoot.c'], *bt_sources['Gts8QbtBoot.h'], *bt_c_sources[:4]]
+sources += [*usb_sources['Gts8UsbHost.cpp'], *usb_sources['QcomRpmh.c'], *usb_sources['QcomRpmh.h'], xhci_abi_path]
 
 
 def source_name(path):

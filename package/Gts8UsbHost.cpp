@@ -1,0 +1,704 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Galaxy Tab S8 (SM-X700, SM8450) USB-C port as a USB host under macOS 27.3 (gts8-usb=1).
+//
+// Apple's xHCI driver runs unchanged: Gts8UsbXhci is a subclass of the collection's AppleUSBXHCI (usb-xhci-26C5035r.json, the
+// reviewed fixture of UniXNU-sheng) that only supplies what a PCI xHCI's provider supplies: the register window, the interrupt and
+// 64-bit register access as two 32-bit ones. The host class, the nub and the role-free start follow UniXNU/QcomDwc3 (QcomDwc3.cpp,
+// d4e96f3), trimmed to the host role. Everything below the xHCI registers is this board's:
+//
+//  - The port's power is not the PM8350B's and not the ADSP's: on this tablet Samsung routes VBUS, CC and the D+/D- switch through a
+//    MAX77705 (vendor DT: i2c@994000 max77705@66, "max77705-otg", charger,main_charger = "max77705-charger"; the pmic_glink UCSI node
+//    is present but the Type-C port manager is the MAX77705's firmware). It sits on QUPv3 wrapper 0 SE5 (0x994000, GPIO206/207
+//    function qup5, apps SMMU stream 0x5a3). Its addresses: 0x66 top, 0x69 charger, 0x25 USB-C. When the firmware reports a sink on
+//    the cable (CC_STATUS0 0x0A bits 2:0 = 2, cc_SOURCE) the charger's boost drives VBUS: CHG_CNFG_02 0xB9 bits 7:6 OTG_ILIM = 900 mA
+//    and CHG_CNFG_00 0xB7 mode | 0x0A (OTG and boost, Samsung's max77705_set_otg: 0 -> 0xA, 4 -> 0xE, 5 -> 0xF), and the switch takes
+//    D+/D- to the AP (opcode CONTROL1_W 0x06 = COM_USB 0x09). Never while CHGIN already has a valid input (DETAILS_00 bits 6:5 = 3);
+//    off again when the sink leaves. While the boost is on the charger's watchdog is kicked (CNFG_06 WDTCLR = 1) if WDTEN is set, so
+//    the charger does not fall back to its defaults (Samsung kicks it at every health poll; S-Boot leaves it on).
+//  - The controller: DWC3 at 0xa600000 (SPI 133), QSCRATCH 0xa6f8800, GDSC usb30_prim 0x49004, master 133.33 MHz (the vendor's
+//    disconnected rate; the nominal is 200 MHz) and mock UTMI 19.2 MHz (gcc-sm8450.c), apps SMMU stream 0 (iommus = <&apps_smmu 0 0>).
+//  - USB 2 only: the SNPS femto v2 HS PHY at 0x88e3000 (phy-qcom-snps-femto-v2.c, with the vendor DT's host tuning
+//    qcom,param-host-override-seq), the UTMI clock in place of the PIPE clock (dwc3_qcom_select_utmi_clk). The QMP USB3/DP PHY is not
+//    started, so a USB 3 hub or SSD runs at 480 Mbps.
+//  - Rails (vendor DT): HS PHY vdd pm8350 L5 (ldob5, 0.88 V), vdda18 pm8350c L1 (ldoc1, 1.8 V), vdda33 pm8350 L2 (ldob2, 3.072 V).
+//    Read over SPMI; only a rail read off is voted on through the apps RSC (DRV2, active TCS 2, cmd-db at 0x80860000).
+//  - Coherence: Apple's xHCI driver does no cache maintenance. Stream 0 gets its own stage 1 context with an identity map of DRAM in
+//    write-back inner shareable 1 GiB blocks (as QcomDwc3's smmuIdentity), so its DMA snoops the caches (vendor DT: dma-coherent).
+#include "OriginalUsbXhciABI.h"
+#include "SmmuBypass.h"
+#include "QcomRpmh.h"
+#include <IOKit/IOLib.h>
+#include <IOKit/IOService.h>
+#include <IOKit/IODeviceMemory.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IOPlatformExpert.h>
+#include <libkern/c++/OSMetaClass.h>
+#include <libkern/OSKextLib.h>
+#include <pexpert/pexpert.h>
+#include <kern/thread.h>
+#include <kern/clock.h>
+#include <mach/mach_time.h>
+
+extern "C" {
+vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
+int armcpu_spi_mask(uint32_t, bool) __attribute__((weak_import));
+extern kmod_info_t g_kernel_kmod_info;
+extern struct vnode *rootvnode;
+extern volatile uint32_t gts8_input_done;   // LegacyDisplayProbe27.cpp: the touch start (apps SMMU stream table) is done
+void gts8_usb_static_init(void) __asm__("__GLOBAL__sub_I_Gts8UsbHost.cpp");
+// The 10 s line of LegacyDisplayProbe27.cpp (gts8-usb:). [0] stage (negative: the step that failed), [1] GSNPSID, [2] rails on
+// (bit 0 L2B, 1 L5B, 2 L1C) | voted << 8 | read failures << 16, [3] GDSC, [4] SMMU slot | bank << 16, [5] EUD enable, [6] HS PHY
+// UTMI_CTRL5 | COMMON0 << 8 | CTRL2 << 16, [7] xHCI start (1 ok, 2 failed) | AppleUSBXHCI load result << 16, [8] interrupts,
+// [9] USBCMD, [10] USBSTS, [11] PORTSC 1 (USB 2), [12] PORTSC 2 (USB 3), [13] IOUSBHostDevice count, [14] last vid << 16 | pid,
+// [15] host power state, [16] I2C: 1 up, negative the step that failed, [17] CC_STATUS0, [18] BC_STATUS, [19] CHG_CNFG_00,
+// [20] CHG_DETAILS_00, [21] CHG_DETAILS_02, [22] VBUS boost on, [23] boost on count, [24] I2C errors, [25] CONTROL1 written (0x100 |
+// value), [26] watchdog kicks, [27] MAX77705 PMICID1 | PMICREV << 8, [28] HCSPARAMS1, [29] GCTL, [30] GUSB2PHYCFG, [31] the SMMU
+// context's FSR, [32] boost refused (CHGIN valid) count, [33] the QUP stream's SMMU state, [34] CHG_CNFG_02, [35] CHG_CNFG_06.
+volatile uint32_t gts8_usb_stats[36];
+}
+
+namespace {
+constexpr uint64_t kGcc = 0x00100000, kTlmm = 0x0f100000, kCore = 0x0a600000, kGlobals = kCore + 0xc000, kQscratch = 0x0a6f8800,
+    kHsPhy = 0x088e3000, kEud = 0x088e2000, kSmmu = 0x15000000, kSpmiCore = 0x0c400000, kSpmiObs = 0x0c440000,
+    kRsc = 0x17a20000, kCmdDb = 0x80860000, kQupSe = 0x00994000;
+constexpr uint32_t kCmdDbSize = 0x20000, kIrq = 133 + 32, kSid = 0x0, kQupSid = 0x5a3, kTcs = 2;
+#define LOG(fmt, ...) printf("gts8-usb: " fmt "\n", ##__VA_ARGS__)
+void stage(int value) {gts8_usb_stats[0] = (uint32_t)value;}
+void barrier() {__asm__ volatile("dsb sy" ::: "memory");}
+inline uint32_t rd(vm_offset_t base, uint32_t off) {return *reinterpret_cast<volatile uint32_t *>(base + off);}
+inline void wr(vm_offset_t base, uint32_t off, uint32_t value) {*reinterpret_cast<volatile uint32_t *>(base + off) = value; barrier();}
+inline void setClr(vm_offset_t base, uint32_t off, uint32_t set, uint32_t clear) {wr(base, off, (rd(base, off) & ~clear) | set);}
+bool waitBits(vm_offset_t base, uint32_t off, uint32_t mask, uint32_t value, unsigned ms) {
+    for (unsigned i = 0; i < ms * 10; ++i) {
+        if ((rd(base, off) & mask) == value) return true;
+        IODelay(100);
+    }
+    return (rd(base, off) & mask) == value;
+}
+vm_offset_t gcc, tlmm, globals, xhciRegs, scratch, hsphy, smmu;
+
+// ---- PMIC rails over SPMI (arbiter v7, EE 0 observer channels; Gts8BluetoothProbe.cpp's reader) ----
+vm_offset_t spmiCore, spmiObs;
+int spmiApid(uint8_t sid, uint8_t periph) {
+    const uint32_t count = rd(spmiCore, 4) & 0x7ff;
+    for (uint32_t apid = 0; apid < count && 0x2000 + 4 * apid < 0x3000; ++apid)
+        if (((rd(spmiCore, 0x2000 + 4 * apid) >> 8) & 0xfff) == ((uint32_t(sid) << 8) | periph)) return int(apid);
+    return -1;
+}
+int spmiRead(int apid, uint8_t reg) {
+    if (apid < 0 || 0x20u * unsigned(apid) >= 0x8000u) return -1;
+    const vm_offset_t ch = spmiObs + 0x20u * unsigned(apid);
+    wr(ch, 0x00, (1u << 27) | (uint32_t(reg) << 4));
+    uint32_t st = 0;
+    for (unsigned i = 0; i < 1000; ++i) {
+        st = rd(ch, 0x08);
+        if (st & 1u) break;
+        IODelay(1);
+    }
+    if (!(st & 1u) || (st & 0xeu)) return -1;
+    return int(rd(ch, 0x18) & 0xff);
+}
+struct Rail {const char *name, *rpmh; uint8_t sid; uint16_t base; uint32_t mv;};
+const Rail kRails[] = {
+    {"pm8350 l2 (vdda33)", "ldob2", 1, 0x4100, 3072},
+    {"pm8350 l5 (vdd)", "ldob5", 1, 0x4400, 880},
+    {"pm8350c l1 (vdda18)", "ldoc1", 2, 0x4000, 1800},
+};
+// Active votes on the apps RSC (QcomDwc3's powerRails): mode HPM, the DT voltage, enable.
+bool rpmhVote(unsigned mask) {
+    uint8_t *db = static_cast<uint8_t *>(IOMallocData(kCmdDbSize));
+    vm_offset_t dbw = ml_io_map(kCmdDb, kCmdDbSize), rsc = ml_io_map(kRsc, 0x10000);
+    bool ok = db && dbw && rsc;
+    if (ok) {
+        for (uint32_t i = 0; i < kCmdDbSize; i += 4) {const uint32_t w = rd(dbw, i); memcpy(db + i, &w, 4);}
+        const QcomRscLayout layout = qcom_rsc_layout(rd(rsc, 0));
+        auto send = [&](uint32_t address, uint32_t value) {
+            QcomRpmhWrite writes[16];
+            const unsigned n = qcom_rpmh_active_request(&layout, kTcs, &address, &value, 1, writes, 16);
+            for (unsigned i = 0; i < n; ++i) wr(rsc, 0xd00 + writes[i].offset, writes[i].value);
+            IOSleep(2);
+            const unsigned m = qcom_rpmh_finish(&layout, kTcs, writes, 16);
+            for (unsigned i = 0; i < m; ++i) wr(rsc, 0xd00 + writes[i].offset, writes[i].value);
+        };
+        for (unsigned i = 0; i < sizeof kRails / sizeof kRails[0]; ++i) {
+            if (!(mask & (1u << i))) continue;
+            QcomRpmhResource res;
+            const int found = qcom_cmd_db_find(db, kCmdDbSize, kRails[i].rpmh, &res);
+            if (found) {LOG("rails: %s not in the command DB (%d)", kRails[i].rpmh, found); ok = false; continue;}
+            send(res.address + 8, 7);
+            send(res.address, kRails[i].mv);
+            send(res.address + 4, 1);
+            gts8_usb_stats[2] = gts8_usb_stats[2] | (1u << (8 + i));
+            LOG("rails: voted %s %u mV at %05x", kRails[i].rpmh, kRails[i].mv, res.address);
+        }
+    }
+    if (db) IOFreeData(db, kCmdDbSize);
+    return ok;
+}
+bool powerRails() {
+    spmiCore = ml_io_map(kSpmiCore, 0x3000);
+    spmiObs = ml_io_map(kSpmiObs, 0x8000);
+    if (!spmiCore || !spmiObs || rd(spmiCore, 0) < 0x70000000u) {LOG("rails: SPMI arbiter not v7, not read"); return false;}
+    unsigned off = 0;
+    for (unsigned i = 0; i < sizeof kRails / sizeof kRails[0]; ++i) {
+        const Rail &r = kRails[i];
+        const int apid = spmiApid(r.sid, uint8_t(r.base >> 8));
+        const int status = spmiRead(apid, 0x08), en = spmiRead(apid, 0x46), lsb = spmiRead(apid, 0x40), msb = spmiRead(apid, 0x41);
+        if (status < 0 || en < 0) {gts8_usb_stats[2] = gts8_usb_stats[2] + (1u << 16); off |= 1u << i; LOG("rails: %s not readable (apid %d)", r.name, apid); continue;}
+        const bool on = (en & 0x80) || (status & 0x80);
+        if (on) gts8_usb_stats[2] = gts8_usb_stats[2] | (1u << i); else off |= 1u << i;
+        LOG("rails: %s status %02x en %02x %u mV: %s", r.name, status, en, unsigned(lsb & 0xff) | unsigned(msb & 0xff) << 8, on ? "on" : "OFF");
+    }
+    if (!off) return true;
+    const bool voted = rpmhVote(off);
+    IOSleep(5);
+    return voted;
+}
+
+// ---- GCC (gcc-sm8450.c) ----
+bool gdscOn(uint32_t offset) {
+    setClr(gcc, offset, 1u << 11, 1u);   // RETAIN_FF_ENABLE on, SW_COLLAPSE off
+    const bool ok = waitBits(gcc, offset, 0x80000000u, 0x80000000u, 100);
+    gts8_usb_stats[3] = rd(gcc, offset);
+    return ok;
+}
+bool branch(uint32_t offset, bool voted) {
+    setClr(gcc, offset, 1u, 0);
+    return waitBits(gcc, offset, 0x80000000u, 0, 10) || voted;
+}
+// An RCG's CFG (cmd + 4): divider 4:0, source 10:8, M/N mode 13:12; then UPDATE (cmd bit 0).
+bool rcg(uint32_t cmd, uint32_t cfg) {
+    setClr(gcc, cmd + 4, cfg, 0x371fu);
+    setClr(gcc, cmd, 1u, 0);
+    return waitBits(gcc, cmd, 1u, 0, 10);
+}
+bool clocksAndResets() {
+    // dwc3_qcom_probe: the core reset (GCC_USB30_PRIM_BCR 0x49000) pulsed.
+    setClr(gcc, 0x49000, 1u, 0); IODelay(20); setClr(gcc, 0x49000, 0, 1u);
+    // Master 133.33 MHz (GPLL0 main, source 1, half divider 8 = 4.5), mock UTMI 19.2 MHz (XO).
+    const bool master = rcg(0x49028, 1u << 8 | 8u), utmi = rcg(0x49040, 0);
+    // cfg_noc and aggre axi (voted), master, mock UTMI, sleep, the USB3_0 reference clock (dwc3 "xo").
+    const bool b = branch(0x49084, true) && branch(0x49088, true) && branch(0x49018, false) && branch(0x49024, false) &&
+                   branch(0x49020, false) && branch(0x9c010, false);
+    LOG("clocks: master rcg %s utmi rcg %s branches %s (master %08x utmi %08x sleep %08x clkref %08x)", master ? "ok" : "stuck",
+        utmi ? "ok" : "stuck", b ? "on" : "OFF", rd(gcc, 0x49018), rd(gcc, 0x49024), rd(gcc, 0x49020), rd(gcc, 0x9c010));
+    return b;
+}
+// SNPS femto v2 (phy-qcom-snps-femto-v2.c qcom_snps_hsphy_init), GCC_QUSB2PHY_PRIM_BCR 0x22000 as its reset; the vendor DT's host
+// tuning (qcom,param-host-override-seq: X0 0xe7, X1 0x0b, X2 0x2f, X3 0x03) in place of the mainline tuning parameters.
+void hsPhyInit() {
+    setClr(gcc, 0x22000, 1u, 0); IODelay(150); setClr(gcc, 0x22000, 0, 1u); IODelay(50);
+    setClr(hsphy, 0x94, 1u << 1, 0);          // CFG0: UTMI_PHY_CMN_CTRL_OVERRIDE_EN
+    setClr(hsphy, 0x50, 1u << 1, 0);          // UTMI_CTRL5: POR
+    setClr(hsphy, 0x54, 0, 7u << 4);          // COMMON0: FSEL 0
+    setClr(hsphy, 0x58, 1u << 5, 0);          // COMMON1: PLLBTUNE
+    setClr(hsphy, 0xa0, 2u, 3u);              // REFCLK_CTRL: REFCLK_SEL default
+    setClr(hsphy, 0x58, 1u << 4, 0);          // COMMON1: VBUSVLDEXTSEL0
+    setClr(hsphy, 0x60, 1u, 0);               // CTRL1: VBUSVLDEXT0
+    wr(hsphy, 0x6c, 0xe7); wr(hsphy, 0x70, 0x0b); wr(hsphy, 0x74, 0x2f); wr(hsphy, 0x78, 0x03);
+    setClr(hsphy, 0x5c, 1u, 0);               // COMMON2: VREGBYPASS
+    setClr(hsphy, 0x64, 3u << 2, 0);          // CTRL2: USB2_SUSPEND_N_SEL | USB2_SUSPEND_N
+    setClr(hsphy, 0x3c, 1u, 0);               // UTMI_CTRL0: SLEEPM
+    setClr(hsphy, 0x54, 0, 1u << 2);          // COMMON0: SIDDQ off
+    setClr(hsphy, 0x50, 0, 1u << 1);          // UTMI_CTRL5: POR off
+    setClr(hsphy, 0x64, 0, 1u << 3);          // CTRL2: USB2_SUSPEND_N_SEL off
+    setClr(hsphy, 0x94, 0, 1u << 1);          // CFG0: override off
+    gts8_usb_stats[6] = (rd(hsphy, 0x50) & 0xff) | (rd(hsphy, 0x54) & 0xff) << 8 | (rd(hsphy, 0x64) & 0xff) << 16;
+}
+// dwc3_qcom_select_utmi_clk (no PIPE clock: the QMP PHY does not run) and no VBUS override (dwc3-qcom: only a peripheral has one).
+void glueHost() {
+    setClr(scratch, 0x08, 1u << 8, 0); IOSleep(1);
+    setClr(scratch, 0x08, 1u | 1u << 3, 0); IOSleep(1);
+    setClr(scratch, 0x08, 0, 1u << 8);
+    setClr(scratch, 0x10, 0, 1u << 20 | 1u << 28);
+    setClr(scratch, 0x30, 0, 1u << 24);
+}
+// The core: a soft reset with both PHY interfaces in reset, then the host port capability (__dwc3_set_mode), the PHY suspend quirks of
+// the vendor DT (snps,dis_u2_susphy_quirk, dis_u3_susphy_quirk, dis_enblslpm) and its snps,disable-clk-gating.
+void coreHost() {
+    setClr(globals, 0x110, 1u << 11, 0);                 // GCTL.CORESOFTRESET
+    setClr(globals, 0x200, 1u << 31, 0);                 // GUSB2PHYCFG.PHYSOFTRST
+    setClr(globals, 0x2c0, 1u << 31, 0);                 // GUSB3PIPECTL.PHYSOFTRST
+    IOSleep(100);
+    setClr(globals, 0x200, 0, 1u << 31);
+    setClr(globals, 0x2c0, 0, 1u << 31);
+    IOSleep(10);
+    setClr(globals, 0x110, 0, 1u << 11);
+    setClr(globals, 0x110, 1u << 12 | 1u, 3u << 12);     // PRTCAPDIR host, DSBLCLKGTNG
+    setClr(globals, 0x200, 0, 1u << 6 | 1u << 8);        // SUSPHY, ENBLSLPM off
+    setClr(globals, 0x2c0, 0, 1u << 17);                 // SUSPHY off
+    gts8_usb_stats[29] = rd(globals, 0x110); gts8_usb_stats[30] = rd(globals, 0x200);
+}
+
+// ---- Stream 0: a stage 1 identity context with write-back attributes (QcomDwc3.cpp smmuIdentity) ----
+IOBufferMemoryDescriptor *gSmmuTable;
+unsigned gSmmuBank = 0xffffffffu, gSmmuPages;
+bool smmuIdentity() {
+    const uint32_t idr0 = rd(smmu, 0x20), idr1 = rd(smmu, 0x24);
+    unsigned groups = idr0 & 255;
+    if (groups > 128) groups = 128;
+    const unsigned banks = idr1 & 255, pages = 1u << (((idr1 >> 28) & 7) + 1);
+    if ((idr1 >> 31) || !groups || banks < 2 || banks > 128 || pages > 128 || (pages + banks) * 4096u > 0xd0000u) {LOG("smmu: geometry %08x %08x", idr0, idr1); return false;}
+    uint64_t used[2] = {};
+    unsigned slot = 0xffffffffu;
+    for (unsigned i = 0; i < groups; ++i) {
+        const uint32_t smr = rd(smmu, 0x800 + 4 * i);
+        if (!(smr & 0x80000000u)) {if (slot == 0xffffffffu) slot = i; continue;}
+        const uint32_t s2cr = rd(smmu, 0xc00 + 4 * i);
+        if (((smr ^ kSid) & 0xffff & ~((smr >> 16) & 0x7fff)) == 0) {LOG("smmu: stream %x already mapped: SMR %08x S2CR %08x", kSid, smr, s2cr); return false;}
+        if (((s2cr >> 16) & 3) == 0) used[(s2cr & 127) / 64] |= 1ull << ((s2cr & 127) % 64);
+    }
+    if (slot == 0xffffffffu) {LOG("smmu: no free stream match"); return false;}
+    // The last bank is the shared bypass bank (SmmuBypass.h). Take the highest bank no stream uses and no firmware left enabled.
+    unsigned bank = 0xffffffffu;
+    for (unsigned b = banks - 1; b-- > 0;) {
+        if ((used[b / 64] >> (b % 64)) & 1) continue;
+        if (rd(smmu, (pages + b) * 4096u) & 1u) continue;
+        bank = b;
+        break;
+    }
+    if (bank == 0xffffffffu) {LOG("smmu: no free context bank"); return false;}
+    gSmmuTable = IOBufferMemoryDescriptor::withOptions((IOOptionBits)kIODirectionInOut | (IOOptionBits)kIOMemoryPhysicallyContiguous, 4096, 4096);
+    if (!gSmmuTable || gSmmuTable->prepare() != kIOReturnSuccess) return false;
+    uint64_t *table = static_cast<uint64_t *>(gSmmuTable->getBytesNoCopy());
+    bzero(table, 4096);
+    // T0SZ 28: 64 GiB, the walk starts at level 1. Blocks: AF, inner shareable, AP read/write, attribute 0. DRAM starts at 2 GiB.
+    for (uint64_t i = 2; i < 64; ++i) table[i] = i << 30 | 1ull << 10 | 3ull << 8 | 1ull << 6 | 1ull;
+    for (uintptr_t at = reinterpret_cast<uintptr_t>(table); at < reinterpret_cast<uintptr_t>(table) + 4096; at += 64) __asm__ volatile("dc cvac, %0" :: "r"(at) : "memory");
+    barrier();
+    const uint64_t tablePa = gSmmuTable->getPhysicalSegment(0, nullptr, 0);
+    const vm_offset_t cb = smmu + (pages + bank) * 4096u;
+    wr(smmu, 0x1800 + 4 * bank, 1);                                   // CBA2R: AArch64
+    wr(smmu, 0x1000 + 4 * bank, 1u << 16 | 0xfu << 12 | 3u << 8);     // CBAR: stage 1 with stage 2 bypass
+    wr(cb, 0x10, 2u | 7u << 15);                                      // TCR2: 40-bit output
+    wr(cb, 0x30, 28u | 1u << 8 | 1u << 10 | 3u << 12 | 1u << 23);     // TCR: walks cacheable inner shareable, 4 KiB, no TTBR1
+    wr(cb, 0x20, (uint32_t)tablePa); wr(cb, 0x24, (uint32_t)(tablePa >> 32));
+    wr(cb, 0x28, 0); wr(cb, 0x2c, 0);
+    wr(cb, 0x38, 0xff); wr(cb, 0x3c, 0);                              // MAIR: attribute 0 Normal write-back
+    wr(cb, 0x610, 0); wr(cb, 0x7f0, 0);                               // TLBIASID, TLBSYNC
+    for (unsigned i = 0; i < 1000 && (rd(cb, 0x7f4) & 1u); ++i) IODelay(10);
+    wr(cb, 0x58, rd(cb, 0x58));                                       // FSR cleared
+    wr(cb, 0x0, 1u | 1u << 1 | 1u << 2 | 1u << 5 | 1u << 12);         // SCTLR: M, TRE, AFE, CFRE, ASIDPNE
+    wr(smmu, 0xc00 + 4 * slot, bank);                                 // S2CR translate to the bank, then the match
+    wr(smmu, 0x800 + 4 * slot, 0x80000000u | kSid);
+    gts8_usb_stats[4] = slot | bank << 16;
+    gSmmuBank = bank; gSmmuPages = pages;
+    const bool ok = (rd(cb, 0) & 1u) && (rd(smmu, 0xc00 + 4 * slot) & 255) == bank && rd(smmu, 0x800 + 4 * slot) == (0x80000000u | kSid);
+    LOG("smmu: stream %x -> slot %u bank %u (%s)", kSid, slot, bank, ok ? "ok" : "readback differs");
+    return ok;
+}
+
+// ---- MAX77705 on QUPv3 wrapper 0 SE5 (GENI I2C in SE DMA mode, Gts8TouchProbe.cpp's transfer) ----
+constexpr uint32_t M_CLK_CFG = 0x48, CLK_SEL = 0x7c, BYTE_GRAN = 0x254, DMA_MODE = 0x258, TX_PACK0 = 0x260, TX_PACK1 = 0x264,
+    I2C_TX_LEN = 0x26c, I2C_RX_LEN = 0x270, SCL_CNT = 0x278, RX_PACK0 = 0x284, RX_PACK1 = 0x288, M_CMD0 = 0x600, M_IRQ_STATUS = 0x610,
+    M_IRQ_EN = 0x614, M_IRQ_CLEAR = 0x618, S_IRQ_CLEAR = 0x648, SE_IRQ_EN = 0xe1c, DMA_TX_PTR_L = 0xc30, DMA_TX_PTR_H = 0xc34,
+    DMA_TX_ATTR = 0xc38, DMA_TX_LEN = 0xc3c, DMA_TX_STAT = 0xc40, DMA_TX_CLR = 0xc44, DMA_TX_EN_SET = 0xc4c, DMA_TX_FSM_RST = 0xc58,
+    DMA_RX_PTR_L = 0xd30, DMA_RX_PTR_H = 0xd34, DMA_RX_ATTR = 0xd38, DMA_RX_LEN = 0xd3c, DMA_RX_STAT = 0xd40, DMA_RX_CLR = 0xd44,
+    DMA_RX_EN_SET = 0xd4c, DMA_RX_FSM_RST = 0xd58, DMA_GENERAL_CFG = 0xe30;
+constexpr uint8_t kTop = 0x66, kCharger = 0x69, kUsbc = 0x25;
+vm_offset_t qse;
+uint8_t *dmaVirt;
+uint64_t dmaPhys;
+IOLock *gI2cLock;
+void cacheRange(void *p, size_t len, bool invalidate) {
+    uint64_t ctr;
+    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+    const size_t line = 4u << ((ctr >> 16) & 15);
+    for (uintptr_t a = reinterpret_cast<uintptr_t>(p) & ~(line - 1); a < reinterpret_cast<uintptr_t>(p) + len; a += line) {
+        if (invalidate) __asm__ volatile("dc civac, %0" ::"r"(a) : "memory");
+        else __asm__ volatile("dc cvac, %0" ::"r"(a) : "memory");
+    }
+    barrier();
+}
+uint32_t waitXfer(uint32_t dmaStat, uint32_t dmaClr) {
+    uint32_t m = 0, d = 0;
+    for (unsigned i = 0; i < 20000; ++i) {
+        m |= rd(qse, M_IRQ_STATUS);
+        d |= rd(qse, dmaStat);
+        const bool err = m & ((1u << 1) | (1u << 2) | (1u << 3) | (1u << 5));
+        if (err || ((m & 1u) && (d & 1u))) break;
+        if (i == 19999) m |= 1u << 23;
+        IODelay(10);
+    }
+    wr(qse, M_IRQ_CLEAR, 0xffffffff);
+    wr(qse, dmaClr, 0xffffffff);
+    const bool bad = (m & ((1u << 23) | (1u << 1) | (1u << 2) | (1u << 3) | (1u << 5))) || (d & (1u << 2));
+    if (bad) {
+        wr(qse, DMA_TX_FSM_RST, 1); wr(qse, DMA_RX_FSM_RST, 1); IODelay(100);
+        wr(qse, DMA_TX_CLR, 0xffffffff); wr(qse, DMA_RX_CLR, 0xffffffff); wr(qse, M_IRQ_CLEAR, 0xffffffff);
+    }
+    return bad ? 0 : 1;
+}
+// Writes tx (a repeated start if a read follows), then reads rxLen bytes. False on any error.
+bool i2cXfer(uint8_t addr, const uint8_t *tx, unsigned txLen, uint8_t *rx, unsigned rxLen) {
+    if (!qse || !dmaVirt || txLen > 64 || rxLen > 64) return false;
+    IOLockLock(gI2cLock);
+    bool ok = true;
+    if (txLen) {
+        for (unsigned i = 0; i < txLen; ++i) dmaVirt[i] = tx[i];
+        cacheRange(dmaVirt, txLen, false);
+        wr(qse, M_IRQ_CLEAR, 0xffffffff); wr(qse, DMA_TX_CLR, 0xffffffff);
+        wr(qse, I2C_TX_LEN, txLen);
+        wr(qse, M_CMD0, (1u << 27) | (uint32_t(addr) << 9) | (rxLen ? (1u << 2) : 0));
+        wr(qse, DMA_TX_EN_SET, 7);
+        wr(qse, DMA_TX_PTR_L, uint32_t(dmaPhys)); wr(qse, DMA_TX_PTR_H, uint32_t(dmaPhys >> 32));
+        wr(qse, DMA_TX_ATTR, 1); wr(qse, DMA_TX_LEN, txLen);
+        ok = waitXfer(DMA_TX_STAT, DMA_TX_CLR);
+    }
+    if (ok && rxLen) {
+        uint8_t *buf = dmaVirt + 2048;
+        for (unsigned i = 0; i < rxLen; ++i) buf[i] = 0xee;
+        cacheRange(buf, rxLen, true);
+        wr(qse, M_IRQ_CLEAR, 0xffffffff); wr(qse, DMA_RX_CLR, 0xffffffff);
+        wr(qse, I2C_RX_LEN, rxLen);
+        wr(qse, M_CMD0, (2u << 27) | (uint32_t(addr) << 9));
+        wr(qse, DMA_RX_EN_SET, 7);
+        wr(qse, DMA_RX_PTR_L, uint32_t(dmaPhys + 2048)); wr(qse, DMA_RX_PTR_H, uint32_t((dmaPhys + 2048) >> 32));
+        wr(qse, DMA_RX_ATTR, 0); wr(qse, DMA_RX_LEN, rxLen);
+        ok = waitXfer(DMA_RX_STAT, DMA_RX_CLR);
+        cacheRange(buf, rxLen, true);
+        for (unsigned i = 0; i < rxLen; ++i) rx[i] = buf[i];
+    }
+    IOLockUnlock(gI2cLock);
+    if (!ok) gts8_usb_stats[24] = gts8_usb_stats[24] + 1;
+    return ok;
+}
+int regRead(uint8_t addr, uint8_t reg) {
+    uint8_t v = 0;
+    return i2cXfer(addr, &reg, 1, &v, 1) ? int(v) : -1;
+}
+bool regWrite(uint8_t addr, uint8_t reg, uint8_t value) {
+    const uint8_t b[2] = {reg, value};
+    return i2cXfer(addr, b, 2, nullptr, 0);
+}
+uint32_t smmuRd(void *ctx, unsigned o) {return rd(reinterpret_cast<vm_offset_t>(ctx), o);}
+void smmuWr(void *ctx, unsigned o, uint32_t v) {wr(reinterpret_cast<vm_offset_t>(ctx), o, v);}
+// GPIO206/207 to qup5 with pull-up, the wrapper 0 clocks voted on, the serial engine's clock at XO and the I2C bus at 100 kHz.
+int i2cInit() {
+    gI2cLock = IOLockAlloc();
+    qse = ml_io_map(kQupSe, 0x4000);
+    if (!gI2cLock || !qse || !tlmm) return -1;
+    wr(tlmm, 206 * 0x1000u, 1u << 12 | 1u << 2 | 3u);   // egpio enable, function 1 (qup5), 2 mA, pull-up
+    wr(tlmm, 207 * 0x1000u, 1u << 12 | 1u << 2 | 3u);
+    // gcc-sm8450.c: wrapper 0 S5 (vote bit 15), M/S AHB (6, 7), core 2x and core (9, 8) in the shared vote register 0x62008.
+    setClr(gcc, 0x62008, 1u << 15 | 1u << 6 | 1u << 7 | 1u << 8 | 1u << 9, 0);
+    IODelay(200);
+    if (rd(gcc, 0x27610) & 0x80000000u) {LOG("i2c: wrapper 0 SE5 clock stays off (%08x)", rd(gcc, 0x27610)); return -2;}
+    const uint32_t fw = rd(qse, 0x68);
+    if (((fw >> 8) & 0xff) != 3) {LOG("i2c: SE5 firmware %08x is not I2C", fw); return -3;}
+    IOBufferMemoryDescriptor *mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+        kIODirectionInOut | kIOMemoryPhysicallyContiguous, 4096, 0xfffffff000ULL);
+    if (!mem || mem->prepare() != kIOReturnSuccess) return -4;
+    dmaVirt = static_cast<uint8_t *>(mem->getBytesNoCopy());
+    dmaPhys = mem->getPhysicalSegment(0, nullptr);
+    struct smmu_io io = {reinterpret_cast<void *>(smmu), smmuRd, smmuWr};
+    struct smmu_plan plan = smmu_plan_bypass(&io, kQupSid, dmaPhys, 4096);
+    const char *e = smmu_configure_bypass(&io, &plan, kQupSid);
+    gts8_usb_stats[33] = (plan.slot & 0xff) | ((plan.bank & 0xff) << 8) | (plan.reuse ? 0x10000u : 0) | (e ? 0x80000000u : 0);
+    if (e) {LOG("i2c: SMMU stream %x: %s", kQupSid, e); dmaVirt = nullptr; return -5;}
+    // The serial clock: DFS (CMD_DFSR bit 0) selects a level per engine, so take the XO level; otherwise the RCG straight at XO.
+    const uint32_t cmd = 0x27618;
+    unsigned level = 0;
+    if (rd(gcc, cmd + 0x14) & 1u) {
+        level = 8;
+        for (unsigned i = 0; i < 8 && level == 8; ++i) {
+            const uint32_t cfg = rd(gcc, cmd + 0x1c + 4 * i);
+            if (((cfg >> 8) & 7u) == 0 && (cfg & 31u) <= 1) level = i;
+        }
+        if (level == 8) {LOG("i2c: no XO level in the SE5 DFS table"); dmaVirt = nullptr; return -6;}
+    } else {
+        rcg(cmd, 0);
+    }
+    // geni_se_init + DMA mode, 8-bit packing (i2c-qcom-geni.c), SCL 100 kHz from 19.2 MHz (div 7, t_high 10, t_low 12, cycle 26).
+    wr(qse, 0xe18, 0);                                 // SE_GSI_EVENT_EN
+    wr(qse, M_IRQ_CLEAR, 0xffffffff); wr(qse, S_IRQ_CLEAR, 0xffffffff);
+    wr(qse, DMA_TX_CLR, 0xffffffff); wr(qse, DMA_RX_CLR, 0xffffffff);
+    setClr(qse, 0x28, 0x7f, 0);                        // SE_GENI_CGC_CTRL
+    wr(qse, 0x24, 0x7f);                               // GENI_OUTPUT_CTRL
+    wr(qse, 0x20, 1);                                  // GENI_FORCE_DEFAULT_REG
+    setClr(qse, DMA_GENERAL_CFG, 0xf, 0);
+    wr(qse, SE_IRQ_EN, 0xf);
+    wr(qse, M_IRQ_EN, (1u << 0) | (1u << 1) | (1u << 2) | (1u << 3) | (1u << 5) | (1u << 10) | (1u << 11) | (1u << 12));
+    wr(qse, TX_PACK0, 0x0007F8FE); wr(qse, TX_PACK1, 0x000FFEFE);
+    wr(qse, RX_PACK0, 0x0007F8FE); wr(qse, RX_PACK1, 0x000FFEFE); wr(qse, BYTE_GRAN, 0);
+    wr(qse, DMA_MODE, 1);
+    wr(qse, CLK_SEL, level); wr(qse, M_CLK_CFG, (7u << 4) | 1); wr(qse, SCL_CNT, (10u << 20) | (12u << 10) | 26u);
+    const int id = regRead(kTop, 0x00), rev = regRead(kTop, 0x01);
+    gts8_usb_stats[27] = uint32_t(id & 0xff) | uint32_t(rev & 0xff) << 8;
+    LOG("i2c: SE5 fw %08x level %u, MAX77705 PMICID1 %d PMICREV %d", fw, level, id, rev);
+    return id < 0 ? -7 : 1;
+}
+
+// ---- VBUS: the MAX77705's boost when the port firmware sees a sink ----
+bool gVbusOn;
+unsigned gDetached, gWdtTicks;
+bool chargerUnlock() {
+    const int c6 = regRead(kCharger, 0xbd);
+    if (c6 < 0) return false;
+    if (((c6 >> 2) & 3) == 3) return true;
+    return regWrite(kCharger, 0xbd, uint8_t(c6 | 0x0c));   // CHGPROT = 3: the protected settings writable
+}
+void switchToAp() {
+    // CONTROL1_W (0x06) = COM_USB (0x09): D+/D- to the AP, written through the firmware's opcode window (0x21 data, 0x41 end).
+    static const uint8_t w1[3] = {0x21, 0x06, 0x09}, w2[2] = {0x41, 0x00};
+    if (i2cXfer(kUsbc, w1, 3, nullptr, 0) && i2cXfer(kUsbc, w2, 2, nullptr, 0)) gts8_usb_stats[25] = 0x109;
+}
+void boost(bool on) {
+    if (!chargerUnlock()) {LOG("vbus: charger lock not opened"); return;}
+    const int c2 = regRead(kCharger, 0xb9), c0 = regRead(kCharger, 0xb7);
+    if (c2 < 0 || c0 < 0) return;
+    if (on) {
+        regWrite(kCharger, 0xb9, uint8_t((c2 & ~0xc0) | 0x40));   // OTG_ILIM 900 mA
+        regWrite(kCharger, 0xb7, uint8_t(c0 | 0x0a));             // mode: OTG and boost on
+        switchToAp();
+        gts8_usb_stats[23] = gts8_usb_stats[23] + 1;
+    } else {
+        regWrite(kCharger, 0xb7, uint8_t(c0 & ~0x0a));
+    }
+    gVbusOn = on;
+    gts8_usb_stats[22] = on;
+    const int after = regRead(kCharger, 0xb7);
+    LOG("vbus: boost %s: CNFG_00 %02x -> %02x, CNFG_02 %02x", on ? "ON" : "off", c0, after, c2);
+}
+void vbusPoll() {
+    const int cc = regRead(kUsbc, 0x0a), bc = regRead(kUsbc, 0x08), c0 = regRead(kCharger, 0xb7), d0 = regRead(kCharger, 0xb3),
+              d2 = regRead(kCharger, 0xb5);
+    gts8_usb_stats[17] = uint32_t(cc); gts8_usb_stats[18] = uint32_t(bc); gts8_usb_stats[19] = uint32_t(c0);
+    gts8_usb_stats[20] = uint32_t(d0); gts8_usb_stats[21] = uint32_t(d2);
+    static unsigned slow;
+    if (!(slow++ % 20)) {gts8_usb_stats[34] = uint32_t(regRead(kCharger, 0xb9)); gts8_usb_stats[35] = uint32_t(regRead(kCharger, 0xbd));}
+    if (cc < 0 || c0 < 0 || d0 < 0) return;
+    const bool sink = (cc & 7) == 2;   // cc_SOURCE: this port sources, a sink (Rd) is on the cable
+    if (sink && !gVbusOn) {
+        if (((d0 >> 5) & 3) == 3) {
+            // CHGIN already valid: something else powers VBUS. Never drive against it.
+            gts8_usb_stats[32] = gts8_usb_stats[32] + 1;
+            return;
+        }
+        LOG("vbus: sink attached (CC_STATUS0 %02x, BC %02x)", cc, bc);
+        boost(true);
+        gDetached = 0;
+    } else if (!sink && gVbusOn) {
+        if (++gDetached >= 2) {LOG("vbus: sink gone (CC_STATUS0 %02x)", cc); boost(false);}
+    } else {
+        gDetached = 0;
+    }
+    // While the boost runs: the charger's watchdog fed every 10 s if it is on (CNFG_00 bit 4), or it restores its defaults.
+    if (gVbusOn && (c0 & 0x10) && ++gWdtTicks >= 20) {
+        gWdtTicks = 0;
+        const int c6 = regRead(kCharger, 0xbd);
+        if (c6 >= 0 && regWrite(kCharger, 0xbd, uint8_t((c6 & ~3) | 1))) gts8_usb_stats[26] = gts8_usb_stats[26] + 1;
+    }
+}
+}  // namespace
+
+// ---- The host controller's provider and Apple's xHCI class (QcomDwc3.cpp, host role only) ----
+class Gts8UsbNub : public IOService {
+    OSDeclareDefaultStructors(Gts8UsbNub)
+    IOInterruptAction action = nullptr;
+    OSObject *target = nullptr;
+    void *refcon = nullptr;
+    bool enabled = false;
+    static Gts8UsbNub *volatile active;
+    static void primary(void *) {
+        gts8_usb_stats[8] = gts8_usb_stats[8] + 1;
+        Gts8UsbNub *self = active;
+        if (self && self->action) self->action(self->target, self->refcon, self, 0);
+    }
+    void unmask() {if (armcpu_spi_mask) armcpu_spi_mask(kIrq, !enabled);}
+public:
+    IOReturn getInterruptType(int source, int *type) override {
+        if (source != 0 || !type) return kIOReturnNoInterrupt;
+        *type = kIOInterruptTypeLevel;
+        return kIOReturnSuccess;
+    }
+    IOReturn registerInterrupt(int source, OSObject *owner, IOInterruptAction handler, void *context) override {
+        if (source != 0 || !handler) return kIOReturnNoInterrupt;
+        if (action) return kIOReturnNoResources;
+        target = owner; refcon = context; action = handler; enabled = false;
+        active = this;
+        __asm__ volatile("dmb ish" ::: "memory");
+        static bool attached;
+        if (!attached) {
+            if (!armcpu_spi_attach || armcpu_spi_attach(kIrq, false, primary, nullptr, nullptr, nullptr) != kIOReturnSuccess) {
+                action = nullptr; active = nullptr; return kIOReturnNoResources;
+            }
+            attached = true;
+        }
+        unmask();
+        return kIOReturnSuccess;
+    }
+    IOReturn unregisterInterrupt(int source) override {
+        if (source != 0) return kIOReturnNoInterrupt;
+        enabled = false;
+        unmask();
+        action = nullptr; target = nullptr; refcon = nullptr;
+        return kIOReturnSuccess;
+    }
+    IOReturn enableInterrupt(int source) override {
+        if (source != 0) return kIOReturnNoInterrupt;
+        enabled = true;
+        unmask();
+        return kIOReturnSuccess;
+    }
+    IOReturn disableInterrupt(int source) override {
+        if (source != 0) return kIOReturnNoInterrupt;
+        enabled = false;
+        unmask();
+        return kIOReturnSuccess;
+    }
+};
+OSDefineMetaClassAndStructors(Gts8UsbNub, IOService)
+Gts8UsbNub *volatile Gts8UsbNub::active;
+
+class Gts8UsbXhci : public AppleUSBXHCI {
+    OSDeclareDefaultStructors(Gts8UsbXhci)
+public:
+    // An idle port lets the family take the controller to off, and nothing (no Type-C transport) would wake it: kPowerStateOn always.
+    uint32_t XHCI_DESIRED_POWER() override {return 3;}
+    // write-64-hi-lo-quirk: a 64-bit register is two 32-bit accesses, the high half written first.
+    uint64_t XHCI_READ64(void *base, uint32_t offset) override {
+        volatile uint32_t *at = reinterpret_cast<volatile uint32_t *>(static_cast<uint8_t *>(base) + offset);
+        const uint64_t low = at[0];
+        return low | (uint64_t)at[1] << 32;
+    }
+    void XHCI_WRITE64(void *base, uint32_t offset, uint64_t value) override {
+        volatile uint32_t *at = reinterpret_cast<volatile uint32_t *>(static_cast<uint8_t *>(base) + offset);
+        at[1] = (uint32_t)(value >> 32);
+        barrier();
+        at[0] = (uint32_t)value;
+        barrier();
+    }
+};
+OSDefineMetaClassAndStructors(Gts8UsbXhci, AppleUSBXHCI)
+
+namespace {
+Gts8UsbXhci *gHost;
+bool publishHost() {
+    Gts8UsbNub *nub = OSTypeAlloc(Gts8UsbNub);
+    IODeviceMemory *range = IODeviceMemory::withRange(kCore, 0x8000);   // DWC3_XHCI_REGS_END: the host registers below the global ones
+    OSArray *ranges = range ? OSArray::withObjects((const OSObject **)&range, 1) : nullptr;
+    OSData *zero = OSData::withBytes("\0\0\0\0", 4);
+    bool done = false;
+    if (nub && nub->init() && ranges && zero) {
+        nub->setDeviceMemory(ranges);
+        nub->setName("usb-host0");
+        nub->setProperty("bus-number", zero);
+        if (nub->attach(IOService::getPlatform())) {
+            nub->registerService();
+            Gts8UsbXhci *host = OSTypeAlloc(Gts8UsbXhci);
+            if (host && host->init() && host->attach(nub)) {
+                done = host->start(nub);
+                if (!done) host->detach(nub);
+                else gHost = host;
+            }
+            if (!done) OSSafeReleaseNULL(host);
+        }
+    }
+    gts8_usb_stats[7] = (gts8_usb_stats[7] & 0xffff0000u) | (done ? 1u : 2u);
+    OSSafeReleaseNULL(ranges); OSSafeReleaseNULL(range); OSSafeReleaseNULL(zero);
+    if (!done && nub) OSSafeReleaseNULL(nub);
+    return done;
+}
+void hostStats() {
+    const uint32_t cap = rd(xhciRegs, 0);
+    const vm_offset_t op = xhciRegs + (cap & 0xffu);
+    gts8_usb_stats[9] = rd(op, 0); gts8_usb_stats[10] = rd(op, 4);
+    gts8_usb_stats[11] = rd(op, 0x400); gts8_usb_stats[12] = rd(op, 0x410);
+    gts8_usb_stats[28] = rd(xhciRegs, 4);
+    if (gSmmuBank != 0xffffffffu) gts8_usb_stats[31] = rd(smmu, (gSmmuPages + gSmmuBank) * 4096u + 0x58);
+    if (gHost) gts8_usb_stats[15] = (uint32_t)gHost->getPowerState();
+    // What the system's stack enumerated: how many devices now, the last one's vendor and product (kept after it leaves).
+    OSDictionary *match = IOService::serviceMatching("IOUSBHostDevice");
+    OSIterator *devices = match ? IOService::getMatchingServices(match) : nullptr;
+    uint32_t count = 0;
+    while (OSObject *object = devices ? devices->getNextObject() : nullptr) {
+        ++count;
+        IORegistryEntry *entry = OSDynamicCast(IORegistryEntry, object);
+        OSNumber *vendor = entry ? OSDynamicCast(OSNumber, entry->getProperty("idVendor")) : nullptr;
+        OSNumber *product = entry ? OSDynamicCast(OSNumber, entry->getProperty("idProduct")) : nullptr;
+        if (vendor && product) gts8_usb_stats[14] = vendor->unsigned32BitValue() << 16 | (product->unsigned32BitValue() & 0xffffu);
+    }
+    if (count != gts8_usb_stats[13]) LOG("devices: %u (last %04x:%04x)", count, gts8_usb_stats[14] >> 16, gts8_usb_stats[14] & 0xffff);
+    gts8_usb_stats[13] = count;
+    OSSafeReleaseNULL(devices); OSSafeReleaseNULL(match);
+}
+bool bringUp() {
+    stage(1);
+    globals = ml_io_map(kGlobals, 0x1000); xhciRegs = ml_io_map(kCore, 0x1000); scratch = ml_io_map(kQscratch & ~0xfffull, 0x1000);
+    hsphy = ml_io_map(kHsPhy, 0x1000);
+    const vm_offset_t eud = ml_io_map(kEud, 0x1000);
+    if (!gcc || !tlmm || !globals || !xhciRegs || !scratch || !hsphy || !smmu || !eud) {stage(-1); return false;}
+    scratch += kQscratch & 0xfff;
+    gts8_usb_stats[5] = rd(eud, 0);
+    if (gts8_usb_stats[5] & 1u) LOG("EUD is enabled (%08x): the HS lines may be held by the debug hub", gts8_usb_stats[5]);
+    stage(2);
+    if (!powerRails()) LOG("rails: not confirmed on, going on");
+    stage(3);
+    if (!gdscOn(0x49004)) {LOG("gdsc usb30_prim stays off (%08x)", gts8_usb_stats[3]); stage(-3); return false;}
+    stage(4);
+    if (!clocksAndResets()) {stage(-4); return false;}
+    stage(5);
+    if (!smmuIdentity()) {stage(-5); return false;}
+    stage(6);
+    hsPhyInit();
+    IOSleep(2);
+    glueHost();
+    stage(7);
+    const uint32_t id = rd(globals, 0x120);
+    gts8_usb_stats[1] = id;
+    if ((id & 0xffff0000u) != 0x55330000u && (id & 0xffff0000u) != 0x33310000u && (id & 0xffff0000u) != 0x33320000u) {
+        LOG("core: GSNPSID %08x is not a DWC3", id); stage(-7); return false;
+    }
+    coreHost();
+    stage(8);
+    LOG("core %08x in host mode: GCTL %08x GUSB2PHYCFG %08x HCSPARAMS1 %08x, HS PHY %06x", id, gts8_usb_stats[29], gts8_usb_stats[30],
+        rd(xhciRegs, 4), gts8_usb_stats[6]);
+    return true;
+}
+void usbThread(void *, wait_result_t) {
+    thread_set_thread_name(current_thread(), "gts8-usb");
+    // After the touch start (the apps SMMU stream table has no lock between its users) and the root mount.
+    for (unsigned t = 0; t < 300 && !gts8_input_done; ++t) IOSleep(100);
+    for (unsigned t = 0; t < 1200 && !rootvnode; ++t) IOSleep(100);
+    IOSleep(3000);
+    tlmm = ml_io_map(kTlmm, 0x300000); gcc = ml_io_map(kGcc, 0x1f0000); smmu = ml_io_map(kSmmu, 0xd0000);
+    const int i2c = gcc && tlmm && smmu ? i2cInit() : -1;
+    gts8_usb_stats[16] = uint32_t(i2c);
+    if (i2c == 1) vbusPoll();
+    if (bringUp()) {
+        // AppleUSBXHCI has no personality that matches here: its load runs its constructors and IOUSBHostFamily's.
+        const OSReturn loaded = OSKextLoadKextWithIdentifier("com.apple.driver.usb.AppleUSBXHCI");
+        gts8_usb_stats[7] = uint32_t(loaded) << 16;
+        void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+        if (!handle) stage(-9);
+        else {
+            gts8_usb_static_init();
+            if (OSMetaClass::postModLoad(handle)) stage(-10);
+            else {
+                stage(11);
+                const bool started = publishHost();
+                stage(started ? 12 : -11);
+                LOG("AppleUSBXHCI load %x, host controller %s", loaded, started ? "started" : "FAILED to start");
+            }
+        }
+    }
+    for (unsigned tick = 0;; ++tick) {
+        if (i2c == 1) vbusPoll();
+        if (gts8_usb_stats[0] == 12 && !(tick & 1)) hostStats();
+        IOSleep(500);
+    }
+}
+}  // namespace
+
+// The late display probe (LegacyDisplayProbe27.cpp) calls this; gts8-usb=1 runs the port as a host.
+extern "C" void gts8_usb_start(void) {
+    unsigned mode = 0;
+    if (!PE_parse_boot_argn("gts8-usb", &mode, sizeof mode) || !mode) return;
+    static bool started;
+    if (started) return;
+    started = true;
+    thread_t thread = THREAD_NULL;
+    if (kernel_thread_start(usbThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+}
