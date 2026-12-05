@@ -498,7 +498,7 @@ void ccConfigure(const char *why) {
 // ---- VBUS: the MAX77705's boost when the port firmware sees a sink ----
 bool gVbusOn, gLinkSeen;
 // OTG_ILIM code (1 = 900 mA), the last VBADC logged with the boost on, polls with a bypass overcurrent in a row.
-unsigned gIlim = 1, gLastVbadc = 0xff, gBypTicks;
+unsigned gIlim = 1, gLastVbadc = 0xff, gBypTicks, gOverTicks;
 uint64_t gHoldOffUntil;   // mach time before which a sink does not turn the boost on again (after a protection stop)
 unsigned gDetached, gWdtTicks;
 uint64_t gBoostTicks;   // 500 ms polls with the boost on
@@ -536,7 +536,7 @@ void boost(bool on) {
         if (gSavedCnfg12 >= 0) regWrite(kCharger, 0xc3, uint8_t(gSavedCnfg12));
     }
     gVbusOn = on;
-    gBoostTicks = 0; gLinkSeen = false; gDetached = 0; gBypTicks = 0;
+    gBoostTicks = 0; gLinkSeen = false; gDetached = 0; gBypTicks = 0; gOverTicks = 0;
     if (!on) gts8_usb_stats[44] = 0;
     gts8_usb_stats[22] = on;
     LOG("vbus: boost %s: CNFG_00 %02x -> %02x, CNFG_02 %02x -> %02x, CNFG_11 %02x -> %02x, CNFG_12 %02x -> %02x", on ? "ON" : "off", c0,
@@ -657,7 +657,10 @@ void vbusPoll() {
             // Samsung's max77705_bypass_irq does at once. Either holds the boost off for 30 s.
             const unsigned vbadc = st1 >= 0 ? (st1 >> 4) & 15 : 0;
             gBypTicks = (d2 & 1) ? gBypTicks + 1 : 0;
-            if (vbadc >= 3 || gBypTicks >= 10) {
+            // v83: one reading of VBADC 3 (5.5-6.5 V) right after the boost came on with a C device cut it; an overshoot. VBADC 3 must
+            // hold for two polls (500 ms); VBADC >= 4 (above 6.5 V) still cuts at once.
+            gOverTicks = vbadc >= 3 ? gOverTicks + 1 : 0;
+            if (vbadc >= 4 || gOverTicks >= 2 || gBypTicks >= 10) {
                 LOG("vbus: %s (VBADC %u, DETAILS_02 %02x): boost off, 30 s hold", vbadc >= 3 ? "VBUS above 5.5 V" : "bypass overcurrent for 5 s",
                     vbadc, d2 & 0xff);
                 boost(false);
@@ -808,7 +811,9 @@ void hostStats() {
         // a clean+invalidate of its line: a difference means the controller's writes did not reach the CPU's view (no coherence), which
         // Apple's driver, doing no cache maintenance, cannot see.
         const uint32_t rts = rd(xhciRegs, 0x18) & ~0x1fu, cmd = rd(op, 0), sts = rd(op, 4);
-        if (rts && rts + 0x40 <= 0x1000) {
+        static bool rtsBad;
+        if (!(rts && rts + 0x20 + 32 * 8 <= 0x8000) && !rtsBad) {rtsBad = true; LOG("xhci: RTSOFF %08x outside the window", rd(xhciRegs, 0x18));}
+        if (rts && rts + 0x20 + 32 * 8 <= 0x8000) {
             const uint32_t iman = rd(xhciRegs, rts + 0x20);
             const uint64_t erdp = rd(xhciRegs, rts + 0x38) | uint64_t(rd(xhciRegs, rts + 0x3c)) << 32;
             static uint32_t lastIman = 0xffffffffu, lastErdp, lastCmd, lastSts;
@@ -838,7 +843,7 @@ void hostStats() {
                     probed ? "" : " (not read)");
                 // Every interrupter the controller has (HCSPARAMS1 MaxIntrs, bits 18:8): Apple's driver may put its event rings on others.
                 const unsigned intrs = (rd(xhciRegs, 4) >> 8) & 0x7ff;
-                for (unsigned i = 0; i < intrs && i < 8 && rts + 0x20 + 32 * i + 0x20 <= 0x1000; ++i) {
+                for (unsigned i = 0; i < intrs && i < 8 && rts + 0x20 + 32 * i + 0x20 <= 0x8000; ++i) {
                     const uint32_t b = rts + 0x20 + 32 * i;
                     LOG("xhci: interrupter %u: IMAN %08x IMOD %08x ERSTSZ %08x ERSTBA %08x%08x ERDP %08x%08x", i, rd(xhciRegs, b), rd(xhciRegs, b + 4),
                         rd(xhciRegs, b + 8), rd(xhciRegs, b + 0x14), rd(xhciRegs, b + 0x10), rd(xhciRegs, b + 0x1c), rd(xhciRegs, b + 0x18));
@@ -867,7 +872,7 @@ void hostStats() {
 }
 bool bringUp() {
     stage(1);
-    globals = ml_io_map(kGlobals, 0x1000); xhciRegs = ml_io_map(kCore, 0x1000); scratch = ml_io_map(kQscratch & ~0xfffull, 0x1000);
+    globals = ml_io_map(kGlobals, 0x1000); xhciRegs = ml_io_map(kCore, 0x8000);   // the whole xHCI window: the runtime registers may lie past the first page scratch = ml_io_map(kQscratch & ~0xfffull, 0x1000);
     hsphy = ml_io_map(kHsPhy, 0x1000);
     const vm_offset_t eud = ml_io_map(kEud, 0x1000);
     if (!gcc || !tlmm || !globals || !xhciRegs || !scratch || !hsphy || !smmu || !eud) {stage(-1); return false;}
@@ -940,6 +945,8 @@ void usbThread(void *, wait_result_t) {
                 const bool started = publishHost();
                 stage(started ? 12 : -11);
                 LOG("AppleUSBXHCI load %x, host controller %s", loaded, started ? "started" : "FAILED to start");
+                LOG("xhci: CAPLENGTH/HCIVERSION %08x HCSPARAMS1 %08x HCSPARAMS2 %08x HCCPARAMS1 %08x DBOFF %08x RTSOFF %08x HCCPARAMS2 %08x",
+                    rd(xhciRegs, 0), rd(xhciRegs, 4), rd(xhciRegs, 8), rd(xhciRegs, 0x10), rd(xhciRegs, 0x14), rd(xhciRegs, 0x18), rd(xhciRegs, 0x1c));
             }
         }
     }
