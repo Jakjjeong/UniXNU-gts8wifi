@@ -1126,6 +1126,52 @@ void shimPass() {
         }
     }
 }
+// Port watch: PORTSC 1 and 2 sampled every millisecond, each change logged with a millisecond timestamp (with PORTPMSC/PORTLI),
+// at most 400 lines. v92: after the connect PORTSC reads 0x0e000663 (PED 1, FS, PLS 3 = U3) through every attempt, and a USB 2 port
+// in U3 runs no transfers. gts8-usb-u0 (default 1): a connected, enabled port seen in U3 is resumed as xHCI 4.15.2.3 has software do
+// it for USB 2: PLS = Resume (15) with LWS, 20 ms, then PLS = U0 with LWS; at most once a second per port, each logged.
+constexpr uint32_t kPortRO = 1u << 0 | 1u << 3 | 0xfu << 10 | 1u << 30, kPortRWS = 0xfu << 5 | 1u << 9 | 3u << 14 | 7u << 25;
+uint64_t msNow() {uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns / 1000000;}
+void portWrite(vm_offset_t reg, uint32_t pls) {
+    const uint32_t v = rd(reg, 0);
+    wr(reg, 0, ((v & kPortRO) | (v & kPortRWS) | 1u << 16) & ~(0xfu << 5) | (pls & 15u) << 5);   // LWS with the new PLS; no RW1C bit set
+}
+void portThread(void *, wait_result_t) {
+    thread_set_thread_name(current_thread(), "gts8-usb-port");
+    unsigned u0 = 1;
+    PE_parse_boot_argn("gts8-usb-u0", &u0, sizeof u0);
+    LOG("port: watch every 1 ms, U3 resume %s (gts8-usb-u0)", u0 ? "on" : "off");
+    uint32_t last[2] = {0xffffffffu, 0xffffffffu};
+    uint64_t lastResume[2] = {};
+    unsigned lines = 0;
+    for (;;) {
+        const uint32_t cap = rd(xhciRegs, 0);
+        const vm_offset_t op = xhciRegs + (cap & 0xffu);
+        for (unsigned p = 0; p < 2; ++p) {
+            const vm_offset_t reg = op + 0x400 + 0x10 * p;
+            const uint32_t v = rd(reg, 0);
+            if (v != last[p] && lines < 400) {
+                ++lines;
+                LOG("port %u @%llu ms: PORTSC %08x (CCS %u PED %u PR %u PLS %u PP %u speed %u CSC %u PEC %u PRC %u PLC %u) PMSC %08x LI %08x", p + 1,
+                    msNow(), v, v & 1u, (v >> 1) & 1u, (v >> 4) & 1u, (v >> 5) & 15u, (v >> 9) & 1u, (v >> 10) & 15u, (v >> 17) & 1u, (v >> 18) & 1u,
+                    (v >> 21) & 1u, (v >> 22) & 1u, rd(reg, 4), rd(reg, 8));
+            }
+            last[p] = v;
+            if (u0 && (v & 3u) == 3u && ((v >> 5) & 15u) == 3u && !(v & (1u << 4))) {
+                const uint64_t now = msNow();
+                if (now - lastResume[p] >= 1000) {
+                    lastResume[p] = now;
+                    portWrite(reg, 15);
+                    IOSleep(20);
+                    portWrite(reg, 0);
+                    IOSleep(2);
+                    LOG("port %u @%llu ms: U3 -> resume -> U0 written, PORTSC now %08x", p + 1, msNow(), rd(reg, 0));
+                }
+            }
+        }
+        IOSleep(1);
+    }
+}
 void shimThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "gts8-usb-shim");
     for (;;) {
@@ -1219,6 +1265,10 @@ void usbThread(void *, wait_result_t) {
                 stage(11);
                 const bool started = publishHost();
                 stage(started ? 12 : -11);
+                if (started) {
+                    thread_t pt = THREAD_NULL;
+                    if (kernel_thread_start(portThread, nullptr, &pt) == KERN_SUCCESS) thread_deallocate(pt);
+                }
                 unsigned shim = 1;
                 PE_parse_boot_argn("gts8-usb-shim", &shim, sizeof shim);
                 if (started && shim) {
