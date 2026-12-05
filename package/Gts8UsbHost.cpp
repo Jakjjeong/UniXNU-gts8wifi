@@ -729,57 +729,73 @@ void vbusPoll() {
 }  // namespace
 
 // ---- The host controller's provider and Apple's xHCI class (QcomDwc3.cpp, host role only) ----
+// v94: Apple's TRBs carry Interrupter Target 1 (dword 2 bits 31:22): transfer completions go to interrupter 1 (of the 3 HCSPARAMS1
+// offers), commands and port changes to 0. On a Mac each interrupter has its own MSI vector; this nub gave Apple one source, so
+// interrupter 1's events were never handled and every transfer ended in Apple's 5 s timeout (code 27) although it had run.
+// Now the nub offers kSources sources, all on the one SPI 133 (the DWC3 ORs its interrupters onto it): every interrupt calls every
+// registered, enabled source's handler, and each checks its own interrupter. The line is unmasked only while every registered source
+// is enabled (a level source that Apple disables until its work loop runs must not leave the line asserted and unmasked).
+constexpr int kSources = 4;
 class Gts8UsbNub : public IOService {
     OSDeclareDefaultStructors(Gts8UsbNub)
-    IOInterruptAction action = nullptr;
-    OSObject *target = nullptr;
-    void *refcon = nullptr;
-    bool enabled = false;
+    IOInterruptAction action[kSources] = {};
+    OSObject *target[kSources] = {};
+    void *refcon[kSources] = {};
+    bool enabled[kSources] = {};
     static Gts8UsbNub *volatile active;
     static void primary(void *) {
         gts8_usb_stats[8] = gts8_usb_stats[8] + 1;
         Gts8UsbNub *self = active;
-        if (self && self->action) self->action(self->target, self->refcon, self, 0);
+        if (!self) return;
+        for (int i = 0; i < kSources; ++i)
+            if (self->action[i] && self->enabled[i]) self->action[i](self->target[i], self->refcon[i], self, i);
     }
-    void unmask() {if (armcpu_spi_mask) armcpu_spi_mask(kIrq, !enabled);}
+    void unmask() {
+        bool any = false, all = true;
+        for (int i = 0; i < kSources; ++i) if (action[i]) {any = true; all = all && enabled[i];}
+        if (armcpu_spi_mask) armcpu_spi_mask(kIrq, !(any && all));
+    }
 public:
     IOReturn getInterruptType(int source, int *type) override {
-        if (source != 0 || !type) return kIOReturnNoInterrupt;
+        if (source < 0 || source >= kSources || !type) return kIOReturnNoInterrupt;
         *type = kIOInterruptTypeLevel;
         return kIOReturnSuccess;
     }
     IOReturn registerInterrupt(int source, OSObject *owner, IOInterruptAction handler, void *context) override {
-        if (source != 0 || !handler) return kIOReturnNoInterrupt;
-        if (action) return kIOReturnNoResources;
-        target = owner; refcon = context; action = handler; enabled = false;
+        if (source < 0 || source >= kSources || !handler) return kIOReturnNoInterrupt;
+        if (action[source]) return kIOReturnNoResources;
+        target[source] = owner; refcon[source] = context; enabled[source] = false;
+        __asm__ volatile("dmb ish" ::: "memory");
+        action[source] = handler;
         active = this;
         __asm__ volatile("dmb ish" ::: "memory");
         static bool attached;
         if (!attached) {
             if (!armcpu_spi_attach || armcpu_spi_attach(kIrq, false, primary, nullptr, nullptr, nullptr) != kIOReturnSuccess) {
-                action = nullptr; active = nullptr; return kIOReturnNoResources;
+                action[source] = nullptr; return kIOReturnNoResources;
             }
             attached = true;
         }
+        LOG("nub: interrupt source %d registered", source);
         unmask();
         return kIOReturnSuccess;
     }
     IOReturn unregisterInterrupt(int source) override {
-        if (source != 0) return kIOReturnNoInterrupt;
-        enabled = false;
+        if (source < 0 || source >= kSources) return kIOReturnNoInterrupt;
+        enabled[source] = false;
+        action[source] = nullptr; target[source] = nullptr; refcon[source] = nullptr;
         unmask();
-        action = nullptr; target = nullptr; refcon = nullptr;
         return kIOReturnSuccess;
     }
     IOReturn enableInterrupt(int source) override {
-        if (source != 0) return kIOReturnNoInterrupt;
-        enabled = true;
+        if (source < 0 || source >= kSources) return kIOReturnNoInterrupt;
+        enabled[source] = true;
         unmask();
         return kIOReturnSuccess;
     }
     IOReturn disableInterrupt(int source) override {
-        if (source != 0) return kIOReturnNoInterrupt;
-        enabled = false;
+        if (source < 0 || source >= kSources) return kIOReturnNoInterrupt;
+        enabled[source] = false;
         unmask();
         return kIOReturnSuccess;
     }
@@ -1187,6 +1203,22 @@ void portThread(void *, wait_result_t) {
                     portWrite(reg, 0);
                     IOSleep(2);
                     LOG("port %u @%llu ms: U3 -> resume -> U0 written, PORTSC now %08x", p + 1, msNow(), rd(reg, 0));
+                }
+            }
+        }
+        {
+            // An interrupter other than 0 with IMAN.IP set for more than 50 ms: nobody handles it (logged at most every 5 s).
+            static uint64_t pendingSince[4], lastSaid[4];
+            const uint32_t rts = rd(xhciRegs, 0x18) & ~0x1fu;
+            for (unsigned i = 1; i < 4 && rts && rts + 0x20 + 32 * i + 0x20 <= 0x8000; ++i) {
+                const uint32_t iman = rd(xhciRegs, rts + 0x20 + 32 * i);
+                const uint64_t now = msNow();
+                if (!(iman & 1u)) {pendingSince[i] = 0; continue;}
+                if (!pendingSince[i]) pendingSince[i] = now;
+                if (now - pendingSince[i] > 50 && now - lastSaid[i] > 5000) {
+                    lastSaid[i] = now;
+                    LOG("xhci: interrupter %u IMAN %08x pending for %llu ms, ERDP %08x%08x", i, iman, now - pendingSince[i],
+                        rd(xhciRegs, rts + 0x20 + 32 * i + 0x1c), rd(xhciRegs, rts + 0x20 + 32 * i + 0x18));
                 }
             }
         }
