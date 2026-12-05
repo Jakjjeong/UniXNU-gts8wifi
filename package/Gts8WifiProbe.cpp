@@ -25,7 +25,8 @@
 //
 // Rails are only read. The WCN6855 bucks (smpe2, smpb10/11/12, smpc1) also feed other SoC blocks: voting them hung the whole
 // system on the device (v70), so nothing here votes them. Only the PCIe PHY LDOs (ldob5 0.88 V, ldob6 1.2 V) are voted, and only
-// when the PMIC answers and says they are off; a rail that cannot be read is left alone.
+// when the PMIC answers and says they are off; a rail that cannot be read is left alone. One opt-in exception: gts8-wifi-aon=1
+// votes smpe2 (pmr735a S2, the vendor DT's vdd-wlan-aon, which no other consumer in that DT uses) on, and nothing else (aonVote).
 //
 // Not here yet: M3 (QRTR over MHI channels 20/21, QMI, M3 and board data, WMI, the interface, scans) and M4 (association, DHCP): the
 // mainline ath11k + mac80211 + cfg80211 stack would come in through the same shim as UniXNU-sheng's Ath12kWifi.
@@ -78,7 +79,7 @@ enum Step : int {
   kMission = 25,
 };
 
-unsigned gMode, gDelay = 20, gGen = 2, gRetry = 2, gWlanLow = 150, gXoHold;
+unsigned gMode, gDelay = 20, gGen = 2, gRetry = 2, gWlanLow = 150, gXoHold, gAonVote;
 vm_offset_t gcc, parf, phy, dbi, atu, cfg, smmu, spmiCore, spmiObs, bar, tlmmPin[7];
 uint32_t gBarBytes;
 void stage(int s) { gts8_wifi_stats[0] = uint32_t(s); }
@@ -258,6 +259,40 @@ bool rpmhVote(unsigned mask, bool bcm) {
   return ok;
 }
 
+// gts8-wifi=<n> with gts8-wifi-aon=1 only: smpe2 (pmr735a S2) on at 1.012 V through the apps RSC, before WLAN_EN rises. In the vendor
+// DT its one consumer is cnss vdd-wlan-aon (qcom,vdd-wlan-aon-config 1012000 uV); Bluetooth's supplies do not include it, so with
+// Android's cnss absent nothing turns it on. It is the only rail this probe ever votes besides the PCIe PHY LDOs. The regulator
+// peripherals are not in the apps SPMI APID map (v75), so its state cannot be read back; cmd-db's entry and the TCS registers are
+// logged before the vote and the TCS once it is sent.
+void aonVote() {
+  constexpr uint32_t kAonMv = 1012;
+  uint8_t *db = static_cast<uint8_t *>(IOMallocData(kCmdDbSize));
+  const vm_offset_t dbw = ml_io_map(kCmdDb, kCmdDbSize), rsc = ml_io_map(kRsc, 0x10000);
+  if (!db || !dbw || !rsc) { LOG("aon: cmd-db or RSC not mapped, smpe2 NOT voted"); if (db) IOFreeData(db, kCmdDbSize); return; }
+  for (uint32_t i = 0; i < kCmdDbSize; i += 4) { const uint32_t w = rd(dbw, i); memcpy(db + i, &w, 4); }
+  QcomRpmhResource res;
+  const int found = qcom_cmd_db_find(db, kCmdDbSize, "smpe2", &res);
+  IOFreeData(db, kCmdDbSize);
+  if (found) { LOG("aon: smpe2 not in cmd-db (%d), NOT voted", found); return; }
+  LOG("aon: cmd-db smpe2 at %05x, %u aux words: %04x %04x %04x %04x", res.address, res.level_count, res.levels[0], res.levels[1],
+      res.levels[2], res.levels[3]);
+  const QcomRscLayout l = qcom_rsc_layout(rd(rsc, 0));
+  const uint32_t base = 0xd00 + l.tcs_stride * kTcs;
+  auto tcsLog = [&](const char *when) {
+    LOG("aon: TCS %u %s: drv id %08x control %08x status %08x enable %08x cmd0 addr %05x data %08x, irq status %08x", kTcs, when,
+        rd(rsc, 0), rd(rsc, base + l.control), rd(rsc, base + l.status), rd(rsc, base + l.cmd_enable), rd(rsc, base + l.cmd_addr),
+        rd(rsc, base + l.cmd_data), rd(rsc, 0xd00 + l.irq_status));
+  };
+  tcsLog("before");
+  // mode (HPM), voltage, enable, as the RPMh regulator driver sends them; one request each
+  const uint32_t a[3] = {res.address + 8, res.address, res.address + 4}, v[3] = {7, kAonMv, 1};
+  LOG("aon: voting smpe2 mode 7 at %05x, %u mV at %05x, enable at %05x", a[0], kAonMv, a[1], a[2]);
+  rpmhSend(a, v, 3);
+  tcsLog("after");
+  IOSleep(10);
+  LOG("aon: smpe2 voted on (%u mV)", kAonMv);
+}
+
 // ---- Firmware: gts8-firmware/wifi/<name> entries of the addon (NGPUADD2, as Gts8BluetoothProbe.cpp reads them), else a file ----
 struct FirmwareFile { char name[40]; uint8_t *data; uint32_t size; };
 FirmwareFile gFiles[8];
@@ -366,6 +401,7 @@ bool powerAndLink() {
     if ((off & (1u << i)) && kRails[i].phy) vote |= 1u << i;
   if (off & ~vote) LOG("rails: %x read off; WCN6855 rails are never voted here (Bluetooth runs on them)", off & ~vote);
   if (vote) { rpmhVote(vote, false); IOSleep(5); readRails(); }
+  if (gAonVote) aonVote();
 
   // 2. WLAN_EN: PERST# held low, CLKREQ# to its PCIe function, WAKE# an input; WLAN_EN low 150 ms (the chip may still run what an earlier
   // start left), then high with the XO request raised around the edge (cnss: xo-clk-gpio), and the power-up delay.
@@ -905,7 +941,8 @@ void wifiThread(void *, wait_result_t) {
   bool mapped = gcc && parf && phy && dbi && atu && cfg && smmu && spmiCore && spmiObs;
   for (unsigned i = 0; i < 7; ++i) mapped = mapped && tlmmPin[i];
   if (!mapped) { LOG("stop: registers not mapped"); stage(-kLooked); thread_terminate(current_thread()); return; }
-  LOG("start (gts8-wifi=%u, delay %u s, Gen%u target, %u link attempts, WLAN_EN low %u ms; rails read only)", gMode, gDelay, gGen, gRetry, gWlanLow);
+  LOG("start (gts8-wifi=%u, delay %u s, Gen%u target, %u link attempts, WLAN_EN low %u ms, XO hold %u, smpe2 vote %u)", gMode, gDelay, gGen,
+      gRetry, gWlanLow, gXoHold, gAonVote);
   look();
   if (gMode == 1) readRails();
   stage(kLooked);
@@ -947,6 +984,7 @@ extern "C" void gts8_wifi_start(void) {
   if (PE_parse_boot_argn("gts8-wifi-delay", &value, sizeof(value)) && value <= 600) gDelay = value;
   if (PE_parse_boot_argn("gts8-wifi-gen", &value, sizeof(value)) && value >= 1 && value <= 3) gGen = value;
   if (PE_parse_boot_argn("gts8-wifi-xo", &value, sizeof(value))) gXoHold = value == 1;
+  if (PE_parse_boot_argn("gts8-wifi-aon", &value, sizeof(value))) gAonVote = value == 1;
   if (PE_parse_boot_argn("gts8-wifi-retry", &value, sizeof(value)) && value >= 1 && value <= 5) gRetry = value;
   if (PE_parse_boot_argn("gts8-wifi-wlan-low", &value, sizeof(value)) && value <= 2000) gWlanLow = value;
   if (gMode >= 4) preloadFirmware();
