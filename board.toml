@@ -149,10 +149,11 @@ remove = ["payload.runtime", "payload.install"]
 include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot", "ShengUfs", "RamBlock", "AppleKeyStoreState", "GopFramebuffer", "ArmSmmu4K", "AdrenoFirmware", "AdrenoPM4"]
 
 [os_overrides."macos-27.3-26C5035r".kernel]
+# build-gts8-wifi.py: Wi-Fi (package/Gts8WifiProbe.cpp, gts8-wifi=<n>) into build/gts8-wifi/libGts8Wifi.a, force-loaded by the defconfig.
 defconfig = "gts8wifi_macos_defconfig"
 config_fragments = ["arch:configs/common.config", "os:configs/macos.config"]
 patch_series = ["arch:patches/xnu/series", "soc:patches/xnu-12377/series", "os:patches/xnu/series", "device:patches/xnu-macos/series"]
-archives = ["build-corecrypto-14.py", "build-corecrypto-14.py --namespace", "component:ArmDTPlatform", "component:ArmCpu", "build-libpthread-kernel.py", "component:ShengUfs", "component:RamBlock", "component:SoftwareAES", "component:AppleKeyStoreState", "build-gop-legacy-display-27.py", "build-macos-stubs.py", "build-adreno730.py"]
+archives = ["build-corecrypto-14.py", "build-corecrypto-14.py --namespace", "component:ArmDTPlatform", "component:ArmCpu", "build-libpthread-kernel.py", "component:ShengUfs", "component:RamBlock", "component:SoftwareAES", "component:AppleKeyStoreState", "build-gop-legacy-display-27.py", "build-macos-stubs.py", "build-adreno730.py", "build-gts8-wifi.py"]
 
 [os_overrides."macos-27.3-26C5035r".payload]
 # The signed policy headers of the three root windows (VROOTB01), built from scripts/policies/macos-27.3-26C5035r.

@@ -550,6 +550,7 @@ extern char native_touch_stage_name[32] __attribute__((weak_import));
 extern volatile uint32_t native_hid_stage __attribute__((weak_import));
 extern volatile uint32_t native_hid_touch_status __attribute__((weak_import));
 extern volatile uint32_t gts8_usb_stats[36];   // Gts8UsbHost.cpp (gts8-usb=1)
+void gts8_wifi_report(void) __attribute__((weak_import));   // Gts8WifiProbe.cpp (gts8-wifi=<n>)
 }
 extern "C" int sync(proc_t, void *, int32_t *) __attribute__((weak_import));
 extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
@@ -717,6 +718,8 @@ void gts8LogThread(void *, wait_result_t)
                            u[13], u[14] >> 16, u[14] & 0xffff, (int)u[16], u[27], u[17], u[18], u[19], u[20], u[21], u[34], u[35],
                            u[22], u[23], u[32], u[25], u[26], u[24], u[33]);
             }
+            // Wi-Fi (Gts8WifiProbe.cpp): PCIe link, MHI, firmware, interface, scan results and association.
+            if (gts8_wifi_report) gts8_wifi_report();
             if (gts8_gpu_text_dump) gts8_gpu_text_dump();
             if (gts8_sample_process) {
                 gts8_sample_process("WindowServer");
@@ -801,12 +804,15 @@ static void gts8InputThread(void *, wait_result_t) {
 extern "C" void gts8_bluetooth_start(void);
 // USB-C host (Gts8UsbHost.cpp, gts8-usb=1): its thread waits for gts8_input_done and the root mount.
 extern "C" void gts8_usb_start(void);
+// Wi-Fi (Gts8WifiProbe.cpp, gts8-wifi=<n>): its firmware is copied from the addon now; the bring-up thread waits for gts8_input_done.
+extern "C" void gts8_wifi_start(void) __attribute__((weak_import));
 void native_legacy_display_late_probe(void) {
     gts8_log_start();
     gts8_ethernet_probe();
     gts8GpuStart();
     gts8_bluetooth_start();
     gts8_usb_start();
+    if (gts8_wifi_start) gts8_wifi_start();
     {thread_t thread = THREAD_NULL; if (kernel_thread_start(gts8InputThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);}
     // gts8wifi: no board drivers start here. The key store (native_keystore_probe) is published by BootWatchdogPolicy.c on macOS;
     // buttons, CPU frequency, Wi-Fi and audio are not built for macOS yet; Bluetooth is at M0 (bluetooth=1), USB host with gts8-usb=1.

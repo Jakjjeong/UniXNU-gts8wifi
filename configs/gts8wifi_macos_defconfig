@@ -9,8 +9,8 @@ CONFIG_XNU_DT_PANIC_REGION=y
 CONFIG_XNU_ARMVIRT_PLATFORM=n
 CONFIG_XNU_KERNEL_CHAINED_FIXUPS=y
 # Source storage (component:ShengUfs on arm64e: build-sheng-source-storage.py from package/ and drivers/ShengUfs), plus
-# the definitions no selected component provides (scripts/build-macos-stubs.py).
-CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/sheng-source-storage/libShengSourceStorage.a -Wl,-force_load,{tree}/build/gts8-macos-stubs/libGts8MacosStubs.a"
+# the definitions no selected component provides (scripts/build-macos-stubs.py), and Wi-Fi (scripts/build-gts8-wifi.py).
+CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/sheng-source-storage/libShengSourceStorage.a -Wl,-force_load,{tree}/build/gts8-macos-stubs/libGts8MacosStubs.a -Wl,-force_load,{tree}/build/gts8-wifi/libGts8Wifi.a"
 # The boot image carries the signed policy headers; their hash tables are userdata objects (OS.vroot, SystemOS.vroot,
 # App.vroot).
 CONFIG_XNU_SOURCE_STORAGE_TABLES="userdata"
