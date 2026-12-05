@@ -869,6 +869,7 @@ void dumpContexts(const char *what, uint64_t pa, unsigned count, unsigned ctx) {
 // endpoint (bits 20:16), the TRB pointer. Types: 32 transfer, 33 command completion, 34 port status change; codes: 1 success,
 // 4 USB transaction error, 5 TRB error, 6 stall, 13 short packet, 17 parameter error, 19 context state error, 21 event ring full.
 // The ERST entry (segment base, size) is logged once, with a note if ERDP lies outside it.
+unsigned gOkLogs;
 void dumpEvents(uint64_t erstba, uint64_t erdp) {
     static bool erstLogged;
     static uint64_t lastDeq;
@@ -932,6 +933,25 @@ void dumpEvents(uint64_t erstba, uint64_t erdp) {
                 LOG("xhci: ring @%llx%s: %08x %08x %08x %08x (type %u, C %u)", r, r == trbAt ? " (stopped here)" : "", q[0], q[1], q[2], q[3],
                     (q[3] >> 10) & 63u, q[3] & 1u);
             }
+            // The request it belongs to: back from the stopped TRB to the nearest Setup TRB (at most 8), decoded.
+            for (unsigned back = 0; back <= 8 && trbAt >= 16 * back; ++back) {
+                uint32_t q[4] = {};
+                if (!readPhys(trbAt - 16 * back, q, 16)) break;
+                if (((q[3] >> 10) & 63u) == 2) {
+                    LOG("xhci: stopped request (Setup %u TRBs back): bmRequestType %02x bRequest %02x wValue %04x wIndex %04x wLength %u", back,
+                        q[0] & 0xff, (q[0] >> 8) & 0xff, q[0] >> 16, q[1] & 0xffff, q[1] >> 16);
+                    break;
+                }
+            }
+            // The port and the endpoint at that moment.
+            const uint32_t cap = rd(xhciRegs, 0);
+            const vm_offset_t op = xhciRegs + (cap & 0xffu);
+            LOG("xhci: at the stop: PORTSC %08x/%08x (PLS %u/%u)", rd(op, 0x400), rd(op, 0x410), (rd(op, 0x400) >> 5) & 15u, (rd(op, 0x410) >> 5) & 15u);
+        }
+        if (type == 32 && (code == 1 || code == 13) && gOkLogs < 200) {
+            // What works: successful transfers (type 32, code 1 success / 13 short packet), the residual length in param.
+            ++gOkLogs;
+            LOG("xhci: transfer ok slot %u ep %u code %u residual %u", t[3] >> 24, (t[3] >> 16) & 31u, code, t[2] & 0xffffffu);
         }
     }
     lastDeq = deq;
@@ -986,7 +1006,7 @@ void hostStats() {
                 lastIman = iman; lastErdp = uint32_t(erdp); lastCmd = cmd; lastSts = sts;
             }
             gts8_usb_stats[46] = iman; gts8_usb_stats[47] = uint32_t(erdp);
-            dumpEvents(rd(xhciRegs, rts + 0x30) | uint64_t(rd(xhciRegs, rts + 0x34)) << 32, erdp);
+            // (the event TRBs are dumped by the port watch thread every millisecond)
         }
     }
     if (gSmmuBank != 0xffffffffu) gts8_usb_stats[31] = rd(smmu, (gSmmuPages + gSmmuBank) * 4096u + 0x58);
@@ -1127,7 +1147,7 @@ void shimPass() {
     }
 }
 // Port watch: PORTSC 1 and 2 sampled every millisecond, each change logged with a millisecond timestamp (with PORTPMSC/PORTLI),
-// at most 400 lines. v92: after the connect PORTSC reads 0x0e000663 (PED 1, FS, PLS 3 = U3) through every attempt, and a USB 2 port
+// at most 2000 lines; the event TRBs are dumped from here too. v92: after the connect PORTSC reads 0x0e000663 (PED 1, FS, PLS 3 = U3) through every attempt, and a USB 2 port
 // in U3 runs no transfers. gts8-usb-u0 (default 1): a connected, enabled port seen in U3 is resumed as xHCI 4.15.2.3 has software do
 // it for USB 2: PLS = Resume (15) with LWS, 20 ms, then PLS = U0 with LWS; at most once a second per port, each logged.
 constexpr uint32_t kPortRO = 1u << 0 | 1u << 3 | 0xfu << 10 | 1u << 30, kPortRWS = 0xfu << 5 | 1u << 9 | 3u << 14 | 7u << 25;
@@ -1151,7 +1171,7 @@ void portThread(void *, wait_result_t) {
         for (unsigned p = 0; p < 2; ++p) {
             const vm_offset_t reg = op + 0x400 + 0x10 * p;
             const uint32_t v = rd(reg, 0);
-            if (v != last[p] && lines < 400) {
+            if (v != last[p] && lines < 2000) {
                 ++lines;
                 LOG("port %u @%llu ms: PORTSC %08x (CCS %u PED %u PR %u PLS %u PP %u speed %u CSC %u PEC %u PRC %u PLC %u) PMSC %08x LI %08x", p + 1,
                     msNow(), v, v & 1u, (v >> 1) & 1u, (v >> 4) & 1u, (v >> 5) & 15u, (v >> 9) & 1u, (v >> 10) & 15u, (v >> 17) & 1u, (v >> 18) & 1u,
@@ -1168,6 +1188,14 @@ void portThread(void *, wait_result_t) {
                     IOSleep(2);
                     LOG("port %u @%llu ms: U3 -> resume -> U0 written, PORTSC now %08x", p + 1, msNow(), rd(reg, 0));
                 }
+            }
+        }
+        {
+            // Event TRBs within a millisecond of their consumption (Apple reuses rings; a dump a second later may read zeros).
+            const uint32_t rts = rd(xhciRegs, 0x18) & ~0x1fu;
+            if (rts && rts + 0x40 <= 0x8000) {
+                const uint64_t erdp = rd(xhciRegs, rts + 0x38) | uint64_t(rd(xhciRegs, rts + 0x3c)) << 32;
+                dumpEvents(rd(xhciRegs, rts + 0x30) | uint64_t(rd(xhciRegs, rts + 0x34)) << 32, erdp);
             }
         }
         IOSleep(1);
