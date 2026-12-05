@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Pack firmware files into the raw table Gts8WifiFile.c reads from userdata's end reserve (512 MiB before the end).
 Usage: pack-raw-firmware.py OUT.bin FILE...   then from TWRP:
-  dd if=OUT.bin of=/dev/block/by-name/userdata bs=4096 seek=$(( $(blockdev --getsize64 /dev/block/by-name/userdata) / 4096 - 131072 ))
+  dd if=OUT.bin of=/dev/block/by-name/userdata bs=4096 seek=<N>, N = userdata bytes / 4096 - 131072 COMPUTED ON THE HOST
+  (TWRP's shell arithmetic is 32-bit: it wrapped and wrote into the OS image once)
 The files are the tablet's own vendor firmware: never commit them or the packed table."""
 import os, struct, sys
 out, files = sys.argv[1], sys.argv[2:]
