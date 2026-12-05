@@ -33,6 +33,8 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <libkern/c++/OSMetaClass.h>
+#include <libkern/c++/OSCollectionIterator.h>
+#include <libkern/c++/OSBoolean.h>
 #include <libkern/OSKextLib.h>
 #include <pexpert/pexpert.h>
 #include <kern/thread.h>
@@ -1080,7 +1082,35 @@ void hostStats() {
         OSNumber *product = entry ? OSDynamicCast(OSNumber, entry->getProperty("idProduct")) : nullptr;
         if (vendor && product) gts8_usb_stats[14] = vendor->unsigned32BitValue() << 16 | (product->unsigned32BitValue() & 0xffffu);
     }
-    if (count != gts8_usb_stats[13]) LOG("devices: %u (last %04x:%04x)", count, gts8_usb_stats[14] >> 16, gts8_usb_stats[14] & 0xffff);
+    if (count != gts8_usb_stats[13]) {
+        LOG("devices: %u (last %04x:%04x)", count, gts8_usb_stats[14] >> 16, gts8_usb_stats[14] & 0xffff);
+        // Apple's port objects (AppleUSBHostPort and subclasses: root and hub ports): their number, string and boolean properties,
+        // for the power budget and the port policy behind the suspends right after a reset (at most 60 lines a change).
+        OSDictionary *pm = IOService::serviceMatching("AppleUSBHostPort");
+        OSIterator *ports = pm ? IOService::getMatchingServices(pm) : nullptr;
+        unsigned plines = 0;
+        while (OSObject *o = ports ? ports->getNextObject() : nullptr) {
+            IORegistryEntry *e = OSDynamicCast(IORegistryEntry, o);
+            OSDictionary *props = e ? e->dictionaryWithProperties() : nullptr;
+            OSCollectionIterator *ki = props ? OSCollectionIterator::withCollection(props) : nullptr;
+            char line[240]; unsigned used = 0;
+            used += snprintf(line, sizeof line, "%s:", e ? e->getName() : "?");
+            while (OSSymbol *k = ki ? OSDynamicCast(OSSymbol, ki->getNextObject()) : nullptr) {
+                OSObject *v = props->getObject(k);
+                char item[96] = {};
+                if (OSNumber *n = OSDynamicCast(OSNumber, v)) snprintf(item, sizeof item, " %s=%llu", k->getCStringNoCopy(), n->unsigned64BitValue());
+                else if (OSBoolean *b = OSDynamicCast(OSBoolean, v)) snprintf(item, sizeof item, " %s=%s", k->getCStringNoCopy(), b->isTrue() ? "yes" : "no");
+                else if (OSString *str = OSDynamicCast(OSString, v)) snprintf(item, sizeof item, " %s=%s", k->getCStringNoCopy(), str->getCStringNoCopy());
+                else continue;
+                const size_t len = strlen(item);
+                if (used + len >= sizeof line - 1) {if (plines < 60) {++plines; LOG("port props %s", line);} used = 0; line[0] = 0;}
+                strlcat(line, item, sizeof line); used = strlen(line);
+            }
+            if (used && plines < 60) {++plines; LOG("port props %s", line);}
+            OSSafeReleaseNULL(ki); OSSafeReleaseNULL(props);
+        }
+        OSSafeReleaseNULL(ports); OSSafeReleaseNULL(pm);
+    }
     gts8_usb_stats[13] = count;
     {
         // Mass storage: BOT and UAS drivers attached, and the IOMedia count (internal UFS media included), logged on change.
@@ -1301,15 +1331,29 @@ void portThread(void *, wait_result_t) {
                 static uint64_t last1;
                 static unsigned lines1;
                 const uint64_t deq = (rd(xhciRegs, rts + 0x58) | uint64_t(rd(xhciRegs, rts + 0x5c)) << 32) & ~0xfull;
-                if (deq && deq != last1 && lines1 < 600) {
+                if (deq && deq != last1 && lines1 < 1500) {
                     uint64_t from = last1 && last1 < deq && deq - last1 <= 16 * 16 ? last1 : (deq >= 16 * 4 ? deq - 16 * 4 : deq);
                     if ((from & ~0x3fffull) != (deq & ~0x3fffull)) from = deq & ~0x3fffull;
-                    for (uint64_t at = from; at < deq && lines1 < 600; at += 16) {
+                    for (uint64_t at = from; at < deq && lines1 < 1500; at += 16) {
                         uint32_t t[4] = {};
                         if (!readPhys(at, t, 16)) break;
                         ++lines1;
                         LOG("xhci: i1 event @%llx: type %u code %u slot %u ep %u residual %u ptr %08x%08x", at, (t[3] >> 10) & 63u, t[2] >> 24,
                             t[3] >> 24, (t[3] >> 16) & 31u, t[2] & 0xffffffu, t[1], t[0]);
+                        // An EP0 transfer event (DCI 1): the request it ended, from the nearest Setup TRB before the event's TRB (v98: the
+                        // hub's class requests, e.g. SET_FEATURE PORT_SUSPEND = 23 03 0002 <port>, and every device's requests).
+                        if (((t[3] >> 10) & 63u) == 32 && ((t[3] >> 16) & 31u) == 1) {
+                            const uint64_t trbAt = (t[0] | uint64_t(t[1]) << 32) & ~0xfull;
+                            for (unsigned back = 0; back <= 4 && trbAt >= 16 * back; ++back) {
+                                uint32_t q[4] = {};
+                                if (!readPhys(trbAt - 16 * back, q, 16)) break;
+                                if (((q[3] >> 10) & 63u) == 2) {
+                                    LOG("xhci: i1   slot %u request %02x %02x wValue %04x wIndex %04x wLength %u -> code %u", t[3] >> 24, q[0] & 0xff,
+                                        (q[0] >> 8) & 0xff, q[0] >> 16, q[1] & 0xffff, q[1] >> 16, t[2] >> 24);
+                                    break;
+                                }
+                            }
+                        }
                     }
                 }
                 if (deq) last1 = deq;
