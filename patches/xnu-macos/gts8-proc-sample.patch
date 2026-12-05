@@ -2,7 +2,7 @@ diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
 index c2d9356..124e762 100644
 --- a/bsd/kern/kern_exit.c
 +++ b/bsd/kern/kern_exit.c
-@@ -2027,4 +2027,74 @@ extern char gts8_initproc_trace[400];
+@@ -2027,4 +2027,92 @@ extern char gts8_initproc_trace[400];
  char gts8_initproc_trace[400];
  
 +/*
@@ -20,6 +20,8 @@ index c2d9356..124e762 100644
 +struct gts8_sample {
 +	int n;
 +	vm_map_t map;
++	uint64_t sc;
++	uint64_t mh;
 +};
 +
 +static void
@@ -32,14 +34,30 @@ index c2d9356..124e762 100644
 +	}
 +	printf(" | %llx/%llx", (unsigned long long)(get_saved_state_pc(ss) & 0x00007fffffffffffULL),
 +	    (unsigned long long)(get_saved_state_lr(ss) & 0x00007fffffffffffULL));
-+	/* The first thread (the main thread) gets its frame chain too. */
-+	uint64_t fp = sample->n == 0 ? get_saved_state_fp(ss) : 0;
-+	for (int i = 0; i < 14 && fp && !(fp & 7) && sample->map; ++i) {
++	/* Every thread gets its frame chain (the first 12 threads, 16 frames each). */
++	uint64_t fp = sample->n < 12 ? get_saved_state_fp(ss) : 0;
++	for (int i = 0; i < 16 && fp && !(fp & 7) && sample->map; ++i) {
 +		uint64_t frame[2] = {0, 0};
 +		if (vm_map_read_user(sample->map, (vm_map_address_t)fp, frame, (vm_size_t)sizeof(frame)) != KERN_SUCCESS || !frame[1]) {
 +			break;
 +		}
-+		printf(" %llx", (unsigned long long)(frame[1] & 0x00007fffffffffffULL));
++		uint64_t ret = frame[1] & 0x00007fffffffffffULL;
++		printf(" %llx", (unsigned long long)ret);
++		/* The main executable's Mach-O header (for symbolizing its frames): the first page at or below a return address outside
++		 * the shared cache that starts with MH_MAGIC_64. */
++		if (!sample->mh && ret >= 0x100000000ULL && (!sample->sc || ret < sample->sc)) {
++			uint64_t page = ret & ~0x3fffULL;
++			for (int k = 0; k < 8192 && page >= 0x100000000ULL; ++k, page -= 0x4000) {
++				uint32_t magic = 0;
++				if (vm_map_read_user(sample->map, (vm_map_address_t)page, &magic, sizeof(magic)) == KERN_SUCCESS && magic == 0xfeedfacfU) {
++					sample->mh = page;
++					break;
++				}
++			}
++			if (!sample->mh) {
++				sample->mh = 1;
++			}
++		}
 +		if (frame[0] <= fp) {
 +			break;
 +		}
@@ -64,12 +82,12 @@ index c2d9356..124e762 100644
 +				(void)vm_shared_region_start_address(sr, &start);
 +				vm_shared_region_deallocate(sr);
 +			}
-+			struct gts8_sample sample = { 0, t ? get_task_map(t) : NULL };
++			struct gts8_sample sample = { 0, t ? get_task_map(t) : NULL, start, 0 };
 +			printf("gts8-sample %s[%d] sc=%llx pc/lr:", name, pid, (unsigned long long)start);
 +			if (t) {
 +				task_act_iterate_wth_args(t, gts8_sample_thread, &sample);
 +			}
-+			printf("\n");
++			printf(" | mh=%llx\n", (unsigned long long)sample.mh);
 +		}
 +		proc_rele(p);
 +	}
