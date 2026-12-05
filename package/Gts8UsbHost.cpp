@@ -63,8 +63,9 @@ void gts8_usb_static_init(void) __asm__("__GLOBAL__sub_I_Gts8UsbHost.cpp");
 // [39] UIC_INT | CC_INT << 8 | PD_INT << 16 | VDM_INT << 24 last seen non-zero (read clears them), [40] UIC_FW_REV | HW_REV << 8,
 // [44] seconds the boost has been on, [45] VBADC | DETAILS_02 << 8 | OTG_ILIM code << 16 with the boost on, [46] IMAN,
 // [47] ERDP low (bit 3 EHB), [50] coherence shim ring changes cleaned, [51] doorbells rung by it, [52] data buffers cleaned, [53] rings tracked, [54] nub sources registered | enabled << 8 | ever enabled << 16, [55] interrupter kicks by the
-// 1 ms watch, [56] kicks that found no handler for the interrupter, [48] event ring stale reads (cached TRB differed from memory), [49] GSBUSCFG0, [41] AttachSrcErr interrupts seen, [42] firmware auto VBUS (3 switched off at start, 4 write failed), [43] cc_SOURCE reads.
-volatile uint32_t gts8_usb_stats[57];
+// 1 ms watch, [56] kicks that found no handler for the interrupter,
+// [57] BOT drivers | UAS drivers << 8 | AppleUSBHub instances << 16 | IOMedia << 24, [48] event ring stale reads (cached TRB differed from memory), [49] GSBUSCFG0, [41] AttachSrcErr interrupts seen, [42] firmware auto VBUS (3 switched off at start, 4 write failed), [43] cc_SOURCE reads.
+volatile uint32_t gts8_usb_stats[58];
 }
 
 namespace {
@@ -544,7 +545,12 @@ void boost(bool on) {
         gSavedMode = c0 & 0x0f; gSavedCnfg12 = c12;
         regWrite(kCharger, 0xc2, uint8_t(c11 & ~0x7f));                   // VBYPSET 5.0 V
         regWrite(kCharger, 0xc3, uint8_t(c12 & ~0x20));                   // CHGINSEL off: CHGIN is our output now
-        regWrite(kCharger, 0xb9, uint8_t((c2 & ~0xc0) | (gIlim << 6)));   // OTG_ILIM 900 mA (1.5 A after a BYP fault)
+        // OTG_ILIM: 900 mA (Samsung's max77705_set_otg). gts8-usb-ilim=1200 or 1500 (the charger's two higher settings, its largest is
+        // 1.5 A) for a hub with a bus-powered SSD; nothing above.
+        unsigned ilim = 900;
+        PE_parse_boot_argn("gts8-usb-ilim", &ilim, sizeof ilim);
+        gIlim = ilim >= 1500 ? 3 : ilim >= 1200 ? 2 : 1;
+        regWrite(kCharger, 0xb9, uint8_t((c2 & ~0xc0) | (gIlim << 6)));
         regWrite(kCharger, 0xb7, uint8_t((c0 & ~0x0f) | 0x0a));           // mode 0x0A: boost and OTG, no buck, no charging
         switchToAp();
         gts8_usb_stats[23] = gts8_usb_stats[23] + 1;
@@ -1065,6 +1071,22 @@ void hostStats() {
     }
     if (count != gts8_usb_stats[13]) LOG("devices: %u (last %04x:%04x)", count, gts8_usb_stats[14] >> 16, gts8_usb_stats[14] & 0xffff);
     gts8_usb_stats[13] = count;
+    {
+        // Mass storage: BOT and UAS drivers attached, and the IOMedia count (internal UFS media included), logged on change.
+        auto countOf = [](const char *cls) -> uint32_t {
+            OSDictionary *m = IOService::serviceMatching(cls);
+            OSIterator *it = m ? IOService::getMatchingServices(m) : nullptr;
+            uint32_t n = 0;
+            while (it && it->getNextObject()) ++n;
+            OSSafeReleaseNULL(it); OSSafeReleaseNULL(m);
+            return n;
+        };
+        const uint32_t bot = countOf("IOUSBMassStorageDriver"), uas = countOf("IOUSBMassStorageUASDriver"), media = countOf("IOMedia"),
+                       hubs = countOf("AppleUSBHub");
+        const uint32_t word = bot | uas << 8 | hubs << 16 | media << 24;
+        if (word != gts8_usb_stats[57]) LOG("storage: BOT drivers %u, UAS drivers %u, USB hubs %u, IOMedia %u", bot, uas, hubs, media);
+        gts8_usb_stats[57] = word;
+    }
     OSSafeReleaseNULL(devices); OSSafeReleaseNULL(match);
 }
 // ---- Coherence shim (gts8-usb-shim, default 1) ----
@@ -1358,12 +1380,15 @@ void usbThread(void *, wait_result_t) {
                     thread_t pt = THREAD_NULL;
                     if (kernel_thread_start(portThread, nullptr, &pt) == KERN_SUCCESS) thread_deallocate(pt);
                 }
-                unsigned shim = 1;
+                // The shim is off by default since v96: the real fault was the unwired interrupters 1-2 (the 1 ms kick), and the controller's
+                // DMA proved coherent both ways (command ring and input contexts read, event rings and HID data written, no maintenance by
+                // Apple). Its clean+invalidate of IN buffers could race a running bulk IN (mass storage). gts8-usb-shim=1 turns it on.
+                unsigned shim = 0;
                 PE_parse_boot_argn("gts8-usb-shim", &shim, sizeof shim);
                 if (started && shim) {
                     thread_t t = THREAD_NULL;
                     if (kernel_thread_start(shimThread, nullptr, &t) == KERN_SUCCESS) thread_deallocate(t);
-                    LOG("shim: coherence shim on (gts8-usb-shim=0 turns it off)");
+                    LOG("shim: coherence shim on (gts8-usb-shim=1)");
                 }
                 LOG("AppleUSBXHCI load %x, host controller %s", loaded, started ? "started" : "FAILED to start");
                 LOG("xhci: CAPLENGTH/HCIVERSION %08x HCSPARAMS1 %08x HCSPARAMS2 %08x HCCPARAMS1 %08x DBOFF %08x RTSOFF %08x HCCPARAMS2 %08x",
