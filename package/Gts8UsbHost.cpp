@@ -68,8 +68,8 @@ void gts8_usb_static_init(void) __asm__("__GLOBAL__sub_I_Gts8UsbHost.cpp");
 // [44] seconds the boost has been on, [45] VBADC | DETAILS_02 << 8 | OTG_ILIM code << 16 with the boost on, [46] IMAN,
 // [47] ERDP low (bit 3 EHB), [50] coherence shim ring changes cleaned, [51] doorbells rung by it, [52] data buffers cleaned, [53] rings tracked, [54] nub sources registered | enabled << 8 | ever enabled << 16, [55] interrupter kicks by the
 // 1 ms watch, [56] kicks that found no handler for the interrupter,
-// [57] BOT drivers | UAS drivers << 8 | AppleUSBHub instances << 16 | IOMedia << 24, [58] VBYP mV with the boost on, [48] event ring stale reads (cached TRB differed from memory), [49] GSBUSCFG0, [41] AttachSrcErr interrupts seen, [42] firmware auto VBUS (3 switched off at start, 4 write failed), [43] cc_SOURCE reads.
-volatile uint32_t gts8_usb_stats[59];
+// [57] BOT drivers | UAS drivers << 8 | AppleUSBHub instances << 16 | IOMedia << 24, [58] VBYP mV with the boost on, [59] power-tree moves, [60] objects the power-tree pass left, [48] event ring stale reads (cached TRB differed from memory), [49] GSBUSCFG0, [41] AttachSrcErr interrupts seen, [42] firmware auto VBUS (3 switched off at start, 4 write failed), [43] cc_SOURCE reads.
+volatile uint32_t gts8_usb_stats[61];
 }
 
 namespace {
@@ -1177,7 +1177,23 @@ void hostStats() {
         // domain only if that worked. Once per object, each logged.
         static unsigned pmtree = 2;
         if (pmtree == 2) {pmtree = 1; PE_parse_boot_argn("gts8-usb-pmtree", &pmtree, sizeof pmtree);}
+        {
+            static bool said;
+            static unsigned passes;
+            // The log ring is 1 MiB: say it at the first pass and every 30th (about a minute) so that a late log still shows it.
+            if (!said || !(++passes % 30)) {
+                said = true;
+                LOG("pm: tree pass %u: gts8-usb-pmtree=%u, root domain %p, controller %p, moved %u, left %u", passes, pmtree, root, gHost,
+                    gts8_usb_stats[59], gts8_usb_stats[60]);
+            }
+        }
         if (pmtree && root) {
+            // Each object's decision is logged once (by object pointer): moved, or why not.
+            static const void *seen[64];
+            auto once = [](const void *obj) -> bool {
+                for (const void *&slot : seen) {if (slot == obj) return false; if (!slot) {slot = obj; return true;}}
+                return false;
+            };
             static const char *const kTreeClasses[4] = {"AppleUSBHostPort", "IOUSBHostDevice", "AppleUSBHub", "AppleUSBHostPort"};
             for (const char *cls : kTreeClasses) {
                 OSDictionary *m = IOService::serviceMatching(cls);
@@ -1185,32 +1201,48 @@ void hostStats() {
                 while (OSObject *o = it ? it->getNextObject() : nullptr) {
                     IOService *svc = OSDynamicCast(IOService, o);
                     if (!svc) continue;
-                    // Its power-plane connection to the root domain, if that is its parent.
-                    IOPowerConnection *toRoot = nullptr;
+                    // Its power-plane parents: the IOPowerConnection objects, whose own parent is the power parent.
+                    IORegistryEntry *toRoot = nullptr;
+                    const char *firstParent = "none", *firstConn = "none";
                     OSIterator *pp = svc->getParentIterator(gIOPowerPlane);
                     while (OSObject *c = pp ? pp->getNextObject() : nullptr) {
-                        IOPowerConnection *conn = OSDynamicCast(IOPowerConnection, c);
-                        if (conn && conn->getParentEntry(gIOPowerPlane) == root) toRoot = conn;
+                        IORegistryEntry *conn = OSDynamicCast(IORegistryEntry, c);
+                        IORegistryEntry *pe = conn ? conn->getParentEntry(gIOPowerPlane) : nullptr;
+                        if (conn && !strcmp(firstConn, "none")) firstConn = conn->getMetaClass()->getClassName();
+                        if (pe && !strcmp(firstParent, "none")) firstParent = pe->getMetaClass()->getClassName();
+                        if (pe && pe == static_cast<IORegistryEntry *>(root)) toRoot = conn;
                     }
                     if (toRoot) toRoot->retain();
                     OSSafeReleaseNULL(pp);
-                    if (!toRoot) continue;
+                    if (!toRoot) {
+                        if (once(svc)) {gts8_usb_stats[60] = gts8_usb_stats[60] + 1; LOG("pm: tree: %s %s not under the root domain (connection %s, parent %s): left", cls, svc->getName(), firstConn, firstParent);}
+                        continue;
+                    }
+                    IOPowerConnection *conn = OSDynamicCast(IOPowerConnection, toRoot);
                     // The nearest ancestor that is in the power tree (has a power-plane parent of its own, or is the controller).
                     IOService *parent = nullptr;
                     for (IOService *up = svc->getProvider(); up && !parent; up = up->getProvider()) {
-                        if (up == root) break;
+                        if (up == static_cast<IOService *>(root)) break;
                         OSIterator *upp = up->getParentIterator(gIOPowerPlane);
                         const bool inTree = upp && upp->getNextObject();
                         OSSafeReleaseNULL(upp);
                         if (inTree || up == gHost) parent = up;
                     }
-                    if (parent) {
-                        const IOReturn added = parent->addPowerChild(svc);
-                        IOReturn removed = kIOReturnNotAttached;
-                        if (added == kIOReturnSuccess) removed = root->removePowerChild(toRoot);
-                        LOG("pm: %s %s moved from IOPMrootDomain to %s %s: addPowerChild %x, removePowerChild %x", cls, svc->getName(),
-                            parent->getMetaClass()->getClassName(), parent->getName(), added, removed);
+                    if (!parent || !conn) {
+                        if (once(svc)) {
+                            gts8_usb_stats[60] = gts8_usb_stats[60] + 1;
+                            LOG("pm: tree: %s %s under the root domain but %s: left", cls, svc->getName(),
+                                !conn ? "its connection is not an IOPowerConnection" : "no provider of it is in the power tree");
+                        }
+                        toRoot->release();
+                        continue;
                     }
+                    const IOReturn added = parent->addPowerChild(svc);
+                    IOReturn removed = kIOReturnNotAttached;
+                    if (added == kIOReturnSuccess) removed = root->removePowerChild(conn);
+                    gts8_usb_stats[59] = gts8_usb_stats[59] + 1;
+                    LOG("pm: %s %s moved from IOPMrootDomain to %s %s: addPowerChild %x, removePowerChild %x", cls, svc->getName(),
+                        parent->getMetaClass()->getClassName(), parent->getName(), added, removed);
                     toRoot->release();
                 }
                 OSSafeReleaseNULL(it); OSSafeReleaseNULL(m);
