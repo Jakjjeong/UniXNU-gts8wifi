@@ -18,6 +18,8 @@ bound at its fileset address plus the collection slide; no original instruction 
                                                            and qbt_tty: /dev/cu.BLTH for macOS's bluetoothd)
   package/Gts8UsbHost.cpp, package/QcomRpmh.c             USB-C host (gts8-usb=1): AppleUSBXHCI subclass (usb-xhci-26C5035r.json), the
                                                            MAX77705's VBUS boost, the DWC3 and its USB 2 PHY
+  package/Gts8Backlight.cpp, Gts8BacklightSysctl.c       panel brightness (gts8-bl): DCS 0x51 over DSI, the AppleARMBacklight service
+                                                           for CoreBrightness, sysctl kern.gts8_bright
 
 sheng's keyboard, USB device mode, Wi-Fi, sheng's Bluetooth, video, audio DSP, battery, backlight, GPU power and AES objects are
 not built. The key store (KeyStoreProbe.cpp, NativeKeyStoreEvents) stays in scripts/build-macos-stubs.py, whose KeyStoreProbe.cpp
@@ -785,10 +787,24 @@ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--global
 usb_objects = [usb_late, USB_OUT / 'usb-bindings.o', USB_OUT / 'usb-addresses.o', USB_OUT / 'QcomRpmh.o']
 print(f'USB host: {len(xhci_bindings)} original AppleUSBXHCI bindings, {xhci_vt} matches the original {len(xhci_slots)} diversities')
 
+# Panel brightness (gts8-bl, on by default): package/Gts8Backlight.cpp sends DCS 0x51 over DSI0/DSI1 and publishes the
+# AppleARMBacklight-conforming service CoreBrightness drives; package/Gts8BacklightSysctl.c is kern.gts8_bright. The service's class
+# is registered late (its static initializer leaves __mod_init_func); the late probe starts it (gts8_backlight_start).
+BL_OUT = OUT / 'backlight'
+BL_OUT.mkdir(exist_ok=True)
+bl_sources = {stem: sorted(ROOT.glob(f'kits/*/{stem}')) for stem in ('Gts8Backlight.cpp', 'Gts8BacklightSysctl.c')}
+for stem, found in bl_sources.items():
+    require(len(found) == 1, f'Expected one device package with {stem}, found {found}')
+compile_cpp(bl_sources['Gts8Backlight.cpp'][0], BL_OUT / 'Gts8Backlight.o', ('-mgeneral-regs-only',))
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_Gts8Backlight.cpp',
+     BL_OUT / 'Gts8Backlight.o', BL_OUT / 'Gts8Backlight.late.o'])
+compile_c(bl_sources['Gts8BacklightSysctl.c'][0], BL_OUT / 'Gts8BacklightSysctl.o')
+bl_objects = [BL_OUT / 'Gts8Backlight.late.o', BL_OUT / 'Gts8BacklightSysctl.o']
+
 archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
 run(['xcrun', 'ar', 'rcs', archive, late, OUT / 'original-bindings.o', OUT / 'original-addresses.o', OUT / 'LegacyDisplayProbe27.o',
-     OUT / 'LegacyDisplaySupport27.o', gop_late, *eth_objects, *hid_objects, *bt_objects, *usb_objects])
+     OUT / 'LegacyDisplaySupport27.o', gop_late, *eth_objects, *hid_objects, *bt_objects, *usb_objects, *bl_objects])
 sources = [ROOT / 'drivers/GopFramebuffer' / name for name in (
     'NativeLegacyDisplay.cpp', 'NativeLegacyRequest.h', 'NativeGOPPresenter.cpp', 'NativeGOPWire.h', 'NativeGpuTrace.h',
     'NativeHalfCodes.h', 'NativeLatchSchedule.h', 'NativeScanReturn.h', 'NativeSnapshotPin.h', 'NativeTimedPresent.h')]
@@ -796,6 +812,7 @@ sources += [source, ROOT / 'scripts' / ABI_PATH.name, eth_source, eth_abi_path]
 sources += [hid_device_source, hid_abi_path, *touch_sources['Gts8TouchProbe'], *touch_sources['HidInputProbe27']]
 sources += [*bt_sources['Gts8BluetoothProbe.cpp'], *bt_sources['Gts8QbtBoot.c'], *bt_sources['Gts8QbtBoot.h'], *bt_c_sources[:4]]
 sources += [*usb_sources['Gts8UsbHost.cpp'], *usb_sources['QcomRpmh.c'], *usb_sources['QcomRpmh.h'], xhci_abi_path]
+sources += [*bl_sources['Gts8Backlight.cpp'], *bl_sources['Gts8BacklightSysctl.c']]
 
 
 def source_name(path):

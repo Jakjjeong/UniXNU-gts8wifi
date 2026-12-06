@@ -1026,8 +1026,11 @@ extern "C" void gts8_bluetooth_start(void);
 extern "C" void gts8_usb_start(void);
 // Wi-Fi (Gts8WifiProbe.cpp, gts8-wifi=<n>): its firmware is copied from the addon now; the bring-up thread waits for gts8_input_done.
 extern "C" void gts8_wifi_start(void) __attribute__((weak_import));
+// Panel brightness (Gts8Backlight.cpp, gts8-bl, on by default): the boot level over DSI and the CoreBrightness service.
+extern "C" void gts8_backlight_start(void);
 void native_legacy_display_late_probe(void) {
     gts8_log_start();
+    gts8_backlight_start();
     gts8_ethernet_probe();
     gts8GpuStart();
     gts8_bluetooth_start();
