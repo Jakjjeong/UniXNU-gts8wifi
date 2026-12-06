@@ -32,6 +32,7 @@
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOPlatformExpert.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <libkern/c++/OSMetaClass.h>
 #include <libkern/c++/OSCollectionIterator.h>
 #include <libkern/c++/OSBoolean.h>
@@ -1112,6 +1113,52 @@ void hostStats() {
         OSSafeReleaseNULL(ports); OSSafeReleaseNULL(pm);
     }
     gts8_usb_stats[13] = count;
+    {
+        // v99: Apple sends SET_FEATURE(PORT_SUSPEND) to a hub port right after the device's reset (and set the root port to U3 6 ms
+        // after Address Device in v98), so the device's first GET_DESCRIPTOR meets a suspended device. IOUSBHostFamily names its power
+        // states Off, Sleep, Suspended, On (the controller sits at 3), defers enumeration "due to current power state", and idles a
+        // device into Suspended. Every second: the power state of the root domain, of each port object and of each USB device, logged
+        // on change; with gts8-usb-portpm (default 1) a port or device below On while something is connected on it gets makeUsable()
+        // (the power management device desire for its highest state), at most once a second each.
+        static uint32_t lastRoot = 0xffffffffu;
+        IOPMrootDomain *root = IOService::getPMRootDomain();
+        const uint32_t rootState = root ? uint32_t(root->getPowerState()) : 0xffu;
+        if (rootState != lastRoot) {LOG("pm: root domain power state %u", rootState); lastRoot = rootState;}
+        static unsigned portpm = 2;
+        if (portpm == 2) {portpm = 1; PE_parse_boot_argn("gts8-usb-portpm", &portpm, sizeof portpm);}
+        static const char *const kPmClasses[2] = {"AppleUSBHostPort", "IOUSBHostDevice"};
+        for (const char *cls : kPmClasses) {
+            OSDictionary *m = IOService::serviceMatching(cls);
+            OSIterator *it = m ? IOService::getMatchingServices(m) : nullptr;
+            unsigned index = 0;
+            while (OSObject *o = it ? it->getNextObject() : nullptr) {
+                IOService *svc = OSDynamicCast(IOService, o);
+                if (!svc) continue;
+                const unsigned state = unsigned(svc->getPowerState());
+                static uint32_t lastState[2][16];
+                const unsigned c = cls[0] == 'A' ? 0 : 1;
+                if (index < 16 && lastState[c][index] != state + 1) {
+                    lastState[c][index] = state + 1;
+                    OSNumber *loc = OSDynamicCast(OSNumber, svc->getProperty("locationID"));
+                    LOG("pm: %s %s location %08x power state %u", cls, svc->getName(), loc ? loc->unsigned32BitValue() : 0, state);
+                }
+                // Connected: a device object exists, or the port reports a connection (UsbPortStatus / kUSBHostPortPropertyConnected
+                // are not published, so a port is taken as connected when a device below it exists: its first child).
+                bool connected = c == 1;
+                if (!connected) {
+                    OSIterator *kids = svc->getChildIterator(gIOServicePlane);
+                    connected = kids && kids->getNextObject();
+                    OSSafeReleaseNULL(kids);
+                }
+                if (portpm && connected && state < 3) {
+                    LOG("pm: %s %s power state %u with a device: makeUsable", cls, svc->getName(), state);
+                    svc->makeUsable();
+                }
+                ++index;
+            }
+            OSSafeReleaseNULL(it); OSSafeReleaseNULL(m);
+        }
+    }
     {
         // Mass storage: BOT and UAS drivers attached, and the IOMedia count (internal UFS media included), logged on change.
         auto countOf = [](const char *cls) -> uint32_t {
