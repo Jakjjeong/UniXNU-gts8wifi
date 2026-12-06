@@ -1348,6 +1348,10 @@ void battTick() {
 // registered, enabled source's handler, and each checks its own interrupter. The line is unmasked only while no source that was enabled
 // is disabled (a level source that Apple disables until its work loop runs must not leave the line asserted and unmasked).
 constexpr int kSources = 4;
+// SPI 133 storm detector: dispatches in the current 100 ms window, its start, the limit (gts8-usb-storm=<per 100 ms>, default
+// 4000, 0 off), when the line was masked for a storm (0: not masked) and how often.
+volatile uint64_t gStormWindowAt, gStormMasked, gStorm100ms;
+volatile uint32_t gStormCount, gStormLimit = 0xffffffffu, gStormTrips;
 class Gts8UsbNub : public IOService {
     OSDeclareDefaultStructors(Gts8UsbNub)
     IOInterruptAction action[kSources] = {};
@@ -1360,14 +1364,18 @@ class Gts8UsbNub : public IOService {
         Gts8UsbNub *self = active;
         if (!self) return;
         for (int i = 0; i < kSources; ++i)
-            if (self->action[i] && self->enabled[i] && enter(i)) {self->action[i](self->target[i], self->refcon[i], self, i); leave(i);}
+            if (self->action[i] && self->enabled[i]) self->action[i](self->target[i], self->refcon[i], self, i);
+        // Storm detector (v124-v126 reset the board without a panic about 100 s in, as audio started): more than gStormLimit
+        // dispatches within 100 ms mask the line (armcpu_spi_mask, from IRQ context) and leave it to the 1 ms watch, which logs
+        // it, runs the handlers itself and unmasks after 10 ms.
+        const uint64_t now = mach_absolute_time();
+        if (now - gStormWindowAt > gStorm100ms) {gStormWindowAt = now; gStormCount = 0;}
+        if (++gStormCount > gStormLimit && !gStormMasked) {
+            gStormMasked = now;
+            gStormTrips = gStormTrips + 1;
+            if (armcpu_spi_mask) armcpu_spi_mask(kIrq, true);
+        }
     }
-    // One caller of a source's handler at a time: the SPI (any core), the 1 ms watch and the isochronous timer may all call it,
-    // and a real interrupt line would never run it twice at once. A caller that finds it running skips it (the one running sees
-    // the same pending events).
-    static uint32_t running[kSources];
-    static bool enter(int i) {return !__atomic_exchange_n(&running[i], 1u, __ATOMIC_ACQUIRE);}
-    static void leave(int i) {__atomic_store_n(&running[i], 0u, __ATOMIC_RELEASE);}
     bool everEnabled[kSources] = {};
     // Unmasked while some source is enabled and no source that was ever enabled is disabled now (a source registered but never
     // enabled does not hold the line masked).
@@ -1378,12 +1386,14 @@ class Gts8UsbNub : public IOService {
             any = any || enabled[i];
             held = held || (everEnabled[i] && !enabled[i]);
         }
-        if (armcpu_spi_mask) armcpu_spi_mask(kIrq, !(any && !held));
+        if (armcpu_spi_mask) armcpu_spi_mask(kIrq, !(any && !held) || gStormMasked);
         uint32_t m = 0;
         for (int i = 0; i < kSources; ++i) m |= (action[i] ? 1u : 0) << i | (enabled[i] ? 1u : 0) << (8 + i) | (everEnabled[i] ? 1u : 0) << (16 + i);
         gts8_usb_stats[54] = m;
     }
 public:
+    // The storm mask lifted (gStormMasked cleared by the watch): the line's mask from the sources' state again.
+    static void stormRelease() {if (Gts8UsbNub *self = active) self->unmask();}
     // v95: only interrupter 0 raises SPI 133 (the vendor DT gives the DWC3 core one interrupt; its other interrupters' outputs are
     // not wired), so interrupter 1, where Apple's transfer completions go, stayed pending for seconds. The 1 ms watch calls this for
     // an interrupter whose IMAN.IP is set: its own source's handler if Apple registered and enabled one, as from the interrupt, with
@@ -1392,10 +1402,7 @@ public:
         Gts8UsbNub *self = active;
         if (!self || interrupter < 0 || interrupter >= kSources || !self->action[interrupter] || !self->enabled[interrupter]) return false;
         const boolean_t was = ml_set_interrupts_enabled(FALSE);
-        if (enter(interrupter)) {
-            self->action[interrupter](self->target[interrupter], self->refcon[interrupter], self, interrupter);
-            leave(interrupter);
-        }
+        self->action[interrupter](self->target[interrupter], self->refcon[interrupter], self, interrupter);
         ml_set_interrupts_enabled(was);
         return true;
     }
@@ -1446,7 +1453,6 @@ public:
 };
 OSDefineMetaClassAndStructors(Gts8UsbNub, IOService)
 Gts8UsbNub *volatile Gts8UsbNub::active;
-uint32_t Gts8UsbNub::running[kSources];
 
 class Gts8UsbXhci : public AppleUSBXHCI {
     OSDeclareDefaultStructors(Gts8UsbXhci)
@@ -2864,6 +2870,36 @@ void portThread(void *, wait_result_t) {
             }
         }
         {
+            // A storm-masked SPI 133: logged, the handlers run from here once (as the interrupt would), unmasked after 10 ms.
+            const uint64_t masked = gStormMasked;
+            if (masked) {
+                uint64_t ns = 0;
+                absolutetime_to_nanoseconds(mach_absolute_time() - masked, &ns);
+                if (ns >= 10000000ull) {
+                    const uint32_t rts0 = rd(xhciRegs, 0x18) & ~0x1fu;
+                    LOG("irq: SPI 133 storm: more than %u dispatches in 100 ms (trip %u), masked 10 ms; IMAN0 %08x IMOD0 %08x ERDP0 %08x",
+                        gStormLimit, gStormTrips, rts0 ? rd(xhciRegs, rts0 + 0x20) : 0, rts0 ? rd(xhciRegs, rts0 + 0x24) : 0,
+                        rts0 ? rd(xhciRegs, rts0 + 0x38) : 0);
+                    for (int i = 0; i < 3; ++i) Gts8UsbNub::kick(i);
+                    gStormMasked = 0;
+                    Gts8UsbNub::stormRelease();
+                }
+            }
+            // With every transfer event on interrupter 0 (gts8-usb-int0), its moderation interval bounds the interrupt rate:
+            // gts8-usb-imod=<us> (default 250, 0 leaves Apple's 80 us) is kept in IMOD0's IMODI (250 ns units).
+            static unsigned imodUs = 0xffffffffu;
+            if (imodUs == 0xffffffffu) {imodUs = 250; PE_parse_boot_argn("gts8-usb-imod", &imodUs, sizeof imodUs); if (imodUs > 16000) imodUs = 16000;}
+            const uint32_t rtsI = rd(xhciRegs, 0x18) & ~0x1fu;
+            if (gInt0Mode && imodUs && rtsI && rtsI + 0x28 <= 0x8000) {
+                const uint32_t imod = rd(xhciRegs, rtsI + 0x24), want = (imod & 0xffff0000u) | (imodUs * 4);
+                if (imod != want) {
+                    static unsigned said;
+                    if (said++ < 4) LOG("irq: IMOD0 %08x -> %08x (gts8-usb-imod=%u us)", imod, want, imodUs);
+                    wr(xhciRegs, rtsI + 0x24, want);
+                }
+            }
+        }
+        {
             // An interrupter other than 0 with IMAN.IP set for more than 50 ms: nobody handles it (logged at most every 5 s).
             static uint64_t pendingSince[4], lastSaid[4];
             const uint32_t rts = rd(xhciRegs, 0x18) & ~0x1fu;
@@ -3082,6 +3118,14 @@ void usbThread(void *, wait_result_t) {
             else {
                 gStaticDone = true;
                 stage(11);
+                {
+                    unsigned storm = 4000;
+                    PE_parse_boot_argn("gts8-usb-storm", &storm, sizeof storm);
+                    uint64_t abs = 0;
+                    nanoseconds_to_absolutetime(100000000ull, &abs);
+                    gStorm100ms = abs;
+                    gStormLimit = storm ? storm : 0xffffffffu;
+                }
                 gInt0Mode = xhciInt0();
                 const bool started = publishHost();
                 stage(started ? 12 : -11);
