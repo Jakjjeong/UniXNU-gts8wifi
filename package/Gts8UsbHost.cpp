@@ -1186,13 +1186,24 @@ void hostStats() {
                     // flag), and its power parent's state (v102: is 2 already this object's top state, or a cap?).
                     const unsigned top = unsigned(svc->maxCapabilityForDomainState(~IOPMPowerFlags(0)));
                     unsigned parentState = 0xff;
+                    const char *parentName = "-";
                     OSIterator *pp = svc->getParentIterator(gIOPowerPlane);
                     if (IORegistryEntry *conn = pp ? OSDynamicCast(IORegistryEntry, pp->getNextObject()) : nullptr) {
-                        if (IOService *parent = OSDynamicCast(IOService, conn->getParentEntry(gIOPowerPlane))) parentState = unsigned(parent->getPowerState());
+                        if (IOService *parent = OSDynamicCast(IOService, conn->getParentEntry(gIOPowerPlane))) {
+                            parentState = unsigned(parent->getPowerState());
+                            parentName = parent->getMetaClass()->getClassName();
+                        }
                     }
                     OSSafeReleaseNULL(pp);
-                    LOG("pm: %s %s location %08x power state %u (top %u, power parent %u)", cls, svc->getName(), loc ? loc->unsigned32BitValue() : 0, state,
-                        top, parentState);
+                    // AppleUSBHostPort keeps its own view (26C5035r disassembly): +680 its current power state (setPowerStateGated,
+                    // maxCapabilityForDomainState), +696 the power floor and +700 the floor sessions (setPowerFloorGated), +664 its controller.
+                    uint32_t own = 0, floor = 0, sessions = 0;
+                    if (c == 0) {
+                        const uint8_t *raw = reinterpret_cast<const uint8_t *>(svc);
+                        memcpy(&own, raw + 680, 4); memcpy(&floor, raw + 696, 4); memcpy(&sessions, raw + 700, 4);
+                    }
+                    LOG("pm: %s %s (%s) location %08x power state %u (top %u, power parent %s %u, own %u floor %u sessions %u)", cls, svc->getName(),
+                        svc->getMetaClass()->getClassName(), loc ? loc->unsigned32BitValue() : 0, state, top, parentName, parentState, own, floor, sessions);
                 }
                 // Connected: a device object exists, or the port reports a connection (UsbPortStatus / kUSBHostPortPropertyConnected
                 // are not published, so a port is taken as connected when a device below it exists: its first child).
