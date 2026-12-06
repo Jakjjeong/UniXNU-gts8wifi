@@ -40,6 +40,7 @@
 #include <libkern/OSKextLib.h>
 #include <pexpert/pexpert.h>
 #include <kern/thread.h>
+#include <sys/proc.h>
 #include <kern/clock.h>
 #include <mach/mach_time.h>
 
@@ -1066,6 +1067,53 @@ void dumpEvents(uint64_t erstba, uint64_t erdp) {
     }
     lastDeq = deq;
 }
+// USB MIDI (class 1 / subclass 3 streaming interfaces): which interfaces exist, what is attached to each (a kernel driver, a user
+// client of CoreMIDI's AppleMIDIUSBDriver running in MIDIServer), the interface's exclusive owner, and whether MIDIServer runs.
+// macOS 27's class-compliant USB MIDI driver is the CFPlugin com.apple.AppleMIDIUSBDriver loaded by MIDIServer
+// (CoreMIDI.framework/MIDIServer; CoreMIDI also loads DriverKit MIDI drivers); it opens the interface through the IOUSBHost
+// user clients. Logged on change, from the stats thread.
+void midiStats() {
+    char line[300] = {};
+    unsigned used = 0, count = 0;
+    OSDictionary *m = IOService::serviceMatching("IOUSBHostInterface");
+    OSIterator *it = m ? IOService::getMatchingServices(m) : nullptr;
+    while (OSObject *o = it ? it->getNextObject() : nullptr) {
+        IOService *intf = OSDynamicCast(IOService, o);
+        OSNumber *cls = intf ? OSDynamicCast(OSNumber, intf->getProperty("bInterfaceClass")) : nullptr;
+        OSNumber *sub = intf ? OSDynamicCast(OSNumber, intf->getProperty("bInterfaceSubClass")) : nullptr;
+        if (!cls || !sub || cls->unsigned32BitValue() != 1 || sub->unsigned32BitValue() != 3) continue;
+        ++count;
+        OSNumber *loc = OSDynamicCast(OSNumber, intf->getProperty("locationID"));
+        OSObject *owner = intf->getProperty("UsbExclusiveOwner");
+        OSString *ownerName = OSDynamicCast(OSString, owner);
+        used += snprintf(line + used, used < sizeof line ? sizeof line - used : 0, " [%s loc %08x owner %s children:", intf->getName(),
+                         loc ? loc->unsigned32BitValue() : 0, ownerName ? ownerName->getCStringNoCopy() : (owner ? "?" : "-"));
+        OSIterator *kids = intf->getChildIterator(gIOServicePlane);
+        while (OSObject *k = kids ? kids->getNextObject() : nullptr) {
+            IORegistryEntry *e = OSDynamicCast(IORegistryEntry, k);
+            if (e && used < sizeof line) used += snprintf(line + used, sizeof line - used, " %s", e->getMetaClass()->getClassName());
+        }
+        OSSafeReleaseNULL(kids);
+        if (used < sizeof line) used += snprintf(line + used, sizeof line - used, "]");
+    }
+    OSSafeReleaseNULL(it); OSSafeReleaseNULL(m);
+    bool midiServer = false;
+    for (int pid = 1; pid < 4000 && !midiServer; ++pid) {
+        proc_t p = proc_find(pid);
+        if (!p) continue;
+        char name[64] = {};
+        proc_name(pid, name, sizeof name);
+        proc_rele(p);
+        midiServer = !strcmp(name, "MIDIServer");
+    }
+    static uint32_t lastHash = 0xffffffffu;
+    uint32_t hash = count * 2654435761u ^ (midiServer ? 0x5a5a5a5au : 0);
+    for (unsigned i = 0; i < used && i < sizeof line; ++i) hash = hash * 31 + uint8_t(line[i]);
+    if (hash != lastHash) {
+        lastHash = hash;
+        LOG("midi: %u MIDI streaming interface(s), MIDIServer %s:%s", count, midiServer ? "running" : "not running", line);
+    }
+}
 void hostStats() {
     const uint32_t cap = rd(xhciRegs, 0);
     const vm_offset_t op = xhciRegs + (cap & 0xffu);
@@ -1672,6 +1720,8 @@ void statsThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "gts8-usb-stats");
     for (;;) {
         if (gts8_usb_stats[0] == 12) hostStats();
+        static unsigned n;
+        if (gts8_usb_stats[0] == 12 && !(n++ % 10)) midiStats();
         IOSleep(1000);
     }
 }
