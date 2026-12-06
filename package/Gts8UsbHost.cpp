@@ -1976,6 +1976,43 @@ void propLines(IORegistryEntry *e, unsigned &budget) {
     if (budget) {--budget; LOG("storage: props %s", line);}
     OSSafeReleaseNULL(ki); OSSafeReleaseNULL(props);
 }
+// The registry's busy services: from the root, every child with a non-zero busy count is followed down to the busy services none
+// of whose children are busy (the ones holding the count up), at most 8, with their class, name, state and busy count. Logged
+// when that set changes and every 60 s while the root is busy (IOKit publishes hidden media and considers kext unloads only once
+// the root goes quiet).
+void registryBusy(uint64_t now) {
+    IOService *root = IOService::getServiceRoot();
+    if (!root) return;
+    char line[460] = {};
+    unsigned used = 0, leaves = 0;
+    IOService *stack[64];
+    unsigned depth = 0;
+    stack[depth++] = root;
+    while (depth && leaves < 8) {
+        IOService *svc = stack[--depth];
+        bool busyChild = false;
+        if (OSIterator *kids = svc->getChildIterator(gIOServicePlane)) {
+            while (OSObject *o = kids->getNextObject()) {
+                IOService *k = OSDynamicCast(IOService, o);
+                if (k && k->getBusyState() && depth < 64) {stack[depth++] = k; busyChild = true;}
+            }
+            kids->release();
+        }
+        if (!busyChild && svc != root && used < sizeof line) {
+            ++leaves;
+            used += snprintf(line + used, sizeof line - used, " %s %.24s:%x/%u;", svc->getMetaClass()->getClassName(), svc->getName(),
+                             unsigned(svc->getState()), unsigned(svc->getBusyState()));
+        }
+    }
+    const unsigned busy = unsigned(root->getBusyState());
+    static uint32_t lastHash = 0xffffffffu;
+    static uint64_t lastPrint;
+    uint32_t hash = busy;
+    for (unsigned i = 0; i < used && i < sizeof line; ++i) hash = hash * 31 + uint8_t(line[i]);
+    if (hash == lastHash && (!busy || now - lastPrint < 60000)) return;
+    lastHash = hash; lastPrint = now;
+    LOG("registry busy: root %u, busy leaves (class name:state/busy):%s", busy, used ? line : " none");
+}
 // File system processes (DiskArbitration, FSKit, the msdos / exFAT modules, fsck, mount), each name with its pid, logged when the
 // set changes (from the 10 s pass): a probe that never starts or never ends shows here.
 void fsProcs() {
@@ -2013,6 +2050,7 @@ void storageStats(uint64_t now) {
     bzero(lines, sizeof lines);
     unsigned slotsOf[4] = {}, n = 0;
     uint32_t hash = 0;
+    bool hidden = false;
     OSDictionary *m = IOService::serviceMatching("IOUSBHostInterface");
     OSIterator *it = m ? IOService::getMatchingServices(m) : nullptr;
     while (OSObject *o = it ? it->getNextObject() : nullptr) {
@@ -2038,6 +2076,7 @@ void storageStats(uint64_t now) {
                     ++media;
                     OSString *name = OSDynamicCast(OSString, e->getProperty("BSD Name"));
                     IOService *svc = OSDynamicCast(IOService, e);
+                    if (svc && (svc->getState() & kIOServiceReservedMatchState)) hidden = true;
                     if (bu < sizeof bsd)
                         bu += snprintf(bsd + bu, sizeof bsd - bu, " %s%s[s=%x b=%u]", name ? name->getCStringNoCopy() : "(no BSD name)",
                                        svc && svc->isOpen() ? "(open)" : "", svc ? unsigned(svc->getState()) : 0, svc ? unsigned(svc->getBusyState()) : 0);
@@ -2117,6 +2156,29 @@ void storageStats(uint64_t now) {
         slotsOf[n++] = slot;
     }
     OSSafeReleaseNULL(it); OSSafeReleaseNULL(m);
+    // v120: the stick's IOMedia carried state 0x8000001e, the internal disk0 0x1e. Bit 31 is kIOServiceUserInvisibleMatchState:
+    // IOService::doServiceMatch sets it on an IOMedia that is not below the root disk's block storage driver while
+    // gIOServiceHideIOMedia is set, and passiveMatch then fails every user-space matching notification for it (DiskArbitration's
+    // IOMedia notification included: diskutil list never had disk8, and the media had no IOGeneralInterest). The hiding is lifted
+    // by IOService::publishHiddenMedia(NULL) when the whole registry first goes quiet (IOService::adjustBusy on gIOServiceRoot),
+    // which on this board never happens (see "registry busy"). So: with gts8-usb-unhide (default 1), a hidden USB IOMedia makes
+    // us call publishHiddenMedia(NULL) ourselves, as the quiet registry would have: every hidden IOMedia gets its first-publish,
+    // matched and first-match notifications, and later media are not hidden. At most once every 10 s.
+    if (hidden) {
+        static unsigned unhide = 2;
+        static uint64_t lastUnhide;
+        if (unhide == 2) {unhide = 1; PE_parse_boot_argn("gts8-usb-unhide", &unhide, sizeof unhide);}
+        IOService *root = IOService::getServiceRoot();
+        if (unhide && now - lastUnhide >= 10000) {
+            lastUnhide = now;
+            LOG("storage: USB IOMedia hidden from user space (registry root busy %u, never quiet): IOService::publishHiddenMedia(NULL)",
+                root ? unsigned(root->getBusyState()) : 0);
+            IOService::publishHiddenMedia(nullptr);
+        } else if (!unhide && now - lastUnhide >= 60000) {
+            lastUnhide = now;
+            LOG("storage: USB IOMedia hidden from user space (registry root busy %u); gts8-usb-unhide=0 leaves it", root ? unsigned(root->getBusyState()) : 0);
+        }
+    }
     const bool changed = hash != lastHash;
     if (!changed && (!n || now - lastPrint < 60000)) return;
     lastHash = hash; lastPrint = now;
@@ -2722,7 +2784,7 @@ void statsThread(void *, wait_result_t) {
     for (;;) {
         if (gts8_usb_stats[0] == 12) hostStats();
         static unsigned n;
-        if (gts8_usb_stats[0] == 12 && !(n++ % 10)) {midiStats(); fsProcs();}
+        if (gts8_usb_stats[0] == 12 && !(n++ % 10)) {midiStats(); fsProcs(); registryBusy(msNow());}
         IOSleep(1000);
     }
 }
