@@ -1,7 +1,7 @@
 diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
 --- a/osfmk/arm64/cpu.c
 +++ b/osfmk/arm64/cpu.c
-@@ -127,6 +127,69 @@
+@@ -127,6 +127,72 @@
  
  #endif /* DEVELOPMENT || DEBUG */
  
@@ -45,8 +45,9 @@ diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
 +void
 +gts8_idle_report(void)
 +{
-+	static uint64_t last_at, last_wfi[MAX_CPUS], last_ticks[MAX_CPUS], last_polled[MAX_CPUS], last_spun[MAX_CPUS];
-+	char line[512];
++	static uint64_t last_at, last_wfi[MAX_CPUS], last_ticks[MAX_CPUS], last_polled[MAX_CPUS], last_spun[MAX_CPUS],
++	    last_irq[MAX_CPUS], last_timer[MAX_CPUS];
++	char line[640];
 +	const uint64_t now = mach_absolute_time(), span = last_at != 0 ? now - last_at : 0;
 +	int used = snprintf(line, sizeof(line), "gts8-ipi: idle poll=%uus flush=%u", gts8_idle_poll_us, gts8_idle_flush ? 1 : 0);
 +	const int max_cpu = ml_get_max_cpu_number();
@@ -59,10 +60,12 @@ diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
 +		const struct gts8_idle_core *c = &gts8_idle[cpu];
 +		const uint64_t wfi = c->wfi, ticks = c->ticks, polled = c->polled, spun = c->spun;
 +		const uint64_t pct = span != 0 ? (ticks - last_ticks[cpu]) * 100 / span : 0;
-+		used += snprintf(line + used, sizeof(line) - used, " | cpu%d sig=%s wfi=%llu poll=%llu spin=%llu in-wfi=%llu%%", cpu,
++		const uint64_t irq = cdp->cpu_stat.irq_ex_cnt, timer = cdp->cpu_stat.timer_cnt;
++		used += snprintf(line + used, sizeof(line) - used, " | cpu%d sig=%s wfi=%llu poll=%llu spin=%llu in-wfi=%llu%% irq=%llu tmr=%llu", cpu,
 +		    (cdp->cpu_signal & SIGPdisabled) ? "off" : "on",
-+		    wfi - last_wfi[cpu], polled - last_polled[cpu], spun - last_spun[cpu], pct);
++		    wfi - last_wfi[cpu], polled - last_polled[cpu], spun - last_spun[cpu], pct, irq - last_irq[cpu], timer - last_timer[cpu]);
 +		last_wfi[cpu] = wfi; last_ticks[cpu] = ticks; last_polled[cpu] = polled; last_spun[cpu] = spun;
++		last_irq[cpu] = irq; last_timer[cpu] = timer;
 +	}
 +	last_at = now;
 +	printf("%s\n", line);
@@ -71,7 +74,7 @@ diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
  #define CPUPM_IDLE_WFE 0x5310300
  #define CPUPM_IDLE_TIMER_WFE 0x5310304
  
-@@ -484,11 +547,18 @@
+@@ -484,11 +550,18 @@
  	processor_t     processor = current_processor();
  	uint64_t        new_idle_timeout_ticks = 0x0ULL, lastPop;
  	bool idle_disallowed = false;
@@ -91,7 +94,7 @@ diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
  	}
  
  	if (__improbable(idle_disallowed)) {
-@@ -585,10 +655,29 @@
+@@ -585,10 +658,29 @@
  	cpc_cpu_transition(CPC_CPU_IDLE, cpu_data_ptr);
  #endif /* CONFIG_CPU_COUNTERS */
  
@@ -122,7 +125,7 @@ diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
  
  #if HAS_MTE
  		/* Preserve MTE tag generator state across S2R and hibernation */
-@@ -614,6 +703,9 @@
+@@ -614,6 +706,9 @@
  		__builtin_arm_wfi();
  #endif
  

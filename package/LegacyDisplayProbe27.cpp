@@ -552,6 +552,7 @@ extern volatile uint32_t native_hid_touch_status __attribute__((weak_import));
 extern volatile uint32_t gts8_usb_stats[61];   // Gts8UsbHost.cpp (gts8-usb=1)
 void gts8_wifi_report(void) __attribute__((weak_import));   // Gts8WifiProbe.cpp (gts8-wifi=<n>)
 void gts8_idle_report(void) __attribute__((weak_import));   // XNU gts8-idle-poll.patch (osfmk/arm64/cpu.c)
+void gts8_thread_report(void) __attribute__((weak_import));   // XNU gts8-cpu-report.patch (osfmk/kern/thread.c)
 // ArmCpu.cpp: the boot core's GIC state read back after enabling (0 IGROUPR0, 1 ISENABLER0, 2 GICD_CTLR, 3 GICD_TYPER,
 // 4 IGRPMODR0, 5 ICC_PMR, 6 ICC_IGRPEN1, 7 ICC_SRE), the IPI counters and the masked self-SGI probe.
 extern volatile uint32_t armcpu_gic_boot[8] __attribute__((weak_import));
@@ -764,6 +765,8 @@ void gts8LogThread(void *, wait_result_t)
             // Wi-Fi (Gts8WifiProbe.cpp): PCIe link, MHI, firmware, interface, scan results and association.
             if (gts8_wifi_report) gts8_wifi_report();
             gts8IpiReport();
+            // Every 30 s: the threads that used the most CPU time (gts8-cpu:).
+            if (gts8_thread_report && gts8_log_sequence % 15 == 0) gts8_thread_report();
             if (gts8_gpu_text_dump) gts8_gpu_text_dump();
             if (gts8_sample_process) {
                 gts8_sample_process("WindowServer");

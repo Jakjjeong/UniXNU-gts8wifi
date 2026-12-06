@@ -1,0 +1,174 @@
+diff --git a/osfmk/kern/thread.c b/osfmk/kern/thread.c
+--- a/osfmk/kern/thread.c
++++ b/osfmk/kern/thread.c
+@@ -4439,3 +4439,170 @@
+ 	thread->t_dtrace_flags |= TH_DTRACE_EXECSUCCESS;
+ }
+ #endif /* CONFIG_DTRACE */
++
++/*
++ * gts8wifi (UniXNU) bring-up: where the CPU time goes, for the boot log (log only, changes nothing). gts8_thread_report()
++ * prints the threads that ran longest since its last call (recount lifetime time, which a thread is charged when it
++ * leaves a core), the totals (all, kernel_task, idle threads) and per core the thread on it now and for how long. A
++ * thread is named by its name, else its continuation (unslid, for symbolication against the kernel), with its tid and
++ * its task's process name. Called by the log thread every 30 s.
++ */
++#define GTS8_THREAD_SLOTS 4096
++#define GTS8_THREAD_TOP   8
++struct gts8_thread_slot {
++	uint64_t tid;
++	uint64_t mach;
++	uint64_t irq;
++};
++static struct gts8_thread_slot *gts8_thread_tables[2];
++static unsigned int gts8_thread_current;
++static uint64_t gts8_thread_last_at;
++
++static struct gts8_thread_slot *
++gts8_thread_find(struct gts8_thread_slot *table, uint64_t tid, bool insert)
++{
++	for (unsigned int i = 0, at = (unsigned int)(tid * 2654435761ULL) % GTS8_THREAD_SLOTS; i < GTS8_THREAD_SLOTS;
++	    i++, at = (at + 1) % GTS8_THREAD_SLOTS) {
++		if (table[at].tid == tid) {
++			return &table[at];
++		}
++		if (table[at].tid == 0) {
++			return insert ? &table[at] : NULL;
++		}
++	}
++	return NULL;
++}
++
++static void
++gts8_thread_label(thread_t thread, char *out, size_t size)
++{
++	char name[MAXTHREADNAMESIZE] = "";
++	task_t task = get_threadtask(thread);
++	void *bsd = task != TASK_NULL ? get_bsdtask_info(task) : NULL;
++	const char *pname = task == kernel_task ? "kernel_task" : (bsd != NULL ? proc_name_address(bsd) : "?");
++
++	if (thread_has_thread_name(thread)) {
++		thread_get_thread_name(thread, name);
++		name[MAXTHREADNAMESIZE - 1] = '\0';
++	}
++	if (name[0] != '\0') {
++		snprintf(out, size, "%s tid=%llu %s", name, thread->thread_id, pname);
++	} else {
++		/* The continuation unslid (kernel text), else as it is (a kext's, or none: 0). */
++		const vm_offset_t cont = (vm_offset_t)ptrauth_strip((void *)thread->continuation, ptrauth_key_function_pointer);
++		const vm_offset_t unslid = cont != 0 ? VM_KERNEL_UNSLIDE(cont) : 0;
++		snprintf(out, size, "cont=%s%llx tid=%llu %s", unslid != 0 || cont == 0 ? "" : "raw:",
++		    (unsigned long long)(unslid != 0 ? unslid : cont), thread->thread_id, pname);
++	}
++}
++
++void gts8_thread_report(void);
++void
++gts8_thread_report(void)
++{
++	if (gts8_thread_tables[0] == NULL) {
++		gts8_thread_tables[0] = kalloc_data(sizeof(struct gts8_thread_slot) * GTS8_THREAD_SLOTS, Z_WAITOK | Z_ZERO);
++		gts8_thread_tables[1] = kalloc_data(sizeof(struct gts8_thread_slot) * GTS8_THREAD_SLOTS, Z_WAITOK | Z_ZERO);
++		if (gts8_thread_tables[0] == NULL || gts8_thread_tables[1] == NULL) {
++			printf("gts8-cpu: no memory for the thread table\n");
++			return;
++		}
++	}
++	struct gts8_thread_slot *old = gts8_thread_tables[gts8_thread_current];
++	struct gts8_thread_slot *now_table = gts8_thread_tables[gts8_thread_current ^ 1];
++	bzero(now_table, sizeof(struct gts8_thread_slot) * GTS8_THREAD_SLOTS);
++
++	thread_t top[GTS8_THREAD_TOP] = { THREAD_NULL };
++	uint64_t top_delta[GTS8_THREAD_TOP] = { 0 };
++	uint64_t total = 0, kernel = 0, idle = 0, irq = 0, count = 0, fresh = 0;
++	char label[96];
++	char line[160];
++	const uint64_t now = mach_absolute_time();
++	const uint64_t span = gts8_thread_last_at != 0 ? now - gts8_thread_last_at : 0;
++	const int max_cpu = ml_get_max_cpu_number();
++
++	lck_mtx_lock(&tasks_threads_lock);
++	thread_t thread;
++	queue_iterate(&threads, thread, thread_t, threads) {
++		const uint64_t tid = thread->thread_id, mach = recount_thread_time_mach(thread);
++		const uint64_t irq_mach = thread->th_recount.rth_interrupt_duration_mach;
++		struct gts8_thread_slot *was = gts8_thread_find(old, tid, false);
++		struct gts8_thread_slot *slot = gts8_thread_find(now_table, tid, true);
++		if (slot != NULL) {
++			slot->tid = tid;
++			slot->mach = mach;
++			slot->irq = irq_mach;
++		}
++		count++;
++		if (was == NULL) {
++			fresh++;
++		}
++		const uint64_t delta = was != NULL && mach >= was->mach ? mach - was->mach : (was == NULL ? mach : 0);
++		irq += was != NULL && irq_mach >= was->irq ? irq_mach - was->irq : 0;
++		if (span == 0) {
++			continue;
++		}
++		total += delta;
++		bool is_idle = false;
++		for (int cpu = 0; cpu <= max_cpu && cpu < MAX_CPUS; cpu++) {
++			if (processor_array[cpu] != PROCESSOR_NULL && processor_array[cpu]->idle_thread == thread) {
++				is_idle = true;
++			}
++		}
++		if (is_idle) {
++			idle += delta;
++			continue;
++		}
++		if (get_threadtask(thread) == kernel_task) {
++			kernel += delta;
++		}
++		for (int i = 0; i < GTS8_THREAD_TOP; i++) {
++			if (delta > top_delta[i]) {
++				for (int j = GTS8_THREAD_TOP - 1; j > i; j--) {
++					top[j] = top[j - 1];
++					top_delta[j] = top_delta[j - 1];
++				}
++				top[i] = thread;
++				top_delta[i] = delta;
++				break;
++			}
++		}
++	}
++	uint64_t span_ms = 0, total_ms = 0, kernel_ms = 0, idle_ms = 0, irq_ms = 0;
++	absolutetime_to_nanoseconds(span, &span_ms);
++	absolutetime_to_nanoseconds(total, &total_ms);
++	absolutetime_to_nanoseconds(kernel, &kernel_ms);
++	absolutetime_to_nanoseconds(idle, &idle_ms);
++	absolutetime_to_nanoseconds(irq, &irq_ms);
++	if (span != 0) {
++		printf("gts8-cpu: %llu ms x %d cores | charged %llu ms: kernel_task %llu, idle threads %llu, interrupts %llu | threads %llu (%llu new)\n",
++		    span_ms / 1000000, max_cpu + 1, total_ms / 1000000, kernel_ms / 1000000, idle_ms / 1000000, irq_ms / 1000000,
++		    count, fresh);
++		for (int i = 0; i < GTS8_THREAD_TOP && top[i] != THREAD_NULL; i++) {
++			uint64_t ms = 0;
++			absolutetime_to_nanoseconds(top_delta[i], &ms);
++			gts8_thread_label(top[i], label, sizeof(label));
++			printf("gts8-cpu: top%d %llu ms %s pri=%d state=%x\n", i + 1, ms / 1000000, label, top[i]->sched_pri, top[i]->state);
++		}
++		/* A thread that never leaves its core is charged nothing until it does: the thread on each core now, and since when. */
++		for (int cpu = 0; cpu <= max_cpu && cpu < MAX_CPUS; cpu++) {
++			processor_t processor = processor_array[cpu];
++			if (processor == PROCESSOR_NULL) {
++				continue;
++			}
++			thread_t active = processor->active_thread;
++			uint64_t ms = 0;
++			if (active == THREAD_NULL || active == processor->idle_thread) {
++				snprintf(line, sizeof(line), "idle");
++			} else {
++				absolutetime_to_nanoseconds(now > processor->last_dispatch ? now - processor->last_dispatch : 0, &ms);
++				gts8_thread_label(active, label, sizeof(label));
++				snprintf(line, sizeof(line), "%s for %llu ms", label, ms / 1000000);
++			}
++			printf("gts8-cpu: cpu%d now %s\n", cpu, line);
++		}
++	}
++	lck_mtx_unlock(&tasks_threads_lock);
++	gts8_thread_current ^= 1;
++	gts8_thread_last_at = now;
++}

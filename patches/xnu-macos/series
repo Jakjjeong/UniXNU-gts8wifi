@@ -24,3 +24,6 @@ gts8-usb-pm-provider.patch
 # for work that often; idlepoll=0 restores the spin. No set/way D-cache flush before WFI (idleflush=1 restores it).
 # gts8_idle_report() prints the gts8-ipi: idle line of the boot log.
 gts8-idle-poll.patch
+# Bring-up, log only: gts8_thread_report() prints every 30 s the threads that used the most CPU time since the last
+# report, the totals (kernel_task, idle threads, interrupts) and what each core runs now (gts8-cpu: lines).
+gts8-cpu-report.patch
