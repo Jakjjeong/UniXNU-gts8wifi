@@ -213,7 +213,10 @@ void waitUntil(void *, uint64_t deadline) {
   const uint64_t t = nowNs(nullptr);
   if (deadline <= t) return;
   // While the controller starts, commands and the firmware download are paced as at M0: spin for short waits.
-  const uint64_t poll = gBooting ? 1000000ull : gServiceActive && !gIrqAttached ? 1000000ull : gIrqAttached ? 20000000ull : gPollNs;
+  // btpoll=<ms> (default 1): the poll while bluetoothd has the device open and no interrupt is attached.
+  static uint64_t activeNs = 0;
+  if (!activeNs) {unsigned v = 1; PE_parse_boot_argn("btpoll", &v, sizeof v); activeNs = uint64_t(v < 1 ? 1 : v > 20 ? 20 : v) * 1000000ull;}
+  const uint64_t poll = gBooting ? 1000000ull : gServiceActive && !gIrqAttached ? activeNs : gIrqAttached ? 20000000ull : gPollNs;
   if (deadline - t < 1000000ull) {
     IODelay(unsigned(deadline - t > 100000 ? 100 : (deadline - t) / 1000 + 1));
     return;

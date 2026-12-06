@@ -624,6 +624,96 @@ void twrpCheck()
     __asm__ volatile("smc #0" : "+r"(x0) :: "memory");
 }
 }
+extern "C" volatile int gts8_ap_therm_x10 __attribute__((weak_import));    // Gts8UsbHost.cpp, 0.1 C
+extern "C" volatile int gts8_chg_therm_x10 __attribute__((weak_import));
+namespace {
+// CPU frequency of the cores macOS runs on (gts8-freq:). cpus=4 runs cpu@0..cpu@300 (MPIDR 0x0..0x300), the Cortex-A510 cluster:
+// EPSS frequency domain 0 of the vendor DT's qcom,cpufreq-hw node ("qcom,cpufreq-hw-epss", freq-domain0 at 0x17d91000, all four
+// cores in qcom,freq-domain <.. 0 4>). Registers as qcom-cpufreq-hw's epss data: 0x0 enable, 0x20 domain state (bits 7:0 the L
+// value now, x 19.2 MHz), 0xb0 dcvs_ctrl (bit 0: one perf-state row per core), 0x100 the frequency LUT (4-byte rows: 31:30
+// source, 0 = GPLL0/2 300 MHz; 18:16 core count, 1 = turbo; 7:0 L value; the table ends at a repeated frequency), 0x200 the
+// voltage LUT (11:0 mV), 0x320 perf state (the LUT row voted, + 4 per further core with per-core DCVS). No OS votes here, so the
+// domain stays where the boot loader left it. cpucap=<MHz> (default 1200; 0 = read only): once, about 50 s after boot, if the
+// domain runs above the cap, vote the highest non-turbo row at or below it, as Linux's target_index does. Only a lower frequency
+// is ever voted. The LUT and the state go to the log once, the state with ap_therm / the charger thermistor every 30 s.
+constexpr uint64_t kEpssDomain0 = 0x17d91000;
+constexpr uint32_t kEpssXoKHz = 19200;
+IOMemoryMap *gEpssMap;
+uintptr_t gEpss;
+int gEpssVoted = -1;
+uint32_t gEpssBeforeKHz;
+uint32_t epssRd(uint32_t reg) {return *reinterpret_cast<volatile uint32_t *>(gEpss + reg);}
+uint32_t epssRowKHz(uint32_t row) {return (row >> 30) ? kEpssXoKHz * (row & 0xff) : 300000;}
+uint32_t epssNowKHz() {return (epssRd(0x20) & 0xff) * kEpssXoKHz;}
+void tenths(char *b, size_t n, int v) {
+    if (v <= -10000) snprintf(b, n, "--");
+    else snprintf(b, n, "%s%d.%d", v < 0 ? "-" : "", (v < 0 ? -v : v) / 10, (v < 0 ? -v : v) % 10);
+}
+void gts8FreqStep()
+{
+    static int stage = -1;   // -1 not started, 0 mapped (LUT logged), 1 decided
+    static unsigned capMHz = 1200;
+    if (stage < 0) {
+        stage = 2;
+        PE_parse_boot_argn("cpucap", &capMHz, sizeof capMHz);
+        IODeviceMemory *memory = IODeviceMemory::withRange(kEpssDomain0, 0x1000);
+        gEpssMap = memory ? memory->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+        if (memory) memory->release();
+        gEpss = gEpssMap ? uintptr_t(gEpssMap->getVirtualAddress()) : 0;
+        if (!gEpss) {printf("gts8-freq: EPSS domain 0 not mapped\n"); return;}
+        char line[600];
+        int n = snprintf(line, sizeof line, "gts8-freq: d0 enable=%x state=%x (%u MHz) dcvs_ctrl=%x perf_state=%x/%x/%x/%x | LUT",
+                         epssRd(0x0), epssRd(0x20), epssNowKHz() / 1000, epssRd(0xb0), epssRd(0x320), epssRd(0x324), epssRd(0x328), epssRd(0x32c));
+        uint32_t prev = 0;
+        for (unsigned i = 0; i < 40 && n > 0 && n < int(sizeof line); ++i) {
+            const uint32_t row = epssRd(0x100 + 4 * i), khz = epssRowKHz(row);
+            if (i > 0 && khz == prev) break;
+            prev = khz;
+            n += snprintf(line + n, sizeof line - n, " %u:%u%s/%umV", i, khz / 1000, ((row >> 16) & 7) == 1 ? "t" : "", epssRd(0x200 + 4 * i) & 0xfff);
+        }
+        printf("%s\n", line);
+        stage = 0;
+        return;
+    }
+    if (stage == 0 && gts8_log_sequence >= 25) {
+        stage = 1;
+        gEpssBeforeKHz = epssNowKHz();
+        if (!capMHz) {printf("gts8-freq: cap off (cpucap=0): d0 stays at %u MHz\n", gEpssBeforeKHz / 1000); return;}
+        if (gEpssBeforeKHz <= capMHz * 1000) {
+            printf("gts8-freq: d0 at %u MHz, at or below the cap %u MHz: nothing voted\n", gEpssBeforeKHz / 1000, capMHz);
+            return;
+        }
+        int best = -1; uint32_t bestKHz = 0, prev = 0;
+        for (unsigned i = 0; i < 40; ++i) {
+            const uint32_t row = epssRd(0x100 + 4 * i), khz = epssRowKHz(row);
+            if (i > 0 && khz == prev) break;
+            prev = khz;
+            if (((row >> 16) & 7) == 1 || khz > capMHz * 1000 || khz >= gEpssBeforeKHz) continue;
+            if (khz >= bestKHz) {best = int(i); bestKHz = khz;}
+        }
+        if (best < 0) {printf("gts8-freq: no LUT row under %u MHz: nothing voted\n", capMHz); return;}
+        const bool perCore = epssRd(0xb0) & 1;
+        for (unsigned c = 0; c < (perCore ? 4u : 1u); ++c) {
+            *reinterpret_cast<volatile uint32_t *>(gEpss + 0x320 + 4 * c) = uint32_t(best);
+            __asm__ volatile("dsb sy" ::: "memory");
+        }
+        gEpssVoted = best;
+        char a[16], b[16];
+        tenths(a, sizeof a, &gts8_ap_therm_x10 ? gts8_ap_therm_x10 : -10000);
+        tenths(b, sizeof b, &gts8_chg_therm_x10 ? gts8_chg_therm_x10 : -10000);
+        printf("gts8-freq: d0 capped: %u MHz -> row %d (%u MHz)%s, ap %s C chg %s C before\n", gEpssBeforeKHz / 1000, best, bestKHz / 1000,
+               perCore ? " on all 4 per-core rows" : "", a, b);
+        return;
+    }
+    if (gEpss && gts8_log_sequence % 15 == 0) {
+        char a[16], b[16];
+        tenths(a, sizeof a, &gts8_ap_therm_x10 ? gts8_ap_therm_x10 : -10000);
+        tenths(b, sizeof b, &gts8_chg_therm_x10 ? gts8_chg_therm_x10 : -10000);
+        printf("gts8-freq: d0 now %u MHz perf_state=%x/%x/%x/%x voted=%d (from %u MHz) | ap %s C chg %s C\n", epssNowKHz() / 1000,
+               epssRd(0x320), epssRd(0x324), epssRd(0x328), epssRd(0x32c), gEpssVoted, gEpssBeforeKHz / 1000, a, b);
+    }
+}
+}
 namespace {
 // IPIs (gts8-ipi:), every 10 s: per core whether it takes IPIs (sig=on) or not (off: SIGPdisabled), how often it entered WFI,
 // how many of those the idle poll bounded, how often its idle thread spun instead and the share of the time it spent in WFI
@@ -683,11 +773,75 @@ void gts8LogThread(void *, wait_result_t)
     if (&boot_log_state) boot_log_state = 2;
     uint8_t *header = static_cast<uint8_t *>(IOMallocZero(4096));
     if (!header) { gts8_log_state = 2; return; }
-    printf("gts8-log: writing the message buffer to userdata block %llu (%llu blocks)\n", first, blocks);
+    // Append mode (default; logring=1 restores the ring dump): block 0 is a GTS8LOG2 header (sequence, bytes appended in all,
+    // stream capacity, time, rounds that lost text), blocks 1.. a stream that the new message-buffer text of each round is
+    // appended to, wrapping only after (blocks - 1) * 4096 bytes (32 MiB: hours of log instead of the ring's last 1 MiB, about
+    // 7 minutes on this board). Only the blocks that changed are written: a few KiB a round instead of the whole 1 MiB ring.
+    unsigned ringMode = 0;
+    PE_parse_boot_argn("logring", &ringMode, sizeof ringMode);
+    const uint64_t streamCap = (blocks - 1) * 4096;
+    uint8_t *stage = ringMode == 1 ? nullptr : static_cast<uint8_t *>(IOMallocZero(1024 * 1024 + 16384));
+    uint64_t appended = 0, lost = 0;
+    int32_t lastIndex = -1;
+    printf("gts8-log: writing the message buffer to userdata block %llu (%llu blocks, %s)\n", first, blocks,
+           stage ? "append" : "ring");
     gts8_log_state = 0;
     for (;;) {
         const Gts8MsgBuf *m = static_cast<const Gts8MsgBuf *>(msgbufp);
-        if (m && m->bufc && m->size > 0) {
+        if (stage && m && m->bufc && m->size > 0 && m->size <= 1024 * 1024) {
+            const int32_t size = m->size, index = m->bufx;
+            if (index >= 0 && index < size) {
+                // New text since the last round: all of the ring in order the first time, then from the last write index on.
+                // More than a whole ring between two rounds cannot be told apart from less; the ring is 1 MiB, a round 2 s.
+                const uint32_t off = uint32_t(appended % 4096);
+                memcpy(stage, stage + 1024 * 1024 + 12288, off);   // the stream's partial last block, kept from the last round
+                uint32_t n = 0;
+                if (lastIndex < 0) {
+                    memcpy(stage + off, m->bufc + index, size_t(size - index));
+                    memcpy(stage + off + (size - index), m->bufc, size_t(index));
+                    n = uint32_t(size);
+                } else if (index != lastIndex) {
+                    if (index > lastIndex) {
+                        n = uint32_t(index - lastIndex);
+                        memcpy(stage + off, m->bufc + lastIndex, n);
+                    } else {
+                        const uint32_t tail = uint32_t(size - lastIndex);
+                        memcpy(stage + off, m->bufc + lastIndex, tail);
+                        memcpy(stage + off + tail, m->bufc, size_t(index));
+                        n = tail + uint32_t(index);
+                    }
+                }
+                lastIndex = index;
+                // The first round's ring holds zero bytes where it was never written: dropped by the reader.
+                uint64_t pos = appended - off;   // stream position of stage[0], block aligned
+                uint32_t left = n ? off + n : 0, done = 0;
+                bool ok = true;
+                while (left && ok) {
+                    const uint64_t at = pos % streamCap;
+                    uint32_t chunk = left;
+                    if (at + chunk > streamCap) chunk = uint32_t(streamCap - at);
+                    const uint32_t count = (chunk + 4095) / 4096;
+                    if ((chunk % 4096) != 0) memset(stage + done + chunk, 0, 4096 - chunk % 4096);
+                    ok = native_ufs_log_write(1 + at / 4096, count, stage + done) != 0;
+                    pos += chunk; done += chunk; left -= chunk;
+                }
+                if (!ok) lost++;   // that round's text is missing on disk; the stream goes on after it
+                appended += n;
+                if (n) memcpy(stage + 1024 * 1024 + 12288, stage + ((off + n) & ~4095u), (off + n) % 4096);
+                uint64_t seq = gts8_log_sequence + 1, now = mach_absolute_time();
+                gts8_log_sequence = seq;
+                memset(header, 0, 4096);
+                memcpy(header, "GTS8LOG2", 8);
+                memcpy(header + 8, &seq, 8);
+                memcpy(header + 16, &appended, 8);
+                memcpy(header + 24, &streamCap, 8);
+                memcpy(header + 32, &now, 8);
+                memcpy(header + 40, &lost, 8);
+                native_ufs_log_write(0, 1, header);
+                native_ufs_log_sync();
+                if (&boot_log_rounds) boot_log_rounds = boot_log_rounds + 1;
+            }
+        } else if (!stage && m && m->bufc && m->size > 0) {
             uint32_t size = static_cast<uint32_t>(m->size);
             uint32_t count = (size + 4095) / 4096;
             if (count > blocks - 1) count = static_cast<uint32_t>(blocks - 1);
@@ -765,10 +919,15 @@ void gts8LogThread(void *, wait_result_t)
             // Wi-Fi (Gts8WifiProbe.cpp): PCIe link, MHI, firmware, interface, scan results and association.
             if (gts8_wifi_report) gts8_wifi_report();
             gts8IpiReport();
+            gts8FreqStep();
             // Every 30 s: the threads that used the most CPU time (gts8-cpu:).
             if (gts8_thread_report && gts8_log_sequence % 15 == 0) gts8_thread_report();
             if (gts8_gpu_text_dump) gts8_gpu_text_dump();
-            if (gts8_sample_process) {
+            // Thread samples (about 2 KiB each round): every 10 s for the first 2 minutes, then once a minute so a long run does
+            // not fill the log with them (samplefast=1 keeps every 10 s).
+            static int sampleFast = -1;
+            if (sampleFast < 0) {unsigned v = 0; sampleFast = PE_parse_boot_argn("samplefast", &v, sizeof v) && v == 1;}
+            if (gts8_sample_process && (sampleFast || gts8_log_sequence <= 60 || gts8_log_sequence % 30 == 0)) {
                 gts8_sample_process("WindowServer");
                 gts8_sample_process("loginwindow");
                 static char extra[32]; static bool parsed;

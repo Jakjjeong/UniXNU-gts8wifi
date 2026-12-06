@@ -53,6 +53,8 @@
 #include <mach/mach_time.h>
 
 extern "C" {
+// ap_therm and the charger thermistor in 0.1 C (-10000: not read yet), every 10 s, for the CPU frequency log (LegacyDisplayProbe27.cpp).
+volatile int gts8_ap_therm_x10 = -10000, gts8_chg_therm_x10 = -10000;
 vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 vm_offset_t phystokv(uint64_t pa);          // osfmk/arm/pmap/pmap.h: the physical aperture of managed RAM
 int pmap_valid_address(uint64_t pa);
@@ -1318,10 +1320,12 @@ void battTick() {
     n.tier = gTier; n.fast = gFast;
     n.charging = n.input && n.chgDtls <= 3 && !gChgStopped;
     if (!(gTicks % 5)) {
+        gts8_ap_therm_x10 = thmTemp(kThmAp, adcUv(adcConvert(0x144)));
+        gts8_chg_therm_x10 = n.chgX10;
         BLOG("soc %d.%d%% %d mV (avg %d) I %d mA (avg %d) cap %d/%d mAh nom %d design %d (raw %x) cyc %d tte %d ttf %d min | "
             "T bat %s blkt %s chg %s%s ap %s fg %s%s C ok %d validated %d | in %d %s CNFG_00 %02x CC %d ILIM %d mA | pd %d mV %d mA | tier %s normal %d fast %d mode %u guard %u",
             n.socX10 / 10, n.socX10 % 10, n.vcellMv, n.avgVcellMv, n.curMa, n.avgMa, n.repCapMah, n.fullCapMah, n.nomCapMah, n.designMah,
-            n.designRaw, n.cycles, n.tteMin, n.ttfMin, t10(b1, bat), t10(b2, n.blktX10), t10(b3, n.chgX10), gChgHigh ? "!" : "", t10(b5, thmTemp(kThmAp, adcUv(adcConvert(0x144)))),
+            n.designRaw, n.cycles, n.tteMin, n.ttfMin, t10(b1, bat), t10(b2, n.blktX10), t10(b3, n.chgX10), gChgHigh ? "!" : "", t10(b5, gts8_ap_therm_x10),
             t10(b4, n.fgTempX10), n.fgTempHost ? "h" : "", int(valid), int(validated), int(n.input), n.chgDtls <= 15 ? dtlsName(n.chgDtls) : "?", c0 & 0xff, n.ccMa, n.ilimMa,
             n.pdMv, n.pdMa, kTierName[gTier], int(gNormal), int(gFast), gChgMode, gGuardOn);
         if (!n.fgOk) BLOG("fuel gauge (I2C 0x36) not readable");
@@ -2716,7 +2720,10 @@ void portThread(void *, wait_result_t) {
             const uint64_t now = msNow();
             if (now - lastSummary >= 10000) {lastSummary = now; epSummary(now);}
         }
-        IOSleep(1);
+        // usbwatch=<ms> (default 1): the port watch and interrupter 1-3 service interval.
+        static unsigned watchMs = 0;
+        if (!watchMs) {unsigned v = 1; PE_parse_boot_argn("usbwatch", &v, sizeof v); watchMs = v < 1 ? 1 : v > 100 ? 100 : v;}
+        IOSleep(watchMs);
     }
 }
 void shimThread(void *, wait_result_t) {
@@ -2913,9 +2920,12 @@ void usbThread(void *, wait_result_t) {
         if (i2c == 1 && gBattOn && !(++battPolls % 4)) battTick();
         // hostStats runs on its own thread (statsThread): v106/v107 stopped here for good inside it (the power-tree pass's
         // addPowerChild / removePowerChild never returned), which also stopped the CC watch and the boost.
-        for (unsigned i = 0; i < 25; ++i) {
+        // ccwatch=<ms> (default 20): the CC / source watch interval; the VBUS and battery polls stay every 25 rounds.
+        static unsigned ccMs = 0;
+        if (!ccMs) {unsigned v = 20; PE_parse_boot_argn("ccwatch", &v, sizeof v); ccMs = v < 5 ? 5 : v > 200 ? 200 : v;}
+        for (unsigned i = 0; i < 500 / ccMs; ++i) {
             if (i2c == 1) sourceWatch();
-            IOSleep(20);
+            IOSleep(ccMs);
         }
     }
 }

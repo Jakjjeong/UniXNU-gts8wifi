@@ -8,7 +8,7 @@ diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
 +/*
 + * gts8wifi (UniXNU, Gunyah on SM8450): a core leaves SIGPdisabled only when it takes its first IPI, and no core here
 + * takes one (ArmCpu sends no start-up self-IPI: it reset this board). Stock cpu_idle() refuses WFI to such a core, so
-+ * the idle thread of every idle core spun at full speed: the tablet's idle heat. With idlepoll=<us> (default 1000) an
++ * the idle thread of every idle core spun at full speed: the tablet's idle heat. With idlepoll=<us> (default 2000; v120: 1000 cost about a tenth of each core in wakeups) an
 + * idle core with SIGPdisabled waits in WFI instead, its virtual timer set at most that far ahead, and the idle loop
 + * looks for new work that often: no IPI can tell it sooner. A core waits only once its GIC CPU interface and its
 + * virtual timer are on (ArmCpu initCPU); before that, and with idlepoll=0, it spins as before. A core whose IPIs work
@@ -16,7 +16,7 @@ diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
 + * cores that power down; here WFI keeps the caches and set/way operations trap to the hypervisor. gts8_idle_report()
 + * prints a gts8-ipi: line for the boot log.
 + */
-+static TUNABLE(uint32_t, gts8_idle_poll_us, "idlepoll", 1000);
++static TUNABLE(uint32_t, gts8_idle_poll_us, "idlepoll", 2000);
 +static TUNABLE(bool, gts8_idle_flush, "idleflush", false);
 +static uint64_t gts8_idle_poll_abs;
 +struct gts8_idle_core {
