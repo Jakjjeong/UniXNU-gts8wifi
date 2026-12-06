@@ -564,7 +564,7 @@ extern "C" int sync(proc_t, void *, int32_t *) __attribute__((weak_import));
 extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 namespace {
 // twrp-after=<seconds> / twrp-app=<process name>: restart into recovery (TWRP) that long after boot, or as soon as a process of
-// that name runs (open the app to go to TWRP). Filesystems are synced and the log written first; then restart reason 1
+// that name is launched more than 180 s after boot (open the app to go to TWRP; see twrpAppRunning). Filesystems are synced and the log written first; then restart reason 1
 // ("recovery", qcom-reboot-reason: PMK8350 SDAM 0x7100 + 0x48 bits 7:1) through the SPMI arbiter v7 write channel EE 0 owns for
 // SID 0 peripheral 0x71, and PSCI SYSTEM_RESET (the iPadOS panic-twrp path, Gts8TouchProbe.cpp + xnu-panic-screen.c).
 uint32_t twrpRd(vm_offset_t b, uint32_t o) { return *(volatile uint32_t *)(b + o); }
@@ -580,15 +580,29 @@ vm_offset_t twrpChannel()
     }
     return 0;
 }
-bool twrpAppRunning(const char *name)
+// twrp-app only reacts to a fresh launch: a process of that name seen in the first 180 s after boot (macOS window restore
+// relaunches the last session's apps at login, v124-v127) is remembered by pid and ignored for as long as it runs; after that a
+// process of that name with any other pid triggers.
+constexpr unsigned kTwrpAppGraceS = 180;
+bool twrpAppRunning(const char *name, bool grace)
 {
+    static int ignored[8]; static unsigned nIgnored;
     char buf[64];
     for (int pid = 2; pid < 3000; ++pid) {
         proc_t p = proc_find(pid);
         if (!p) continue;
         proc_name(pid, buf, sizeof(buf));
         proc_rele(p);
-        if (strncmp(buf, name, sizeof(buf)) == 0) return true;
+        if (strncmp(buf, name, sizeof(buf)) != 0) continue;
+        bool known = false;
+        for (unsigned i = 0; i < nIgnored; ++i) known = known || ignored[i] == pid;
+        if (known) continue;
+        if (grace) {
+            if (nIgnored < 8) ignored[nIgnored++] = pid;
+            printf("gts8-twrp: %s[%d] running within the first %u s after boot (restored?): ignored\n", name, pid, kTwrpAppGraceS);
+            continue;
+        }
+        return true;
     }
     return false;
 }
@@ -608,7 +622,7 @@ void twrpCheck()
     if (countdown < 0) {
         uint64_t now = 0; absolutetime_to_nanoseconds(mach_absolute_time(), &now);
         const bool timeUp = after && now / 1000000000ull >= after;
-        if (!timeUp && !(app[0] && twrpAppRunning(app))) return;
+        if (!timeUp && !(app[0] && twrpAppRunning(app, now / 1000000000ull < kTwrpAppGraceS))) return;
         printf("gts8-twrp: restarting into recovery (%s)\n", timeUp ? "timer" : app);
         if (sync) { int32_t r = 0; sync(nullptr, nullptr, &r); }
         countdown = 2;   // two more log rounds (4 s) reach userdata first

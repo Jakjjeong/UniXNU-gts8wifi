@@ -2803,7 +2803,7 @@ void portWrite(vm_offset_t reg, uint32_t pls) {
 // seen to ERDP moved per interrupter, the kicks, and the ring underruns / overruns / missed services since the last line.
 uint64_t gWaitSince[4], gConsumeMaxUs[4];
 uint32_t gWaitErdp[4];
-// gts8-usb-isotimer=<us> (default 0 = off; 50-1000): while an isochronous stream runs, a timer call looks at interrupters 1 and 2
+// gts8-usb-isotimer=<us> (default 125 since v128: no dropout on the SSL 2 Mk II; 0 = off; 50-1000): while an isochronous stream runs, a timer call looks at interrupters 1 and 2
 // every that many us and, when one has IMAN.IP set, sets SPI 133 pending in the GIC distributor (GICD_ISPENDR) once. The real
 // interrupt path then runs (ArmCpu's dispatch on the boot core, Gts8UsbNub::primary(), every enabled source's handler, as for
 // interrupter 0), and primary() clears the software pending state first (GICD_ICPENDR). The timer only reads two registers and
@@ -2829,7 +2829,7 @@ void isoTimerFire(void *, void *) {
     if (gIsoTimerOn) timer_call_enter(gIsoTimer, mach_absolute_time() + gIsoTimerAbs, TIMEOUT_URGENCY_SYS_CRITICAL | TIMEOUT_URGENCY_FIRST_AVAIL);
 }
 unsigned isoFast(unsigned watchMs) {
-    static unsigned isoWatch = 0xffffffffu, isoIdle = 0xffffffffu, isoTimer = 0;
+    static unsigned isoWatch = 0xffffffffu, isoIdle = 0xffffffffu, isoTimer = 125;
     if (isoWatch == 0xffffffffu) {
         isoWatch = 0; isoIdle = 250;
         PE_parse_boot_argn("gts8-usb-isowatch", &isoWatch, sizeof isoWatch);
