@@ -1,0 +1,133 @@
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -127,6 +127,68 @@
+ 
+ #endif /* DEVELOPMENT || DEBUG */
+ 
++/*
++ * gts8wifi (UniXNU, Gunyah on SM8450): a core leaves SIGPdisabled only when it takes its first IPI, and no core here
++ * takes one (ArmCpu sends no start-up self-IPI: it reset this board). Stock cpu_idle() refuses WFI to such a core, so
++ * the idle thread of every idle core spun at full speed: the tablet's idle heat. With idlepoll=<us> (default 1000) an
++ * idle core with SIGPdisabled waits in WFI instead, its virtual timer set at most that far ahead, and the idle loop
++ * looks for new work that often: no IPI can tell it sooner. A core waits only once its GIC CPU interface and its
++ * virtual timer are on (ArmCpu initCPU); before that, and with idlepoll=0, it spins as before. A core whose IPIs work
++ * is not affected. idleflush=1 restores the set/way D-cache flush before WFI that the non-Apple idle path does for
++ * cores that power down; here WFI keeps the caches and set/way operations trap to the hypervisor. gts8_idle_report()
++ * prints a gts8-ipi: line for the boot log.
++ */
++static TUNABLE(uint32_t, gts8_idle_poll_us, "idlepoll", 1000);
++static TUNABLE(bool, gts8_idle_flush, "idleflush", false);
++static uint64_t gts8_idle_poll_abs;
++struct gts8_idle_core {
++	uint64_t wfi;           /* WFIs entered (any core) */
++	uint64_t ticks;         /* timebase ticks spent in them */
++	uint64_t polled;        /* WFIs of a core with SIGPdisabled, bounded by idlepoll */
++	uint64_t spun;          /* idle passes refused WFI (SIGPdisabled with idlepoll=0, or the GIC/timer not on yet) */
++} __attribute__((aligned(128)));
++static struct gts8_idle_core gts8_idle[MAX_CPUS];
++
++/* The GIC CPU interface's Group 1 and this core's virtual timer are on, so a WFI here ends. */
++static bool
++gts8_idle_can_wait(void)
++{
++	if ((__builtin_arm_rsr64("S3_0_C12_C12_5") & 1) == 0) {         /* ICC_SRE_EL1.SRE */
++		return false;
++	}
++	if ((__builtin_arm_rsr64("S3_0_C12_C12_7") & 1) == 0) {         /* ICC_IGRPEN1_EL1 */
++		return false;
++	}
++	return (__builtin_arm_rsr64("CNTV_CTL_EL0") & 3) == 1;          /* ENABLE, not IMASK */
++}
++
++void gts8_idle_report(void);
++void
++gts8_idle_report(void)
++{
++	static uint64_t last_at, last_wfi[MAX_CPUS], last_ticks[MAX_CPUS], last_polled[MAX_CPUS], last_spun[MAX_CPUS];
++	char line[512];
++	const uint64_t now = mach_absolute_time(), span = last_at != 0 ? now - last_at : 0;
++	int used = snprintf(line, sizeof(line), "gts8-ipi: idle poll=%uus flush=%u", gts8_idle_poll_us, gts8_idle_flush ? 1 : 0);
++	const int max_cpu = ml_get_max_cpu_number();
++
++	for (int cpu = 0; cpu <= max_cpu && cpu < MAX_CPUS && used > 0 && used < (int)sizeof(line); cpu++) {
++		cpu_data_t *cdp = (cpu_data_t *)CpuDataEntries[cpu].cpu_data_vaddr;
++		if (cdp == NULL) {
++			continue;
++		}
++		const struct gts8_idle_core *c = &gts8_idle[cpu];
++		const uint64_t wfi = c->wfi, ticks = c->ticks, polled = c->polled, spun = c->spun;
++		const uint64_t pct = span != 0 ? (ticks - last_ticks[cpu]) * 100 / span : 0;
++		used += snprintf(line + used, sizeof(line) - used, " | cpu%d sig=%s wfi=%llu poll=%llu spin=%llu in-wfi=%llu%%", cpu,
++		    (cdp->cpu_signal & SIGPdisabled) ? "off" : "on",
++		    wfi - last_wfi[cpu], polled - last_polled[cpu], spun - last_spun[cpu], pct);
++		last_wfi[cpu] = wfi; last_ticks[cpu] = ticks; last_polled[cpu] = polled; last_spun[cpu] = spun;
++	}
++	last_at = now;
++	printf("%s\n", line);
++}
++
+ #define CPUPM_IDLE_WFE 0x5310300
+ #define CPUPM_IDLE_TIMER_WFE 0x5310304
+ 
+@@ -484,11 +546,18 @@
+ 	processor_t     processor = current_processor();
+ 	uint64_t        new_idle_timeout_ticks = 0x0ULL, lastPop;
+ 	bool idle_disallowed = false;
++	bool gts8_poll = false;
++	struct gts8_idle_core *gts8_core = &gts8_idle[(unsigned)cpu_data_ptr->cpu_number < MAX_CPUS ? cpu_data_ptr->cpu_number : 0];
+ 
+ 	if (__improbable((!idle_enable))) {
+ 		idle_disallowed = true;
+ 	} else if (__improbable(cpu_data_ptr->cpu_signal & SIGPdisabled)) {
+-		idle_disallowed = true;
++		if (gts8_idle_poll_us != 0 && wfi && gts8_idle_can_wait()) {
++			gts8_poll = true;
++		} else {
++			idle_disallowed = true;
++			gts8_core->spun++;
++		}
+ 	}
+ 
+ 	if (__improbable(idle_disallowed)) {
+@@ -585,10 +654,29 @@
+ 	cpc_cpu_transition(CPC_CPU_IDLE, cpu_data_ptr);
+ #endif /* CONFIG_CPU_COUNTERS */
+ 
++	if (gts8_poll) {
++		/* No IPI reaches this core: bound the wait so that the idle loop looks for work every idlepoll. This comes after
++		 * cpu_proximate_timer()'s SetIdlePop(); ClearIdlePop() after the WFI keeps the bound, and its pop only makes
++		 * timer_intr() set the real deadline again. */
++		if (__improbable(gts8_idle_poll_abs == 0)) {
++			nanoseconds_to_absolutetime((uint64_t)(gts8_idle_poll_us > 100000 ? 100000 : gts8_idle_poll_us) * NSEC_PER_USEC,
++			    &gts8_idle_poll_abs);
++		}
++		const uint64_t poll = mach_absolute_time() + gts8_idle_poll_abs;
++		if (cpu_data_ptr->rtcPop > poll) {
++			setPop(poll);
++		}
++		gts8_core->polled++;
++	}
++
++	uint64_t gts8_wfi_at = 0;
+ 	if (wfi) {
+ #if !defined(APPLE_ARM64_ARCH_FAMILY)
+-		platform_cache_idle_enter();
++		if (gts8_idle_flush) {
++			platform_cache_idle_enter();
++		}
+ #endif
++		gts8_wfi_at = mach_absolute_time();
+ 
+ #if HAS_MTE
+ 		/* Preserve MTE tag generator state across S2R and hibernation */
+@@ -614,6 +702,9 @@
+ 		__builtin_arm_wfi();
+ #endif
+ 
++		gts8_core->ticks += mach_absolute_time() - gts8_wfi_at;
++		gts8_core->wfi++;
++
+ #if defined(APPLETYPHOON)
+ 		// <rdar://problem/15827409> CPU1 Stuck in WFIWT Because of MMU Prefetch
+ 		typhoon_return_from_wfi();

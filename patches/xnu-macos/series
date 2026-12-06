@@ -19,3 +19,8 @@ gts8-stackshot-unparked-cpus.patch
 # as on Apple's ARM platform; the generic PMRegisterDevice put them all under the root domain, so a hub port never followed
 # its device and suspended it right after addressing (usb-pm-provider=0 restores the stock placement).
 gts8-usb-pm-provider.patch
+# No core takes an IPI here, so every core keeps SIGPdisabled and stock cpu_idle() spun instead of WFI on every idle core
+# (the idle heat). An idle core now waits in WFI with its virtual timer at most idlepoll=<us> (default 1000) ahead and looks
+# for work that often; idlepoll=0 restores the spin. No set/way D-cache flush before WFI (idleflush=1 restores it).
+# gts8_idle_report() prints the gts8-ipi: idle line of the boot log.
+gts8-idle-poll.patch

@@ -551,6 +551,13 @@ extern volatile uint32_t native_hid_stage __attribute__((weak_import));
 extern volatile uint32_t native_hid_touch_status __attribute__((weak_import));
 extern volatile uint32_t gts8_usb_stats[61];   // Gts8UsbHost.cpp (gts8-usb=1)
 void gts8_wifi_report(void) __attribute__((weak_import));   // Gts8WifiProbe.cpp (gts8-wifi=<n>)
+void gts8_idle_report(void) __attribute__((weak_import));   // XNU gts8-idle-poll.patch (osfmk/arm64/cpu.c)
+// ArmCpu.cpp: the boot core's GIC state read back after enabling (0 IGROUPR0, 1 ISENABLER0, 2 GICD_CTLR, 3 GICD_TYPER,
+// 4 IGRPMODR0, 5 ICC_PMR, 6 ICC_IGRPEN1, 7 ICC_SRE), the IPI counters and the masked self-SGI probe.
+extern volatile uint32_t armcpu_gic_boot[8] __attribute__((weak_import));
+extern volatile uint64_t armcpu_ipi_sent __attribute__((weak_import));
+extern volatile uint64_t armcpu_ipi_interrupts __attribute__((weak_import));
+extern void armcpu_sgi_selfprobe(uint64_t *out) __attribute__((weak_import));
 }
 extern "C" int sync(proc_t, void *, int32_t *) __attribute__((weak_import));
 extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
@@ -617,6 +624,42 @@ void twrpCheck()
 }
 }
 namespace {
+// IPIs (gts8-ipi:), every 10 s: per core whether it takes IPIs (sig=on) or not (off: SIGPdisabled), how often it entered WFI,
+// how many of those the idle poll bounded, how often its idle thread spun instead and the share of the time it spent in WFI
+// (XNU gts8_idle_report). Once: the GIC as ArmCpu left it on the boot core and the IPI counters.
+// gts8-ipi=1 (off by default; it may reset the board, as armcpu-self-ipi did): one self-SGI probe 30 s after boot with
+// interrupts masked (ArmCpu armcpu_sgi_selfprobe: SGI 0 through ICC_SGI1R_EL1, then ICC_HPPIR1 polled; g1=1 means it arrived
+// and was taken there, g1=0 that it never became pending). The line before it is written to the log first.
+void gts8IpiReport()
+{
+    if (gts8_idle_report) gts8_idle_report();
+    static bool shown;
+    if (!shown && &armcpu_gic_boot && armcpu_gic_boot[3] != 0) {
+        shown = true;
+        const uint32_t *g = const_cast<const uint32_t *>(armcpu_gic_boot);
+        printf("gts8-ipi: gic ctlr=%x typer=%x lines=%u igroupr0=%x isenabler0=%x igrpmodr0=%x pmr=%x igrpen1=%x sre=%x | ipi sent=%llu taken=%llu\n",
+               g[2], g[3], ((g[3] & 31) + 1) * 32, g[0], g[1], g[4], g[5], g[6], g[7],
+               &armcpu_ipi_sent ? (unsigned long long)armcpu_ipi_sent : 0ull,
+               &armcpu_ipi_interrupts ? (unsigned long long)armcpu_ipi_interrupts : 0ull);
+    }
+    static int probe = -1;   // -1 not asked yet, 0 off, 1 announced, 2 done
+    if (probe < 0) {
+        unsigned want = 0;
+        probe = (PE_parse_boot_argn("gts8-ipi", &want, sizeof want) && want == 1 && armcpu_sgi_selfprobe) ? 0 : 3;
+    }
+    if (probe == 0 && gts8_log_sequence >= 10) {
+        printf("gts8-ipi: self-SGI probe in 10 s (gts8-ipi=1); if the log ends here, ICC_SGI1R_EL1 resets this board\n");
+        probe = 1;
+    } else if (probe == 1) {
+        uint64_t o[10] = {};
+        const boolean_t was = ml_set_interrupts_enabled(FALSE);   // the probe and its MPIDR on one core
+        armcpu_sgi_selfprobe(o);
+        ml_set_interrupts_enabled(was);
+        probe = 2;
+        printf("gts8-ipi: self-SGI probe mpidr=%llx g1=%llx g0=%llx pmr=%llx igrpen1=%llx sre=%llx ctlr=%llx rpr=%llx write=%llu ticks\n",
+               o[0], o[1], o[2], o[3], o[4], o[5], o[6], o[7], o[8]);
+    }
+}
 struct Gts8MsgBuf { int magic, size, bufx, bufr; char *bufc; };
 void gts8LogThread(void *, wait_result_t)
 {
@@ -720,6 +763,7 @@ void gts8LogThread(void *, wait_result_t)
             }
             // Wi-Fi (Gts8WifiProbe.cpp): PCIe link, MHI, firmware, interface, scan results and association.
             if (gts8_wifi_report) gts8_wifi_report();
+            gts8IpiReport();
             if (gts8_gpu_text_dump) gts8_gpu_text_dump();
             if (gts8_sample_process) {
                 gts8_sample_process("WindowServer");
