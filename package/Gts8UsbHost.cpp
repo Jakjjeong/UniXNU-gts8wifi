@@ -66,7 +66,12 @@ extern kmod_info_t g_kernel_kmod_info;
 extern struct vnode *rootvnode;
 extern volatile uint32_t gts8_input_done;   // LegacyDisplayProbe27.cpp: the touch start (apps SMMU stream table) is done
 void gts8_usb_static_init(void) __asm__("__GLOBAL__sub_I_Gts8UsbHost.cpp");
-void gts8_idle_fast(uint32_t us) __attribute__((weak_import));   // XNU gts8-idle-poll.patch: a shorter idle poll bound, 0 ends it
+void gts8_idle_fast(uint32_t us) __attribute__((weak_import));
+// osfmk/kern/timer_call.h (its struct needs MACH_KERNEL_PRIVATE headers; only the opaque calls are used here).
+struct timer_call;
+struct timer_call *timer_call_alloc(void (*func)(void *, void *), void *param0);
+boolean_t timer_call_enter(struct timer_call *call, uint64_t deadline, uint32_t flags);
+boolean_t timer_call_cancel(struct timer_call *call);   // XNU gts8-idle-poll.patch: a shorter idle poll bound, 0 ends it
 // The 10 s line of LegacyDisplayProbe27.cpp (gts8-usb:). [0] stage (negative: the step that failed), [1] GSNPSID, [2] rails on
 // (bit 0 L2B, 1 L5B, 2 L1C) | voted << 8 | read failures << 16, [3] GDSC, [4] SMMU slot | bank << 16, [5] EUD enable, [6] HS PHY
 // UTMI_CTRL5 | COMMON0 << 8 | CTRL2 << 16, [7] xHCI start (1 ok, 2 failed) | AppleUSBXHCI load result << 16, [8] interrupts,
@@ -1359,8 +1364,14 @@ class Gts8UsbNub : public IOService {
         Gts8UsbNub *self = active;
         if (!self) return;
         for (int i = 0; i < kSources; ++i)
-            if (self->action[i] && self->enabled[i]) self->action[i](self->target[i], self->refcon[i], self, i);
+            if (self->action[i] && self->enabled[i] && enter(i)) {self->action[i](self->target[i], self->refcon[i], self, i); leave(i);}
     }
+    // One caller of a source's handler at a time: the SPI (any core), the 1 ms watch and the isochronous timer may all call it,
+    // and a real interrupt line would never run it twice at once. A caller that finds it running skips it (the one running sees
+    // the same pending events).
+    static uint32_t running[kSources];
+    static bool enter(int i) {return !__atomic_exchange_n(&running[i], 1u, __ATOMIC_ACQUIRE);}
+    static void leave(int i) {__atomic_store_n(&running[i], 0u, __ATOMIC_RELEASE);}
     bool everEnabled[kSources] = {};
     // Unmasked while some source is enabled and no source that was ever enabled is disabled now (a source registered but never
     // enabled does not hold the line masked).
@@ -1385,7 +1396,10 @@ public:
         Gts8UsbNub *self = active;
         if (!self || interrupter < 0 || interrupter >= kSources || !self->action[interrupter] || !self->enabled[interrupter]) return false;
         const boolean_t was = ml_set_interrupts_enabled(FALSE);
-        self->action[interrupter](self->target[interrupter], self->refcon[interrupter], self, interrupter);
+        if (enter(interrupter)) {
+            self->action[interrupter](self->target[interrupter], self->refcon[interrupter], self, interrupter);
+            leave(interrupter);
+        }
         ml_set_interrupts_enabled(was);
         return true;
     }
@@ -1436,6 +1450,7 @@ public:
 };
 OSDefineMetaClassAndStructors(Gts8UsbNub, IOService)
 Gts8UsbNub *volatile Gts8UsbNub::active;
+uint32_t Gts8UsbNub::running[kSources];
 
 class Gts8UsbXhci : public AppleUSBXHCI {
     OSDeclareDefaultStructors(Gts8UsbXhci)
@@ -2675,13 +2690,36 @@ void portWrite(vm_offset_t reg, uint32_t pls) {
 // seen to ERDP moved per interrupter, the kicks, and the ring underruns / overruns / missed services since the last line.
 uint64_t gWaitSince[4], gConsumeMaxUs[4];
 uint32_t gWaitErdp[4];
+// v123: the watch thread at 250 us really ran every 420 us (max 3.8 ms) and Apple took up to 3.7 ms from IMAN.IP to ERDP: still
+// 430-650 underruns per 10 s. gts8-usb-isotimer=<us> (default 125, 0 off): while the stream runs, a timer call (interrupt
+// context, re-armed on its own core) looks at interrupters 1 and 2 every that many us and runs Apple's handler for a pending
+// one, as the missing interrupt line would: Apple's filter then wakes its work loop from interrupt context, with no thread of
+// ours in the way. The watch thread falls back to usbwatch then (gts8-usb-isowatch default 0).
+struct timer_call *gIsoTimer;
+volatile bool gIsoTimerOn;
+uint64_t gIsoTimerAbs;
+uint32_t gIsoTimerKicks, gIsoTimerRuns;
+void isoTimerFire(void *, void *) {
+    if (!gIsoTimerOn) return;
+    ++gIsoTimerRuns;
+    const uint32_t rts = rd(xhciRegs, 0x18) & ~0x1fu;
+    for (unsigned i = 1; i < 3 && rts && rts + 0x20 + 32 * i + 0x20 <= 0x8000; ++i)
+        if ((rd(xhciRegs, rts + 0x20 + 32 * i) & 1u) && Gts8UsbNub::kick(int(i))) ++gIsoTimerKicks;
+    timer_call_enter(gIsoTimer, mach_absolute_time() + gIsoTimerAbs, TIMEOUT_URGENCY_SYS_CRITICAL | TIMEOUT_URGENCY_FIRST_AVAIL);
+}
 unsigned isoFast(unsigned watchMs) {
-    static unsigned isoWatch = 0xffffffffu, isoIdle = 0xffffffffu;
+    static unsigned isoWatch = 0xffffffffu, isoIdle = 0xffffffffu, isoTimer = 0xffffffffu;
     if (isoWatch == 0xffffffffu) {
-        isoWatch = 250; isoIdle = 250;
+        isoWatch = 0; isoIdle = 250; isoTimer = 125;
         PE_parse_boot_argn("gts8-usb-isowatch", &isoWatch, sizeof isoWatch);
         PE_parse_boot_argn("gts8-usb-isoidle", &isoIdle, sizeof isoIdle);
+        PE_parse_boot_argn("gts8-usb-isotimer", &isoTimer, sizeof isoTimer);
         if (isoWatch && isoWatch < 50) isoWatch = 50;
+        if (isoTimer && isoTimer < 50) isoTimer = 50;
+        if (isoTimer) {
+            nanoseconds_to_absolutetime(uint64_t(isoTimer) * 1000, &gIsoTimerAbs);
+            gIsoTimer = timer_call_alloc(isoTimerFire, nullptr);
+        }
     }
     static bool on;
     static uint64_t lastLoop, loopSum, loopMax, loops, lastLine, kicks0;
@@ -2691,7 +2729,13 @@ unsigned isoFast(unsigned watchMs) {
     if (active != on) {
         on = active;
         if (gts8_idle_fast && isoIdle) gts8_idle_fast(on ? isoIdle : 0);
-        LOG("isoch: stream %s: port watch every %u us, idle poll bound %u us (gts8-usb-isowatch, gts8-usb-isoidle)%s", on ? "active" : "stopped",
+        if (gIsoTimer) {
+            gIsoTimerOn = on;
+            if (on) timer_call_enter(gIsoTimer, mach_absolute_time() + gIsoTimerAbs, TIMEOUT_URGENCY_SYS_CRITICAL | TIMEOUT_URGENCY_FIRST_AVAIL);
+            else timer_call_cancel(gIsoTimer);
+        }
+        LOG("isoch: stream %s: interrupter timer every %u us, port watch every %u us, idle poll bound %u us (gts8-usb-isotimer, "
+            "gts8-usb-isowatch, gts8-usb-isoidle)%s", on ? "active" : "stopped", on && gIsoTimer ? isoTimer : 0,
             on && isoWatch ? isoWatch : watchMs * 1000, on ? isoIdle : 0, gts8_idle_fast ? "" : "; no gts8_idle_fast in this kernel");
         lastLoop = 0; loopSum = loopMax = loops = 0; lastLine = now;
         kicks0 = gts8_usb_stats[55]; under0 = gIsoUnderruns; over0 = gIsoOverruns; missed0 = gIsoMissed;
@@ -2701,9 +2745,12 @@ unsigned isoFast(unsigned watchMs) {
         if (lastLoop) {const uint64_t d = now - lastLoop; loopSum += d; ++loops; if (d > loopMax) loopMax = d;}
         lastLoop = now;
         if (now - lastLine >= 10000000) {
-            LOG("isoch: watch loop avg %llu us max %llu us; IP-to-ERDP max i1 %llu i2 %llu us; kicks %u; underruns %u overruns %u missed %u",
-                loops ? loopSum / loops : 0, loopMax, gConsumeMaxUs[1], gConsumeMaxUs[2], gts8_usb_stats[55] - unsigned(kicks0),
-                gIsoUnderruns - under0, gIsoOverruns - over0, gIsoMissed - missed0);
+            static uint32_t tRuns0, tKicks0;
+            LOG("isoch: watch loop avg %llu us max %llu us; IP-to-ERDP max i1 %llu i2 %llu us; watch kicks %u, timer runs %u kicks %u; "
+                "underruns %u overruns %u missed %u", loops ? loopSum / loops : 0, loopMax, gConsumeMaxUs[1], gConsumeMaxUs[2],
+                gts8_usb_stats[55] - unsigned(kicks0), gIsoTimerRuns - tRuns0, gIsoTimerKicks - tKicks0, gIsoUnderruns - under0,
+                gIsoOverruns - over0, gIsoMissed - missed0);
+            tRuns0 = gIsoTimerRuns; tKicks0 = gIsoTimerKicks;
             lastLine = now; loopSum = loopMax = loops = 0;
             kicks0 = gts8_usb_stats[55]; under0 = gIsoUnderruns; over0 = gIsoOverruns; missed0 = gIsoMissed;
             for (uint64_t &m : gConsumeMaxUs) m = 0;
