@@ -250,17 +250,24 @@ void coreHost() {
     setClr(globals, 0x110, 1u << 12 | 1u, 3u << 12);     // PRTCAPDIR host, DSBLCLKGTNG
     setClr(globals, 0x200, 0, 1u << 6 | 1u << 8);        // SUSPHY, ENBLSLPM off
     setClr(globals, 0x2c0, 0, 1u << 17);                 // SUSPHY off
-    // GUCTL.HSTINAUTORETRY (bit 14, host IN auto retry): the core retries a failed IN itself without counting it against the
-    // endpoint's error count. v88 found it already set by the hardware. v91: every GET_DESCRIPTOR stays in progress until Apple's
-    // 5 s timeout stops it (code 27, attempts ~8 s apart): with auto retry a data stage that keeps failing on the bus never ends.
-    // Off by default now, so a failing IN ends in a transfer event with its completion code (4 transaction error, 6 stall, ...);
-    // gts8-usb-autoretry=1 keeps it on. gts8-usb-toutcal=<0-7> sets GUSB2PHYCFG TOUTCAL (bits 2:0, the HS/FS inter-packet timeout
-    // calibration in PHY clocks), which Linux leaves at the reset value.
-    const uint32_t guctl = rd(globals, 0x12c);
-    unsigned autoretry = 0, toutcal = 0xff;
+    // GUCTL.HSTINAUTORETRY (bit 14, host IN auto retry). v91 turned it off because every GET_DESCRIPTOR stayed in progress until
+    // Apple's 5 s timeout; v94/v95 found the real cause (interrupter 1's events never handled). The databook defines the bit for
+    // SuperSpeed only (a non-terminating retry ACK, Retry = 1 with NumP != 0, after a CRC error or an internal overrun on an IN); our
+    // port runs USB 2 only (no QMP PHY), so it changes nothing for the bulk and interrupt INs behind the hub. On by default again, as
+    // Linux's dwc3_core_init sets it for host and OTG; gts8-usb-autoretry=0 clears it. gts8-usb-toutcal=<0-7> sets GUSB2PHYCFG
+    // TOUTCAL (bits 2:0, the HS/FS inter-packet timeout calibration in PHY clocks), which Linux leaves at the reset value.
+    const uint32_t guctl = rd(globals, 0x12c), guctl1 = rd(globals, 0x11c);
+    unsigned autoretry = 1, toutcal = 0xff;
     PE_parse_boot_argn("gts8-usb-autoretry", &autoretry, sizeof autoretry);
     setClr(globals, 0x12c, autoretry ? 1u << 14 : 0, autoretry ? 0 : 1u << 14);
     if (PE_parse_boot_argn("gts8-usb-toutcal", &toutcal, sizeof toutcal) && toutcal <= 7) setClr(globals, 0x200, toutcal, 7u);
+    // GUCTL1 park mode disables (bit 15 FS/LS, 16 HS, 17 SS: snps,parkmode-disable-{fsls,hs,ss}-quirk). Upstream sm8450.dtsi carries
+    // the SS one (a host hang under load); the vendor DT none; the SS instance does not run here. gts8-usb-park=<bits 1 FS/LS, 2 HS,
+    // 4 SS> (default 4) sets them, so HS park mode (bursts to one async endpoint) can be turned off for a bulk test with 6.
+    unsigned park = 4;
+    PE_parse_boot_argn("gts8-usb-park", &park, sizeof park);
+    setClr(globals, 0x11c, (park & 7u) << 15, 7u << 15);
+    LOG("core: GUCTL1 %08x -> %08x (gts8-usb-park=%u)", guctl1, rd(globals, 0x11c), park & 7u);
     LOG("core: GUCTL %08x -> %08x (HSTINAUTORETRY bit 14), GUCTL1 %08x, GUCTL2 %08x, GFLADJ %08x, GUSB2PHYCFG %08x, GUSB3PIPECTL %08x", guctl,
         rd(globals, 0x12c), rd(globals, 0x11c), rd(globals, 0x608), rd(globals, 0x630), rd(globals, 0x200), rd(globals, 0x2c0));
     gts8_usb_stats[29] = rd(globals, 0x110); gts8_usb_stats[30] = rd(globals, 0x200);
@@ -1599,97 +1606,235 @@ void dumpContexts(const char *what, uint64_t pa, unsigned count, unsigned ctx) {
             LOG("xhci: %s ctx %u +32: %08x %08x %08x %08x %08x %08x %08x %08x", what, i, d[8], d[9], d[10], d[11], d[12], d[13], d[14], d[15]);
     }
 }
-// Event TRBs of interrupter 0 up to its ERDP, read from memory (cache lines invalidated first): each one printed once, at most the 8
-// before ERDP whenever ERDP moved. Type (dword 3 bits 15:10), completion code (dword 2 bits 31:24), slot (dword 3 bits 31:24),
-// endpoint (bits 20:16), the TRB pointer. Types: 32 transfer, 33 command completion, 34 port status change; codes: 1 success,
-// 4 USB transaction error, 5 TRB error, 6 stall, 13 short packet, 17 parameter error, 19 context state error, 21 event ring full.
-// The ERST entry (segment base, size) is logged once, with a note if ERDP lies outside it.
-unsigned gOkLogs;
+// gts8-usb-v (default 0): extra xHCI logging. v117l: a 15-minute boot's 1 MiB log held only its last 50 s, 9140 lines of them the
+// failing-transfer dump of interrupter 0 (an isochronous IN's ring overrun, code 15, 20 a second, 8 lines each). By default every
+// transfer event is counted (endpoints line), and only the first event of each slot / endpoint / completion code is logged, with the
+// endpoint and slot contexts. Bits: 1 every event of interrupters 1-2 and each EP0 request (at most 1500 lines), 2 every event of
+// interrupter 0 with the ring dump of each failed transfer, the whole input and output contexts of each command, and the interrupter
+// registers whenever ERDP or IMAN moves, 4 successful transfers on interrupter 0 (at most 200).
+unsigned gVerbose;
+uint64_t msNow() {uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns / 1000000;}
+// The controller's output device context of a slot (DCBAA[slot]), 0 if none; context size from HCCPARAMS1.CSZ.
+unsigned ctxSize() {return (rd(xhciRegs, 0x10) & (1u << 2)) ? 64 : 32;}
+uint64_t outputCtx(unsigned slot) {
+    const vm_offset_t op = xhciRegs + (rd(xhciRegs, 0) & 0xffu);
+    const uint64_t dcbaap = (rd(op, 0x30) | uint64_t(rd(op, 0x34)) << 32) & ~0x3full;
+    uint32_t e[2] = {};
+    if (!slot || slot > 255 || !dcbaap || !readPhys(dcbaap + 8 * slot, e, 8)) return 0;
+    return (e[0] | uint64_t(e[1]) << 32) & ~0x3full;
+}
+// The slot context, one line: speed (1 FS, 2 LS, 3 HS), route string, hub / MTT / ports, the TT hub slot and port of a FS/LS device
+// behind a HS hub, TT think time (0-3: 8-32 FS bit times), USB address, slot state (1 default, 2 addressed, 3 configured).
+void slotLine(unsigned slot, const char *why) {
+    const uint64_t out = outputCtx(slot);
+    uint32_t s[4] = {};
+    if (!out || !readPhys(out, s, 16)) {LOG("xhci: slot %u %s: no output context", slot, why); return;}
+    LOG("xhci: slot %u %s: speed %u route %05x hub %u MTT %u ports %u root port %u TT slot %u port %u TTT %u address %u state %u entries %u", slot,
+        why, (s[0] >> 20) & 15u, s[0] & 0xfffffu, (s[0] >> 26) & 1u, (s[0] >> 25) & 1u, s[1] >> 24, (s[1] >> 16) & 0xffu, s[2] & 0xffu,
+        (s[2] >> 8) & 0xffu, (s[2] >> 16) & 3u, s[3] & 0xffu, s[3] >> 27, s[0] >> 27);
+}
+// An endpoint context, one line (xHCI 6.2.3): type, state (0 disabled, 1 running, 2 halted, 3 stopped, 4 error), Max Packet Size,
+// Max Burst, Mult, Interval (2^n x 125 us), CErr, Average TRB Length, Max ESIT Payload, TR Dequeue Pointer and DCS.
+void epLine(unsigned slot, unsigned dci, const char *why) {
+    static const char *const kType[8] = {"invalid", "isoch-out", "bulk-out", "intr-out", "control", "isoch-in", "bulk-in", "intr-in"};
+    const uint64_t out = outputCtx(slot);
+    uint32_t e[5] = {};
+    if (!out || dci < 1 || dci > 31 || !readPhys(out + uint64_t(ctxSize()) * dci, e, 20)) {LOG("xhci: slot %u dci %u %s: no context", slot, dci, why); return;}
+    const uint64_t deq = e[2] | uint64_t(e[3]) << 32;
+    LOG("xhci: slot %u dci %u %s: %s state %u MPS %u burst %u mult %u interval %u CErr %u avgTRB %u maxESIT %u deq %llx DCS %u", slot, dci, why,
+        kType[(e[1] >> 3) & 7u], e[0] & 7u, e[1] >> 16, (e[1] >> 8) & 0xffu, (e[0] >> 8) & 3u, (e[0] >> 16) & 0xffu, (e[1] >> 1) & 3u,
+        e[4] & 0xffffu, (e[0] >> 24) << 16 | e[4] >> 16, deq & ~0xfull, unsigned(deq & 1u));
+}
+// Transfer completions per (slot, DCI) on every interrupter: success, short packet, other (with the last other code). Cleared for a
+// slot when an Enable Slot or Disable Slot command completes for it (v117l: a replug's transaction errors, code 4 on every pending
+// interrupt IN, stayed in the counts of the slot's next device).
+struct EpCounts {uint8_t slot, ep, lastCode, used; uint32_t ok, shortPkt, other;};
+EpCounts gEp[48];
+void epCount(unsigned slot, unsigned ep, unsigned code) {
+    EpCounts *e = nullptr;
+    for (EpCounts &c : gEp) {if (c.used && c.slot == slot && c.ep == ep) {e = &c; break;} if (!c.used && !e) e = &c;}
+    if (!e) return;
+    if (!e->used) {e->ok = e->shortPkt = e->other = 0; e->lastCode = 0; e->slot = uint8_t(slot); e->ep = uint8_t(ep); e->used = 1;}
+    if (code == 1) ++e->ok; else if (code == 13) ++e->shortPkt; else {++e->other; e->lastCode = uint8_t(code);}
+}
+// The first event of each (slot, DCI, completion code) other than success and short packet: logged once with its contexts.
+struct FirstSeen {uint8_t slot, dci, code;};
+FirstSeen gSeen[64];
+unsigned gSeenCount;
+bool firstOf(unsigned slot, unsigned dci, unsigned code) {
+    for (unsigned i = 0; i < gSeenCount; ++i) if (gSeen[i].slot == slot && gSeen[i].dci == dci && gSeen[i].code == code) return false;
+    if (gSeenCount >= 64) return false;
+    gSeen[gSeenCount++] = {uint8_t(slot), uint8_t(dci), uint8_t(code)};
+    return true;
+}
+void slotReset(unsigned slot) {
+    for (EpCounts &c : gEp) if (c.used && c.slot == slot) c.used = 0;
+    unsigned kept = 0;
+    for (unsigned i = 0; i < gSeenCount; ++i) if (gSeen[i].slot != slot) gSeen[kept++] = gSeen[i];
+    gSeenCount = kept;
+}
+// A failed transfer's first occurrence: the event, the endpoint and the slot as the controller holds them now.
+void firstError(unsigned intr, const uint32_t (&t)[4]) {
+    const unsigned slot = t[3] >> 24, dci = (t[3] >> 16) & 31u, code = t[2] >> 24;
+    if (!firstOf(slot, dci, code)) return;
+    LOG("xhci: i%u slot %u dci %u code %u (first) residual %u TRB %08x%08x", intr, slot, dci, code, t[2] & 0xffffffu, t[1], t[0]);
+    epLine(slot, dci, "at the error");
+    slotLine(slot, "at the error");
+}
+// The event TRBs an interrupter's handler consumed since the last look (from the previous ERDP to the new one, across the end of
+// its single ERST segment), at most 256 a look; each one given to fn(at, trb).
+template <typename F> void newEvents(uint64_t erstba, uint64_t deq, uint64_t &last, F &&fn) {
+    deq &= ~0xfull;
+    if (!deq || deq == last) return;
+    uint32_t erst[4] = {};
+    if (!readPhys(erstba & ~0x3full, erst, 16)) {last = deq; return;}
+    const uint64_t base = (erst[0] | uint64_t(erst[1]) << 32) & ~0x3full, end = base + (erst[2] & 0xffffu) * 16ull;
+    if (deq < base || deq > end) {last = deq; return;}
+    auto run = [&](uint64_t from, uint64_t to) {
+        if (to - from > 256 * 16) from = to - 256 * 16;
+        for (uint64_t at = from; at < to; at += 16) {
+            uint32_t t[4] = {};
+            if (!readPhys(at, t, 16)) break;
+            fn(at, t);
+        }
+    };
+    if (last < base || last > end) run(deq - base > 4 * 16 ? deq - 4 * 16 : base, deq);   // the first look: the last few only
+    else if (last < deq) run(last, deq);
+    else {run(last, end); run(base, deq);}
+    last = deq;
+}
+// Event TRBs of interrupter 0 (commands, port changes, and the transfer events without an Interrupter Target: ring under/overrun).
+// Type (dword 3 bits 15:10), completion code (dword 2 bits 31:24), slot (dword 3 bits 31:24), endpoint (bits 20:16), the TRB pointer.
+// Types: 32 transfer, 33 command completion, 34 port status change; codes: 1 success, 4 USB transaction error, 5 TRB error, 6 stall,
+// 13 short packet, 14/15 ring under/overrun, 17 parameter error, 19 context state error, 21 event ring full, 23 missed service,
+// 26 stopped. The ERST entry (segment base, size) is logged once.
+unsigned gOkLogs, gI0Lines;
+void i0Event(uint64_t at, const uint32_t (&t)[4]) {
+    const unsigned type = (t[3] >> 10) & 63u, code = t[2] >> 24, slot = t[3] >> 24, dci = (t[3] >> 16) & 31u;
+    const bool failed = type == 32 && code != 1 && code != 13;
+    if (type == 32) epCount(slot, dci, code);
+    const bool first = failed && firstOf(slot, dci, code);
+    // Default: commands and port changes (at most 400 lines a boot) and a failed transfer's first occurrence; gts8-usb-v=2 every event.
+    if ((gVerbose & 2) || first || (type != 32 && gI0Lines < 400)) {
+        if (type != 32) ++gI0Lines;
+        LOG("xhci: event @%llx: type %u code %u slot %u ep %u ptr %08x%08x param %06x C %u", at, type, code, slot, dci, t[1], t[0], t[2] & 0xffffffu,
+            t[3] & 1u);
+    }
+    if (type == 33 && code == 1) {
+        uint32_t c[4] = {};
+        const uint64_t cmdAt = (t[0] | uint64_t(t[1]) << 32) & ~0xfull;
+        const unsigned ctype = readPhys(cmdAt, c, 16) ? (c[3] >> 10) & 63u : 0;
+        // Enable Slot (9) / Disable Slot (10): the slot's counts and first-error marks start again.
+        if (ctype == 9 || ctype == 10) slotReset(slot);
+        // Address Device (11), Configure Endpoint (12), Evaluate Context (13): the slot context and each endpoint context the command
+        // added (Input Control Context add flags, bit n = DCI n), one line each, from the output device context; gts8-usb-v=2 also
+        // the whole input and output contexts as dwords.
+        if (ctype == 11 || ctype == 12 || ctype == 13) {
+            const unsigned ctx = ctxSize(), cslot = c[3] >> 24;
+            const uint64_t input = (c[0] | uint64_t(c[1]) << 32) & ~0xfull;
+            uint32_t icc[2] = {};
+            const uint32_t add = readPhys(input, icc, 8) ? icc[1] : 0;
+            static const char *const kCmd[3] = {"Address Device", "Configure Endpoint", "Evaluate Context"};
+            if (gI0Lines < 400 || (gVerbose & 2)) {
+                ++gI0Lines;
+                slotLine(cslot, kCmd[ctype - 11]);
+                for (unsigned d = 1; d < 32; ++d) if (add & (1u << d)) epLine(cslot, d, kCmd[ctype - 11]);
+            }
+            if (gVerbose & 2) {
+                LOG("xhci: command @%llx type %u slot %u: %08x %08x %08x %08x; input context %llx (contexts %u bytes)", cmdAt, ctype, cslot, c[0],
+                    c[1], c[2], c[3], input, ctx);
+                dumpContexts("input", input, 3, ctx);
+                if (const uint64_t output = outputCtx(cslot)) {
+                    LOG("xhci: DCBAA[%u] = %llx", cslot, output);
+                    dumpContexts("output", output, 2, ctx);
+                }
+            }
+        }
+    }
+    if (failed && (first || (gVerbose & 2))) {
+        // The SMMU context's and the global fault state, the transfer ring around the TRB it stopped at, and the port.
+        if (first) {epLine(slot, dci, "at the error"); slotLine(slot, "at the error");}
+        if (gSmmuBank != 0xffffffffu) {
+            const vm_offset_t cb = smmu + (gSmmuPages + gSmmuBank) * 4096u;
+            LOG("xhci: transfer code %u: SMMU bank %u FSR %08x FAR %08x%08x FSYNR0 %08x FSYNR1 %08x | GFSR %08x GFSYNR0 %08x", code, gSmmuBank,
+                rd(cb, 0x58), rd(cb, 0x64), rd(cb, 0x60), rd(cb, 0x68), rd(cb, 0x6c), rd(smmu, 0x48), rd(smmu, 0x50));
+        }
+        const uint64_t trbAt = (t[0] | uint64_t(t[1]) << 32) & ~0xfull;
+        for (uint64_t r = trbAt >= 0x30 ? trbAt - 0x30 : trbAt; r <= trbAt + 0x10; r += 16) {
+            uint32_t q[4] = {};
+            if (!readPhys(r, q, 16)) break;
+            LOG("xhci: ring @%llx%s: %08x %08x %08x %08x (type %u, C %u)", r, r == trbAt ? " (stopped here)" : "", q[0], q[1], q[2], q[3],
+                (q[3] >> 10) & 63u, q[3] & 1u);
+        }
+        // The request it belongs to: back from the stopped TRB to the nearest Setup TRB (at most 8), decoded.
+        for (unsigned back = 0; back <= 8 && trbAt >= 16 * back; ++back) {
+            uint32_t q[4] = {};
+            if (!readPhys(trbAt - 16 * back, q, 16)) break;
+            if (((q[3] >> 10) & 63u) == 2) {
+                LOG("xhci: stopped request (Setup %u TRBs back): bmRequestType %02x bRequest %02x wValue %04x wIndex %04x wLength %u", back,
+                    q[0] & 0xff, (q[0] >> 8) & 0xff, q[0] >> 16, q[1] & 0xffff, q[1] >> 16);
+                break;
+            }
+        }
+        const vm_offset_t op = xhciRegs + (rd(xhciRegs, 0) & 0xffu);
+        LOG("xhci: at the stop: PORTSC %08x/%08x (PLS %u/%u)", rd(op, 0x400), rd(op, 0x410), (rd(op, 0x400) >> 5) & 15u, (rd(op, 0x410) >> 5) & 15u);
+    }
+    if (type == 32 && !failed && (gVerbose & 4) && gOkLogs < 200) {
+        ++gOkLogs;
+        LOG("xhci: transfer ok slot %u ep %u code %u residual %u", slot, dci, code, t[2] & 0xffffffu);
+    }
+}
 void dumpEvents(uint64_t erstba, uint64_t erdp) {
     static bool erstLogged;
     static uint64_t lastDeq;
-    const uint64_t deq = erdp & ~0xfull;
     if (!erstLogged) {
         uint32_t erst[4] = {};
         if (readPhys(erstba & ~0x3full, erst, 16)) {
             erstLogged = true;
-            const uint64_t base = erst[0] | uint64_t(erst[1]) << 32;
+            const uint64_t base = erst[0] | uint64_t(erst[1]) << 32, deq = erdp & ~0xfull;
             const uint32_t count = erst[2] & 0xffff;
             LOG("xhci: ERST %llx entry 0: segment %llx, %u TRBs; ERDP %llx %s", erstba, base, count, erdp,
                 deq >= base && deq < base + count * 16ull ? "inside" : "OUTSIDE the segment");
         }
     }
-    if (!deq || deq == lastDeq) return;
-    uint64_t from = deq >= 8 * 16 ? deq - 8 * 16 : deq;
-    if (lastDeq && lastDeq < deq && lastDeq > from) from = lastDeq;
-    if ((from & ~0x3fffull) != (deq & ~0x3fffull)) from = deq & ~0x3fffull;   // stay in one page
-    for (uint64_t at = from; at < deq; at += 16) {
-        uint32_t t[4] = {};
-        if (!readPhys(at, t, 16)) break;
-        LOG("xhci: event @%llx: type %u code %u slot %u ep %u ptr %08x%08x param %06x C %u", at, (t[3] >> 10) & 63u, t[2] >> 24, t[3] >> 24,
-            (t[3] >> 16) & 31u, t[1], t[0], t[2] & 0xffffffu, t[3] & 1u);
-        // A transfer that did not end in success or short packet: the SMMU context's fault state, the global fault state, and the
-        // transfer ring around the TRB it stopped at (what Apple queued: setup / data / status stages).
-        const unsigned type = (t[3] >> 10) & 63u, code = t[2] >> 24;
-        // A completed Address Device / Configure Endpoint / Evaluate Context command: the command TRB, the Input Context it named
-        // (Input Control, Slot, EP0: 3 contexts) and the slot's Output Device Context (Slot, EP0), all as dwords, for the EP0 TR Dequeue
-        // Pointer and its DCS bit on both sides (v90: Apple's ring at R, the controller stopped at R + 0x200).
-        if (type == 33 && code == 1) {
-            uint32_t c[4] = {};
-            const uint64_t cmdAt = (t[0] | uint64_t(t[1]) << 32) & ~0xfull;
-            const unsigned ctype = readPhys(cmdAt, c, 16) ? (c[3] >> 10) & 63u : 0;
-            if (ctype == 11 || ctype == 12 || ctype == 13) {
-                const unsigned ctx = (rd(xhciRegs, 0x10) & (1u << 2)) ? 64 : 32, slot = c[3] >> 24;
-                const uint64_t input = (c[0] | uint64_t(c[1]) << 32) & ~0xfull;
-                LOG("xhci: command @%llx type %u slot %u: %08x %08x %08x %08x; input context %llx (contexts %u bytes)", cmdAt, ctype, slot, c[0], c[1],
-                    c[2], c[3], input, ctx);
-                dumpContexts("input", input, 3, ctx);
-                const uint32_t cap = rd(xhciRegs, 0);
-                const vm_offset_t op = xhciRegs + (cap & 0xffu);
-                const uint64_t dcbaap = (rd(op, 0x30) | uint64_t(rd(op, 0x34)) << 32) & ~0x3full;
-                uint32_t entry[2] = {};
-                if (slot && dcbaap && readPhys(dcbaap + 8 * slot, entry, 8)) {
-                    const uint64_t output = (entry[0] | uint64_t(entry[1]) << 32) & ~0x3full;
-                    LOG("xhci: DCBAA[%u] = %llx", slot, output);
-                    dumpContexts("output", output, 2, ctx);
+    newEvents(erstba, erdp, lastDeq, [](uint64_t at, const uint32_t (&t)[4]) {i0Event(at, t);});
+}
+// Interrupters 1 and up (HCSPARAMS1 MaxIntrs, 3 here: Apple's transfer completions go to 1, some isochronous ones to 2): every
+// transfer event counted; a failed one's first occurrence logged with its contexts; gts8-usb-v=1 every event and each EP0 request
+// it ended (from the nearest Setup TRB before it; v98: the hub's class requests, e.g. SET_FEATURE PORT_SUSPEND = 23 03 0002 <port>).
+void otherEvents(uint32_t rts) {
+    static uint64_t last[4];
+    static unsigned lines;
+    const unsigned intrs = (rd(xhciRegs, 4) >> 8) & 0x7ffu;
+    for (unsigned i = 1; i < intrs && i < 4 && rts + 0x20 + 32 * i + 0x20 <= 0x8000; ++i) {
+        const uint32_t b = rts + 0x20 + 32 * i;
+        const uint64_t erstba = rd(xhciRegs, b + 0x10) | uint64_t(rd(xhciRegs, b + 0x14)) << 32;
+        const uint64_t erdp = rd(xhciRegs, b + 0x18) | uint64_t(rd(xhciRegs, b + 0x1c)) << 32;
+        if (!erstba) continue;
+        newEvents(erstba, erdp, last[i], [i](uint64_t at, const uint32_t (&t)[4]) {
+            const unsigned type = (t[3] >> 10) & 63u, code = t[2] >> 24;
+            if (type == 32) {
+                epCount(t[3] >> 24, (t[3] >> 16) & 31u, code);
+                if (code != 1 && code != 13) firstError(i, t);
+            }
+            if (!(gVerbose & 1) || lines >= 1500) return;
+            ++lines;
+            LOG("xhci: i%u event @%llx: type %u code %u slot %u ep %u residual %u ptr %08x%08x", i, at, type, code, t[3] >> 24, (t[3] >> 16) & 31u,
+                t[2] & 0xffffffu, t[1], t[0]);
+            if (type == 32 && ((t[3] >> 16) & 31u) == 1) {
+                const uint64_t trbAt = (t[0] | uint64_t(t[1]) << 32) & ~0xfull;
+                for (unsigned back = 0; back <= 4 && trbAt >= 16 * back; ++back) {
+                    uint32_t q[4] = {};
+                    if (!readPhys(trbAt - 16 * back, q, 16)) break;
+                    if (((q[3] >> 10) & 63u) == 2) {
+                        LOG("xhci: i%u   slot %u request %02x %02x wValue %04x wIndex %04x wLength %u -> code %u", i, t[3] >> 24, q[0] & 0xff,
+                            (q[0] >> 8) & 0xff, q[0] >> 16, q[1] & 0xffff, q[1] >> 16, code);
+                        break;
+                    }
                 }
             }
-        }
-        if (type == 32 && code != 1 && code != 13) {
-            if (gSmmuBank != 0xffffffffu) {
-                const vm_offset_t cb = smmu + (gSmmuPages + gSmmuBank) * 4096u;
-                LOG("xhci: transfer code %u: SMMU bank %u FSR %08x FAR %08x%08x FSYNR0 %08x FSYNR1 %08x | GFSR %08x GFSYNR0 %08x", code, gSmmuBank,
-                    rd(cb, 0x58), rd(cb, 0x64), rd(cb, 0x60), rd(cb, 0x68), rd(cb, 0x6c), rd(smmu, 0x48), rd(smmu, 0x50));
-            }
-            const uint64_t trbAt = (t[0] | uint64_t(t[1]) << 32) & ~0xfull;
-            for (uint64_t r = trbAt >= 0x30 ? trbAt - 0x30 : trbAt; r <= trbAt + 0x10; r += 16) {
-                uint32_t q[4] = {};
-                if (!readPhys(r, q, 16)) break;
-                LOG("xhci: ring @%llx%s: %08x %08x %08x %08x (type %u, C %u)", r, r == trbAt ? " (stopped here)" : "", q[0], q[1], q[2], q[3],
-                    (q[3] >> 10) & 63u, q[3] & 1u);
-            }
-            // The request it belongs to: back from the stopped TRB to the nearest Setup TRB (at most 8), decoded.
-            for (unsigned back = 0; back <= 8 && trbAt >= 16 * back; ++back) {
-                uint32_t q[4] = {};
-                if (!readPhys(trbAt - 16 * back, q, 16)) break;
-                if (((q[3] >> 10) & 63u) == 2) {
-                    LOG("xhci: stopped request (Setup %u TRBs back): bmRequestType %02x bRequest %02x wValue %04x wIndex %04x wLength %u", back,
-                        q[0] & 0xff, (q[0] >> 8) & 0xff, q[0] >> 16, q[1] & 0xffff, q[1] >> 16);
-                    break;
-                }
-            }
-            // The port and the endpoint at that moment.
-            const uint32_t cap = rd(xhciRegs, 0);
-            const vm_offset_t op = xhciRegs + (cap & 0xffu);
-            LOG("xhci: at the stop: PORTSC %08x/%08x (PLS %u/%u)", rd(op, 0x400), rd(op, 0x410), (rd(op, 0x400) >> 5) & 15u, (rd(op, 0x410) >> 5) & 15u);
-        }
-        if (type == 32 && (code == 1 || code == 13) && gOkLogs < 200) {
-            // What works: successful transfers (type 32, code 1 success / 13 short packet), the residual length in param.
-            ++gOkLogs;
-            LOG("xhci: transfer ok slot %u ep %u code %u residual %u", t[3] >> 24, (t[3] >> 16) & 31u, code, t[2] & 0xffffffu);
-        }
+        });
     }
-    lastDeq = deq;
 }
 // USB MIDI (class 1 / subclass 3 streaming interfaces): which interfaces exist, what is attached to each (a kernel driver, a user
 // client of CoreMIDI's AppleMIDIUSBDriver running in MIDIServer), the interface's exclusive owner, and whether MIDIServer runs.
@@ -1738,6 +1883,121 @@ void midiStats() {
         LOG("midi: %u MIDI streaming interface(s), MIDIServer %s:%s", count, midiServer ? "running" : "not running", line);
     }
 }
+// The xHCI slot holding USB address addr (the output slot context's USB Device Address; the DWC3 gives slot n address n), 0 if none.
+unsigned slotForAddress(unsigned addr, unsigned *speed = nullptr) {
+    if (!addr) return 0;
+    const unsigned slots = rd(xhciRegs, 4) & 0xffu;
+    for (unsigned slot = 1; slot <= slots && slot <= 64; ++slot) {
+        const uint64_t out = outputCtx(slot);
+        uint32_t s[4] = {};
+        if (!out || !readPhys(out, s, 16) || (s[3] & 0xffu) != addr || (s[3] >> 27) < 2) continue;
+        if (speed) *speed = (s[0] >> 20) & 15u;
+        return slot;
+    }
+    return 0;
+}
+const char *speedName(unsigned speed) {return speed == 1 ? "FS" : speed == 2 ? "LS" : speed == 3 ? "HS" : speed == 4 ? "SS" : "?";}
+unsigned numProp(IORegistryEntry *e, const char *key, const char *alt = nullptr) {
+    OSNumber *n = e ? OSDynamicCast(OSNumber, e->getProperty(key)) : nullptr;
+    if (!n && alt && e) n = OSDynamicCast(OSNumber, e->getProperty(alt));
+    return n ? n->unsigned32BitValue() : 0;
+}
+// Which slot is which device ("slots: <slot>=<vid:pid> <speed> <name>"), for the endpoints line: on change and every 60 s.
+void slotMap(uint64_t now) {
+    static uint32_t lastHash;
+    static uint64_t lastPrint;
+    char line[400] = {};
+    unsigned used = 0;
+    uint32_t hash = 0;
+    OSDictionary *m = IOService::serviceMatching("IOUSBHostDevice");
+    OSIterator *it = m ? IOService::getMatchingServices(m) : nullptr;
+    while (OSObject *o = it ? it->getNextObject() : nullptr) {
+        IOService *dev = OSDynamicCast(IOService, o);
+        if (!dev) continue;
+        unsigned speed = 0;
+        const unsigned addr = numProp(dev, "kUSBAddress", "USB Address"), slot = slotForAddress(addr, &speed);
+        const unsigned vid = numProp(dev, "idVendor"), pid = numProp(dev, "idProduct");
+        hash = hash * 31 + (slot << 24 | addr << 16) + (vid << 16 | pid);
+        if (used < sizeof line)
+            used += snprintf(line + used, sizeof line - used, " %u=%04x:%04x %s %.20s;", slot, vid, pid, speedName(speed), dev->getName());
+    }
+    OSSafeReleaseNULL(it); OSSafeReleaseNULL(m);
+    if (hash == lastHash && (!used || now - lastPrint < 60000)) return;
+    lastHash = hash; lastPrint = now;
+    LOG("slots:%s", used ? line : " none");
+}
+// Every mass storage interface (class 8): its slot, address, speed, subclass and protocol (0x50 BOT, 0x62 UAS, 0x00/0x01 CBI), the
+// driver chain below it (first child at each level, e.g. IOUSBMassStorageInterfaceNub > IOUSBMassStorageDriverNub >
+// IOUSBMassStorageDriver > ... > IOMedia), the BOT / UAS drivers, block storage drivers and IOMedia anywhere below it (with their BSD
+// names), and the slot's transfer counts per DCI. Logged on change (the counts aside) and every 60 s; on change also the slot's
+// endpoint contexts. Registry walks, not getMatchingServices: a driver that never called registerService() is counted too.
+void storageStats(uint64_t now) {
+    static uint32_t lastHash;
+    static uint64_t lastPrint;
+    static char lines[4][460];
+    bzero(lines, sizeof lines);
+    unsigned slotsOf[4] = {}, n = 0;
+    uint32_t hash = 0;
+    OSDictionary *m = IOService::serviceMatching("IOUSBHostInterface");
+    OSIterator *it = m ? IOService::getMatchingServices(m) : nullptr;
+    while (OSObject *o = it ? it->getNextObject() : nullptr) {
+        IOService *intf = OSDynamicCast(IOService, o);
+        if (!intf || numProp(intf, "bInterfaceClass") != 8 || n >= 4) continue;
+        const unsigned sub = numProp(intf, "bInterfaceSubClass"), proto = numProp(intf, "bInterfaceProtocol"), ifn = numProp(intf, "bInterfaceNumber");
+        IOService *dev = intf->getProvider();
+        unsigned speed = 0;
+        const unsigned addr = numProp(dev, "kUSBAddress", "USB Address"), slot = slotForAddress(addr, &speed);
+        char chain[200] = {};
+        unsigned cu = 0, depth = 0;
+        for (IORegistryEntry *e = intf->getChildEntry(gIOServicePlane); e && depth < 12 && cu < sizeof chain; e = e->getChildEntry(gIOServicePlane), ++depth)
+            cu += snprintf(chain + cu, sizeof chain - cu, "%s%s", depth ? ">" : "", e->getMetaClass()->getClassName());
+        unsigned bot = 0, uas = 0, block = 0, media = 0;
+        char bsd[64] = {};
+        unsigned bu = 0;
+        if (IORegistryIterator *ri = IORegistryIterator::iterateOver(intf, gIOServicePlane, kIORegistryIterateRecursively)) {
+            while (IORegistryEntry *e = ri->getNextObject()) {
+                if (e->metaCast("IOUSBMassStorageUASDriver")) ++uas;
+                else if (e->metaCast("IOUSBMassStorageDriver")) ++bot;
+                if (e->metaCast("IOBlockStorageDriver")) ++block;
+                if (e->metaCast("IOMedia")) {
+                    ++media;
+                    OSString *name = OSDynamicCast(OSString, e->getProperty("BSD Name"));
+                    if (bu < sizeof bsd) bu += snprintf(bsd + bu, sizeof bsd - bu, " %s", name ? name->getCStringNoCopy() : "(no BSD name)");
+                }
+            }
+            ri->release();
+        }
+        const char *pname = proto == 0x50 ? "BOT" : proto == 0x62 ? "UAS" : proto <= 1 ? "CBI" : "?";
+        snprintf(lines[n], sizeof lines[n], "slot %u address %u %04x:%04x %s interface %u subclass %02x protocol %02x (%s) | BOT %u UAS %u block %u "
+                 "IOMedia %u%s | %s", slot, addr, numProp(dev, "idVendor"), numProp(dev, "idProduct"), speedName(speed), ifn, sub, proto, pname,
+                 bot, uas, block, media, bsd, cu ? chain : "no driver attached");
+        for (const char *c = lines[n]; *c; ++c) hash = hash * 31 + uint8_t(*c);
+        slotsOf[n++] = slot;
+    }
+    OSSafeReleaseNULL(it); OSSafeReleaseNULL(m);
+    const bool changed = hash != lastHash;
+    if (!changed && (!n || now - lastPrint < 60000)) return;
+    lastHash = hash; lastPrint = now;
+    if (!n) {LOG("storage: no mass storage interface (class 8)"); return;}
+    for (unsigned i = 0; i < n; ++i) {
+        char eps[160] = {};
+        unsigned eu = 0;
+        for (const EpCounts &c : gEp)
+            if (c.used && c.slot == slotsOf[i] && eu < sizeof eps)
+                eu += snprintf(eps + eu, sizeof eps - eu, " %u:%u/%u/%u(%u)", c.ep, c.ok, c.shortPkt, c.other, c.lastCode);
+        LOG("storage: msc %s | dci:ok/short/other(code)%s", lines[i], eu ? eps : " none");
+        if (changed && slotsOf[i]) {
+            const uint64_t out = outputCtx(slotsOf[i]);
+            uint32_t sc[1] = {};
+            const unsigned entries = out && readPhys(out, sc, 4) ? sc[0] >> 27 : 0;
+            slotLine(slotsOf[i], "msc");
+            for (unsigned d = 1; d <= entries && d < 32; ++d) {
+                uint32_t e[1] = {};
+                if (readPhys(out + uint64_t(ctxSize()) * d, e, 4) && (e[0] & 7u)) epLine(slotsOf[i], d, "msc");
+            }
+        }
+    }
+}
 void hostStats() {
     const uint32_t cap = rd(xhciRegs, 0);
     const vm_offset_t op = xhciRegs + (cap & 0xffu);
@@ -1774,7 +2034,9 @@ void hostStats() {
                         before[2], before[3], after[0], after[1], after[2], after[3]);
                 }
             }
-            if (iman != lastIman || uint32_t(erdp) != lastErdp || cmd != lastCmd || sts != lastSts) {
+            // Logged when USBCMD or USBSTS (EINT and PCD aside) changes; with gts8-usb-v=2 also whenever IMAN0 or ERDP0 moves (v117l:
+            // every 2 s, 4 lines each, for as long as anything ran).
+            if (cmd != lastCmd || (sts & ~0x18u) != (lastSts & ~0x18u) || ((gVerbose & 2) && (iman != lastIman || uint32_t(erdp) != lastErdp))) {
                 LOG("xhci: USBCMD %08x USBSTS %08x RTSOFF %x IMAN0 %08x ERDP0 %llx (EHB %u) TRB@ERDP %08x %08x %08x %08x (type %u, C %u)%s", cmd, sts,
                     rts, iman, erdp, unsigned(erdp >> 3) & 1u, after[0], after[1], after[2], after[3], (after[3] >> 10) & 63u, after[3] & 1u,
                     probed ? "" : " (not read)");
@@ -2015,6 +2277,11 @@ void hostStats() {
         if (word != gts8_usb_stats[57]) LOG("storage: BOT drivers %u, UAS drivers %u, USB hubs %u, IOMedia %u", bot, uas, hubs, media);
         gts8_usb_stats[57] = word;
     }
+    {
+        const uint64_t now = msNow();
+        slotMap(now);
+        storageStats(now);
+    }
     OSSafeReleaseNULL(devices); OSSafeReleaseNULL(match);
 }
 // ---- Coherence shim (gts8-usb-shim, default 1) ----
@@ -2142,29 +2409,33 @@ void shimPass() {
 // in U3 runs no transfers. gts8-usb-u0 (default 1): a connected, enabled port seen in U3 is resumed as xHCI 4.15.2.3 has software do
 // it for USB 2: PLS = Resume (15) with LWS, 20 ms, then PLS = U0 with LWS; at most once a second per port, each logged; only before
 // the first device is enumerated.
-// Transfer completions per (slot, endpoint): success, short packet, other (with the last other code), for isochronous audio.
-struct EpCounts {uint8_t slot, ep, lastCode, used; uint32_t ok, shortPkt, other;};
-EpCounts gEp[32];
-void epCount(unsigned slot, unsigned ep, unsigned code) {
-    EpCounts *e = nullptr;
-    for (EpCounts &c : gEp) {if (c.used && c.slot == slot && c.ep == ep) {e = &c; break;} if (!c.used && !e) e = &c;}
-    if (!e) return;
-    if (!e->used) {e->used = 1; e->slot = uint8_t(slot); e->ep = uint8_t(ep);}
-    if (code == 1) ++e->ok; else if (code == 13) ++e->shortPkt; else {++e->other; e->lastCode = uint8_t(code);}
-}
-void epSummary() {
-    char line[256] = {};
-    unsigned used = 0;
+// The per-endpoint counts, sorted by slot and DCI: every 10 s when they changed, else every 60 s (so that a late log still has them).
+void epSummary(uint64_t now) {
+    static uint32_t lastHash;
+    static uint64_t lastPrint;
+    EpCounts sorted[sizeof gEp / sizeof gEp[0]];
+    unsigned n = 0;
+    uint32_t hash = 0;
     for (const EpCounts &c : gEp) {
         if (!c.used) continue;
+        unsigned at = n++;
+        while (at && (sorted[at - 1].slot > c.slot || (sorted[at - 1].slot == c.slot && sorted[at - 1].ep > c.ep))) {sorted[at] = sorted[at - 1]; --at;}
+        sorted[at] = c;
+        hash = hash * 31 + (c.slot << 24 | c.ep << 16 | c.lastCode) + c.ok * 7 + c.shortPkt * 13 + c.other * 17;
+    }
+    if (hash == lastHash && now - lastPrint < 60000) return;
+    lastHash = hash; lastPrint = now;
+    char line[256] = {};
+    unsigned used = 0;
+    for (unsigned i = 0; i < n; ++i) {
+        const EpCounts &c = sorted[i];
         used += snprintf(line + used, used < sizeof line ? sizeof line - used : 0, " %u/%u:%u/%u/%u(%u)", c.slot, c.ep, c.ok, c.shortPkt, c.other,
                          c.lastCode);
         if (used >= sizeof line - 24) {LOG("endpoints:%s", line); used = 0; line[0] = 0;}
     }
-    if (used) LOG("endpoints (slot/ep: ok/short/other(last code)):%s", line);
+    if (used) LOG("endpoints (slot/dci: ok/short/other(last code)):%s", line);
 }
 constexpr uint32_t kPortRO = 1u << 0 | 1u << 3 | 0xfu << 10 | 1u << 30, kPortRWS = 0xfu << 5 | 1u << 9 | 3u << 14 | 7u << 25;
-uint64_t msNow() {uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns / 1000000;}
 void portWrite(vm_offset_t reg, uint32_t pls) {
     const uint32_t v = rd(reg, 0);
     const uint32_t keep = ((v & kPortRO) | (v & kPortRWS) | (1u << 16)) & ~(0xfu << 5);
@@ -2174,7 +2445,8 @@ void portThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "gts8-usb-port");
     unsigned u0 = 1;
     PE_parse_boot_argn("gts8-usb-u0", &u0, sizeof u0);
-    LOG("port: watch every 1 ms, U3 resume %s (gts8-usb-u0)", u0 ? "on" : "off");
+    LOG("port: watch every 1 ms, U3 resume %s (gts8-usb-u0), xHCI log bits %u (gts8-usb-v: 1 events of interrupters 1-2, 2 interrupter 0 "
+        "in full, 4 successful transfers)", u0 ? "on" : "off", gVerbose);
     uint32_t last[2] = {0xffffffffu, 0xffffffffu};
     uint64_t lastResume[2] = {};
     unsigned lines = 0;
@@ -2233,49 +2505,12 @@ void portThread(void *, wait_result_t) {
                 const uint64_t erdp = rd(xhciRegs, rts + 0x38) | uint64_t(rd(xhciRegs, rts + 0x3c)) << 32;
                 dumpEvents(rd(xhciRegs, rts + 0x30) | uint64_t(rd(xhciRegs, rts + 0x34)) << 32, erdp);
             }
-            // Interrupter 1 (Apple's transfer completions): the events consumed since the last look, at most 600 lines: slot, endpoint,
-            // code, residual length. A hub's status-change endpoint completing (a short IN on its interrupt endpoint) shows a port change.
-            if (rts && rts + 0x60 <= 0x8000) {
-                static uint64_t last1;
-                static unsigned lines1;
-                const uint64_t deq = (rd(xhciRegs, rts + 0x58) | uint64_t(rd(xhciRegs, rts + 0x5c)) << 32) & ~0xfull;
-                if (deq && deq != last1) {
-                    uint64_t from = last1 && last1 < deq && deq - last1 <= 64 * 16 ? last1 : (deq >= 16 * 4 ? deq - 16 * 4 : deq);
-                    if ((from & ~0x3fffull) != (deq & ~0x3fffull)) from = deq & ~0x3fffull;
-                    for (uint64_t at = from; at < deq; at += 16) {
-                        uint32_t t[4] = {};
-                        if (!readPhys(at, t, 16)) break;
-                        // Per-endpoint transfer completion counts (all events, also past the line cap): for isochronous audio,
-                        // success / short packet against errors (14 ring underrun, 15 ring overrun, 23 missed service, 4 transaction,
-                        // 6 stall, 26 stopped ...); logged every 10 s by epSummary().
-                        if (((t[3] >> 10) & 63u) == 32) epCount(t[3] >> 24, (t[3] >> 16) & 31u, t[2] >> 24);
-                        if (lines1 >= 1500) continue;
-                        ++lines1;
-                        LOG("xhci: i1 event @%llx: type %u code %u slot %u ep %u residual %u ptr %08x%08x", at, (t[3] >> 10) & 63u, t[2] >> 24,
-                            t[3] >> 24, (t[3] >> 16) & 31u, t[2] & 0xffffffu, t[1], t[0]);
-                        // An EP0 transfer event (DCI 1): the request it ended, from the nearest Setup TRB before the event's TRB (v98: the
-                        // hub's class requests, e.g. SET_FEATURE PORT_SUSPEND = 23 03 0002 <port>, and every device's requests).
-                        if (((t[3] >> 10) & 63u) == 32 && ((t[3] >> 16) & 31u) == 1) {
-                            const uint64_t trbAt = (t[0] | uint64_t(t[1]) << 32) & ~0xfull;
-                            for (unsigned back = 0; back <= 4 && trbAt >= 16 * back; ++back) {
-                                uint32_t q[4] = {};
-                                if (!readPhys(trbAt - 16 * back, q, 16)) break;
-                                if (((q[3] >> 10) & 63u) == 2) {
-                                    LOG("xhci: i1   slot %u request %02x %02x wValue %04x wIndex %04x wLength %u -> code %u", t[3] >> 24, q[0] & 0xff,
-                                        (q[0] >> 8) & 0xff, q[0] >> 16, q[1] & 0xffff, q[1] >> 16, t[2] >> 24);
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-                if (deq) last1 = deq;
-            }
+            if (rts && rts + 0x40 <= 0x8000) otherEvents(rts);
         }
         {
             static uint64_t lastSummary;
             const uint64_t now = msNow();
-            if (now - lastSummary >= 10000) {lastSummary = now; epSummary();}
+            if (now - lastSummary >= 10000) {lastSummary = now; epSummary(now);}
         }
         IOSleep(1);
     }
@@ -2443,6 +2678,7 @@ void usbThread(void *, wait_result_t) {
                 stage(11);
                 const bool started = publishHost();
                 stage(started ? 12 : -11);
+                PE_parse_boot_argn("gts8-usb-v", &gVerbose, sizeof gVerbose);
                 if (started) {
                     thread_t st = THREAD_NULL;
                     if (kernel_thread_start(statsThread, nullptr, &st) == KERN_SUCCESS) thread_deallocate(st);
