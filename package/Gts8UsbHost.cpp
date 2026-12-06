@@ -650,7 +650,16 @@ void vbusPoll() {
     gts8_usb_stats[17] = uint32_t(cc); gts8_usb_stats[18] = uint32_t(bc); gts8_usb_stats[19] = uint32_t(c0);
     gts8_usb_stats[20] = uint32_t(d0); gts8_usb_stats[21] = uint32_t(d2);
     static unsigned slow;
-    if (!(slow++ % 20)) {gts8_usb_stats[34] = uint32_t(regRead(kCharger, 0xb9)); gts8_usb_stats[35] = uint32_t(regRead(kCharger, 0xbd));}
+    if (!(slow++ % 20)) {
+        gts8_usb_stats[34] = uint32_t(regRead(kCharger, 0xb9)); gts8_usb_stats[35] = uint32_t(regRead(kCharger, 0xbd));
+        // v106: after the start (a PC on the cable) no port: line came for 200 s although the PC was swapped for the hub: the MUIC
+        // registers and the interrupts never changed. Every 10 s, changed or not, the port as the MUIC reports it next to what the
+        // charger measures itself: DETAILS_00 CHGIN_DTLS (bits 6:5, 3 = a valid input) and the fuel gauge's VBYP (with the boost off,
+        // the input side), so a stuck MUIC state shows against the real VBUS.
+        const int d1 = regRead(kCharger, 0xb4);
+        LOG("port 10s: CC_STATUS0 %02x BC %02x | CHG DETAILS_00 %02x (CHGIN_DTLS %d) DETAILS_01 %02x CNFG_00 %02x | VBYP %d mV | boost %u",
+            cc & 0xff, bc & 0xff, d0 & 0xff, d0 >= 0 ? (d0 >> 5) & 3 : -1, d1 & 0xff, c0 & 0xff, readVbypMv(), gVbusOn);
+    }
     // Every 30 s with nothing attached and the boost off: the CC configuration read back, and put back if the firmware dropped it.
     // (v83: with the boost on, CC_STATUS0 reads 0 and the firmware had cleared CCSnkSrc itself; rewriting it then is wrong.)
     if (!(slow % 60) && cc >= 0 && !(cc & 7) && !gVbusOn) {
