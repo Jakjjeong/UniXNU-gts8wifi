@@ -899,6 +899,11 @@ OSDefineMetaClassAndStructors(Gts8UsbXhci, AppleUSBXHCI)
 
 namespace {
 Gts8UsbXhci *gHost;
+void idle_set(IOService *svc) {
+    unsigned idle = 1;
+    PE_parse_boot_argn("gts8-usb-idle", &idle, sizeof idle);
+    if (idle) svc->setProperty("UsbIdlePolicy", 3600000ull, 32);
+}
 bool publishHost() {
     Gts8UsbNub *nub = OSTypeAlloc(Gts8UsbNub);
     IODeviceMemory *range = IODeviceMemory::withRange(kCore, 0x8000);   // DWC3_XHCI_REGS_END: the host registers below the global ones
@@ -912,7 +917,13 @@ bool publishHost() {
         if (nub->attach(IOService::getPlatform())) {
             nub->registerService();
             Gts8UsbXhci *host = OSTypeAlloc(Gts8UsbXhci);
-            if (host && host->init() && host->attach(nub)) {
+            if (host) {
+                // The base idle policy the family may read from its controller or provider (see the device loop in hostStats).
+                unsigned idle = 1;
+                PE_parse_boot_argn("gts8-usb-idle", &idle, sizeof idle);
+                if (idle) nub->setProperty("UsbIdlePolicy", 3600000ull, 32);
+            }
+            if (host && host->init() && (idle_set(host), true) && host->attach(nub)) {
                 done = host->start(nub);
                 if (!done) host->detach(nub);
                 else gHost = host;
@@ -1171,7 +1182,17 @@ void hostStats() {
                 if (index < 16 && lastState[c][index] != state + 1) {
                     lastState[c][index] = state + 1;
                     OSNumber *loc = OSDynamicCast(OSNumber, svc->getProperty("locationID"));
-                    LOG("pm: %s %s location %08x power state %u", cls, svc->getName(), loc ? loc->unsigned32BitValue() : 0, state);
+                    // The object's own table: the highest state it reports for a fully powered domain (maxCapabilityForDomainState with every
+                    // flag), and its power parent's state (v102: is 2 already this object's top state, or a cap?).
+                    const unsigned top = unsigned(svc->maxCapabilityForDomainState(~IOPMPowerFlags(0)));
+                    unsigned parentState = 0xff;
+                    OSIterator *pp = svc->getParentIterator(gIOPowerPlane);
+                    if (IORegistryEntry *conn = pp ? OSDynamicCast(IORegistryEntry, pp->getNextObject()) : nullptr) {
+                        if (IOService *parent = OSDynamicCast(IOService, conn->getParentEntry(gIOPowerPlane))) parentState = unsigned(parent->getPowerState());
+                    }
+                    OSSafeReleaseNULL(pp);
+                    LOG("pm: %s %s location %08x power state %u (top %u, power parent %u)", cls, svc->getName(), loc ? loc->unsigned32BitValue() : 0, state,
+                        top, parentState);
                 }
                 // Connected: a device object exists, or the port reports a connection (UsbPortStatus / kUSBHostPortPropertyConnected
                 // are not published, so a port is taken as connected when a device below it exists: its first child).
@@ -1180,6 +1201,16 @@ void hostStats() {
                     OSIterator *kids = svc->getChildIterator(gIOServicePlane);
                     connected = kids && kids->getNextObject();
                     OSSafeReleaseNULL(kids);
+                }
+                // v102: Apple stops the new device's EP0 0.3 ms after Address Device and sends PORT_SUSPEND to its hub port before
+                // the first GET_DESCRIPTOR, as if its idle policy were 0 ms ("base idle policy %d ms", "consensus idle policy timeout").
+                // UsbIdlePolicy (ms; Apple merges 1000 into billboard devices) set to one hour on every port and device object
+                // (gts8-usb-idle=0 leaves it).
+                static unsigned idle = 2;
+                if (idle == 2) {idle = 1; PE_parse_boot_argn("gts8-usb-idle", &idle, sizeof idle);}
+                if (idle && !svc->getProperty("UsbIdlePolicy")) {
+                    svc->setProperty("UsbIdlePolicy", 3600000ull, 32);
+                    LOG("pm: %s %s: UsbIdlePolicy set to 3600000 ms", cls, svc->getName());
                 }
                 if (portpm && connected && state < 3) {
                     // v101: makeUsable (the PM device desire) left the hub device at 2 and its ports at 1 for 30 s. Also the driver desire
