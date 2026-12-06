@@ -33,6 +33,7 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
+#include <IOKit/IOPowerConnection.h>
 #include <libkern/c++/OSMetaClass.h>
 #include <libkern/c++/OSCollectionIterator.h>
 #include <libkern/c++/OSBoolean.h>
@@ -1168,6 +1169,53 @@ void hostStats() {
         if (rootState != lastRoot) {LOG("pm: root domain power state %u", rootState); lastRoot = rootState;}
         static unsigned portpm = 2;
         if (portpm == 2) {portpm = 1; PE_parse_boot_argn("gts8-usb-portpm", &portpm, sizeof portpm);}
+        // v104: every USB object's power parent is IOPMrootDomain. IOService::joinPMtree hands a driver to the platform expert, whose
+        // generic PMRegisterDevice (IOPlatformExpert.cpp) puts it under the root domain; Apple's ARM platform expert follows the
+        // provider instead. With gts8-usb-pmtree=1 (default) each USB port, USB device and hub driver hanging off the root domain is
+        // moved under its nearest service-plane ancestor that is itself in the power tree (port -> controller, device -> its port,
+        // hub driver -> its device, hub port -> the hub driver): addPowerChild there first, then removePowerChild from the root
+        // domain only if that worked. Once per object, each logged.
+        static unsigned pmtree = 2;
+        if (pmtree == 2) {pmtree = 1; PE_parse_boot_argn("gts8-usb-pmtree", &pmtree, sizeof pmtree);}
+        if (pmtree && root) {
+            static const char *const kTreeClasses[4] = {"AppleUSBHostPort", "IOUSBHostDevice", "AppleUSBHub", "AppleUSBHostPort"};
+            for (const char *cls : kTreeClasses) {
+                OSDictionary *m = IOService::serviceMatching(cls);
+                OSIterator *it = m ? IOService::getMatchingServices(m) : nullptr;
+                while (OSObject *o = it ? it->getNextObject() : nullptr) {
+                    IOService *svc = OSDynamicCast(IOService, o);
+                    if (!svc) continue;
+                    // Its power-plane connection to the root domain, if that is its parent.
+                    IOPowerConnection *toRoot = nullptr;
+                    OSIterator *pp = svc->getParentIterator(gIOPowerPlane);
+                    while (OSObject *c = pp ? pp->getNextObject() : nullptr) {
+                        IOPowerConnection *conn = OSDynamicCast(IOPowerConnection, c);
+                        if (conn && conn->getParentEntry(gIOPowerPlane) == root) toRoot = conn;
+                    }
+                    if (toRoot) toRoot->retain();
+                    OSSafeReleaseNULL(pp);
+                    if (!toRoot) continue;
+                    // The nearest ancestor that is in the power tree (has a power-plane parent of its own, or is the controller).
+                    IOService *parent = nullptr;
+                    for (IOService *up = svc->getProvider(); up && !parent; up = up->getProvider()) {
+                        if (up == root) break;
+                        OSIterator *upp = up->getParentIterator(gIOPowerPlane);
+                        const bool inTree = upp && upp->getNextObject();
+                        OSSafeReleaseNULL(upp);
+                        if (inTree || up == gHost) parent = up;
+                    }
+                    if (parent) {
+                        const IOReturn added = parent->addPowerChild(svc);
+                        IOReturn removed = kIOReturnNotAttached;
+                        if (added == kIOReturnSuccess) removed = root->removePowerChild(toRoot);
+                        LOG("pm: %s %s moved from IOPMrootDomain to %s %s: addPowerChild %x, removePowerChild %x", cls, svc->getName(),
+                            parent->getMetaClass()->getClassName(), parent->getName(), added, removed);
+                    }
+                    toRoot->release();
+                }
+                OSSafeReleaseNULL(it); OSSafeReleaseNULL(m);
+            }
+        }
         static const char *const kPmClasses[2] = {"AppleUSBHostPort", "IOUSBHostDevice"};
         for (const char *cls : kPmClasses) {
             OSDictionary *m = IOService::serviceMatching(cls);
