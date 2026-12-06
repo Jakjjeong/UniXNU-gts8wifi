@@ -1,7 +1,7 @@
 diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
 --- a/osfmk/arm64/cpu.c
 +++ b/osfmk/arm64/cpu.c
-@@ -127,6 +127,68 @@
+@@ -127,6 +127,69 @@
  
  #endif /* DEVELOPMENT || DEBUG */
  
@@ -27,7 +27,8 @@ diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
 +} __attribute__((aligned(128)));
 +static struct gts8_idle_core gts8_idle[MAX_CPUS];
 +
-+/* The GIC CPU interface's Group 1 and this core's virtual timer are on, so a WFI here ends. */
++/* The GIC CPU interface's Group 1 and this core's virtual timer are on (and the caller checked that the CPU driver
++ * installed its interrupt handler here), so a WFI here ends. */
 +static bool
 +gts8_idle_can_wait(void)
 +{
@@ -70,7 +71,7 @@ diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
  #define CPUPM_IDLE_WFE 0x5310300
  #define CPUPM_IDLE_TIMER_WFE 0x5310304
  
-@@ -484,11 +546,18 @@
+@@ -484,11 +547,18 @@
  	processor_t     processor = current_processor();
  	uint64_t        new_idle_timeout_ticks = 0x0ULL, lastPop;
  	bool idle_disallowed = false;
@@ -81,7 +82,7 @@ diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
  		idle_disallowed = true;
  	} else if (__improbable(cpu_data_ptr->cpu_signal & SIGPdisabled)) {
 -		idle_disallowed = true;
-+		if (gts8_idle_poll_us != 0 && wfi && gts8_idle_can_wait()) {
++		if (gts8_idle_poll_us != 0 && wfi && cpu_data_ptr->interrupt_handler != NULL && gts8_idle_can_wait()) {
 +			gts8_poll = true;
 +		} else {
 +			idle_disallowed = true;
@@ -90,7 +91,7 @@ diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
  	}
  
  	if (__improbable(idle_disallowed)) {
-@@ -585,10 +654,29 @@
+@@ -585,10 +655,29 @@
  	cpc_cpu_transition(CPC_CPU_IDLE, cpu_data_ptr);
  #endif /* CONFIG_CPU_COUNTERS */
  
@@ -121,7 +122,7 @@ diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
  
  #if HAS_MTE
  		/* Preserve MTE tag generator state across S2R and hibernation */
-@@ -614,6 +702,9 @@
+@@ -614,6 +703,9 @@
  		__builtin_arm_wfi();
  #endif
  
