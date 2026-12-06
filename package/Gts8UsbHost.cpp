@@ -33,7 +33,7 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
-#include <IOKit/IOPowerConnection.h>
+#include <IOKit/pwr_mgt/IOPowerConnection.h>
 #include <libkern/c++/OSMetaClass.h>
 #include <libkern/c++/OSCollectionIterator.h>
 #include <libkern/c++/OSBoolean.h>
