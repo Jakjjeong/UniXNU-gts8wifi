@@ -1352,6 +1352,10 @@ void battTick() {
 // registered, enabled source's handler, and each checks its own interrupter. The line is unmasked only while no source that was enabled
 // is disabled (a level source that Apple disables until its work loop runs must not leave the line asserted and unmasked).
 constexpr int kSources = 4;
+// gts8-usb-isotimer: the GIC distributor (0x17100000, its first page) and a software-pended SPI 133 waiting for primary().
+vm_offset_t gGicd;
+volatile uint32_t gSwPend;
+constexpr uint32_t kGicdWord = 4 * (kIrq / 32), kGicdBit = 1u << (kIrq % 32);
 class Gts8UsbNub : public IOService {
     OSDeclareDefaultStructors(Gts8UsbNub)
     IOInterruptAction action[kSources] = {};
@@ -1361,6 +1365,9 @@ class Gts8UsbNub : public IOService {
     static Gts8UsbNub *volatile active;
     static void primary(void *) {
         gts8_usb_stats[8] = gts8_usb_stats[8] + 1;
+        // A pending state the isochronous timer set (GICD_ISPENDR) is cleared first (GICD_ICPENDR), so it can never keep the line
+        // pending; the level input pends it again by itself while interrupter 0 still asserts it.
+        if (gSwPend && gGicd) {*reinterpret_cast<volatile uint32_t *>(gGicd + 0x280 + kGicdWord) = kGicdBit; barrier(); gSwPend = 0;}
         Gts8UsbNub *self = active;
         if (!self) return;
         for (int i = 0; i < kSources; ++i)
@@ -2691,10 +2698,13 @@ void portWrite(vm_offset_t reg, uint32_t pls) {
 uint64_t gWaitSince[4], gConsumeMaxUs[4];
 uint32_t gWaitErdp[4];
 // v123: the watch thread at 250 us really ran every 420 us (max 3.8 ms) and Apple took up to 3.7 ms from IMAN.IP to ERDP: still
-// 430-650 underruns per 10 s. gts8-usb-isotimer=<us> (default 125, 0 off): while the stream runs, a timer call (interrupt
-// context, re-armed on its own core) looks at interrupters 1 and 2 every that many us and runs Apple's handler for a pending
-// one, as the missing interrupt line would: Apple's filter then wakes its work loop from interrupt context, with no thread of
-// ours in the way. The watch thread falls back to usbwatch then (gts8-usb-isowatch default 0).
+// 430-650 underruns per 10 s. v124 ran Apple's interrupter handler straight from a 125 us timer call and the board reset at
+// 118 s without a panic, as audio started: no Apple code runs in the timer any more.
+// gts8-usb-isotimer=<us> (default 0 = off; 50-1000): while the stream runs, a timer call looks at interrupters 1 and 2 every
+// that many us and, when one has IMAN.IP set, sets SPI 133 pending in the GIC distributor (GICD_ISPENDR) once. The real
+// interrupt path then runs (ArmCpu's dispatch on the boot core, Gts8UsbNub::primary(), every enabled source's handler, as for
+// interrupter 0), and primary() clears the software pending state first (GICD_ICPENDR). The timer only reads two registers
+// and writes one; its next deadline is always taken after its own work.
 struct timer_call *gIsoTimer;
 volatile bool gIsoTimerOn;
 uint64_t gIsoTimerAbs;
@@ -2703,19 +2713,27 @@ void isoTimerFire(void *, void *) {
     if (!gIsoTimerOn) return;
     ++gIsoTimerRuns;
     const uint32_t rts = rd(xhciRegs, 0x18) & ~0x1fu;
-    for (unsigned i = 1; i < 3 && rts && rts + 0x20 + 32 * i + 0x20 <= 0x8000; ++i)
-        if ((rd(xhciRegs, rts + 0x20 + 32 * i) & 1u) && Gts8UsbNub::kick(int(i))) ++gIsoTimerKicks;
-    timer_call_enter(gIsoTimer, mach_absolute_time() + gIsoTimerAbs, TIMEOUT_URGENCY_SYS_CRITICAL | TIMEOUT_URGENCY_FIRST_AVAIL);
+    bool pending = false;
+    for (unsigned i = 1; i < 3 && rts && rts + 0x20 + 32 * i + 0x20 <= 0x8000; ++i) pending = pending || (rd(xhciRegs, rts + 0x20 + 32 * i) & 1u);
+    if (pending && !gSwPend && gGicd) {
+        gSwPend = 1;
+        *reinterpret_cast<volatile uint32_t *>(gGicd + 0x200 + kGicdWord) = kGicdBit;
+        barrier();
+        ++gIsoTimerKicks;
+    }
+    if (gIsoTimerOn) timer_call_enter(gIsoTimer, mach_absolute_time() + gIsoTimerAbs, TIMEOUT_URGENCY_SYS_CRITICAL | TIMEOUT_URGENCY_FIRST_AVAIL);
 }
 unsigned isoFast(unsigned watchMs) {
     static unsigned isoWatch = 0xffffffffu, isoIdle = 0xffffffffu, isoTimer = 0xffffffffu;
     if (isoWatch == 0xffffffffu) {
-        isoWatch = 0; isoIdle = 250; isoTimer = 125;
+        isoWatch = 0; isoIdle = 250; isoTimer = 0;
         PE_parse_boot_argn("gts8-usb-isowatch", &isoWatch, sizeof isoWatch);
         PE_parse_boot_argn("gts8-usb-isoidle", &isoIdle, sizeof isoIdle);
         PE_parse_boot_argn("gts8-usb-isotimer", &isoTimer, sizeof isoTimer);
         if (isoWatch && isoWatch < 50) isoWatch = 50;
         if (isoTimer && isoTimer < 50) isoTimer = 50;
+        if (isoTimer > 1000) isoTimer = 1000;
+        if (isoTimer && !(gGicd = ml_io_map(0x17100000, 0x1000))) isoTimer = 0;
         if (isoTimer) {
             nanoseconds_to_absolutetime(uint64_t(isoTimer) * 1000, &gIsoTimerAbs);
             gIsoTimer = timer_call_alloc(isoTimerFire, nullptr);
