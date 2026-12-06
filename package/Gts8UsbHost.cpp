@@ -1470,6 +1470,27 @@ void shimPass() {
 // in U3 runs no transfers. gts8-usb-u0 (default 1): a connected, enabled port seen in U3 is resumed as xHCI 4.15.2.3 has software do
 // it for USB 2: PLS = Resume (15) with LWS, 20 ms, then PLS = U0 with LWS; at most once a second per port, each logged; only before
 // the first device is enumerated.
+// Transfer completions per (slot, endpoint): success, short packet, other (with the last other code), for isochronous audio.
+struct EpCounts {uint8_t slot, ep, lastCode, used; uint32_t ok, shortPkt, other;};
+EpCounts gEp[32];
+void epCount(unsigned slot, unsigned ep, unsigned code) {
+    EpCounts *e = nullptr;
+    for (EpCounts &c : gEp) {if (c.used && c.slot == slot && c.ep == ep) {e = &c; break;} if (!c.used && !e) e = &c;}
+    if (!e) return;
+    if (!e->used) {e->used = 1; e->slot = uint8_t(slot); e->ep = uint8_t(ep);}
+    if (code == 1) ++e->ok; else if (code == 13) ++e->shortPkt; else {++e->other; e->lastCode = uint8_t(code);}
+}
+void epSummary() {
+    char line[256] = {};
+    unsigned used = 0;
+    for (const EpCounts &c : gEp) {
+        if (!c.used) continue;
+        used += snprintf(line + used, used < sizeof line ? sizeof line - used : 0, " %u/%u:%u/%u/%u(%u)", c.slot, c.ep, c.ok, c.shortPkt, c.other,
+                         c.lastCode);
+        if (used >= sizeof line - 24) {LOG("endpoints:%s", line); used = 0; line[0] = 0;}
+    }
+    if (used) LOG("endpoints (slot/ep: ok/short/other(last code)):%s", line);
+}
 constexpr uint32_t kPortRO = 1u << 0 | 1u << 3 | 0xfu << 10 | 1u << 30, kPortRWS = 0xfu << 5 | 1u << 9 | 3u << 14 | 7u << 25;
 uint64_t msNow() {uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns / 1000000;}
 void portWrite(vm_offset_t reg, uint32_t pls) {
@@ -1546,12 +1567,17 @@ void portThread(void *, wait_result_t) {
                 static uint64_t last1;
                 static unsigned lines1;
                 const uint64_t deq = (rd(xhciRegs, rts + 0x58) | uint64_t(rd(xhciRegs, rts + 0x5c)) << 32) & ~0xfull;
-                if (deq && deq != last1 && lines1 < 1500) {
-                    uint64_t from = last1 && last1 < deq && deq - last1 <= 16 * 16 ? last1 : (deq >= 16 * 4 ? deq - 16 * 4 : deq);
+                if (deq && deq != last1) {
+                    uint64_t from = last1 && last1 < deq && deq - last1 <= 64 * 16 ? last1 : (deq >= 16 * 4 ? deq - 16 * 4 : deq);
                     if ((from & ~0x3fffull) != (deq & ~0x3fffull)) from = deq & ~0x3fffull;
-                    for (uint64_t at = from; at < deq && lines1 < 1500; at += 16) {
+                    for (uint64_t at = from; at < deq; at += 16) {
                         uint32_t t[4] = {};
                         if (!readPhys(at, t, 16)) break;
+                        // Per-endpoint transfer completion counts (all events, also past the line cap): for isochronous audio,
+                        // success / short packet against errors (14 ring underrun, 15 ring overrun, 23 missed service, 4 transaction,
+                        // 6 stall, 26 stopped ...); logged every 10 s by epSummary().
+                        if (((t[3] >> 10) & 63u) == 32) epCount(t[3] >> 24, (t[3] >> 16) & 31u, t[2] >> 24);
+                        if (lines1 >= 1500) continue;
                         ++lines1;
                         LOG("xhci: i1 event @%llx: type %u code %u slot %u ep %u residual %u ptr %08x%08x", at, (t[3] >> 10) & 63u, t[2] >> 24,
                             t[3] >> 24, (t[3] >> 16) & 31u, t[2] & 0xffffffu, t[1], t[0]);
@@ -1573,6 +1599,11 @@ void portThread(void *, wait_result_t) {
                 }
                 if (deq) last1 = deq;
             }
+        }
+        {
+            static uint64_t lastSummary;
+            const uint64_t now = msNow();
+            if (now - lastSummary >= 10000) {lastSummary = now; epSummary();}
         }
         IOSleep(1);
     }
