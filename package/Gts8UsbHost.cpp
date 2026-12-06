@@ -830,16 +830,20 @@ void vbusPoll() {
 // Switches (boot arguments, all optional):
 //  gts8-batt=0      no battery code at all (default 1: read, log every 10 s, publish to macOS, thermal guard).
 //  gts8-chg-guard=0 the thermal guard only logs (default 1: it may lower CHG_CC or stop charging; it never raises anything).
-//  gts8-chg=<n>     0 (default) the charger runs at its own settings; 1 faster 5 V charging (CHG_CC 2500 mA, CHGIN_ILIM up
+//  gts8-chg-normal=0 the charger keeps its own values in mode 0 (default 1: CHG_CC 1500 mA, CHGIN_ILIM <= 1800 mA at 5 V with
+//                   the guard on and a plausible battery temperature; v112 found 100 mA / 500 mA left in the charger).
+//  gts8-chg=<n>     0 (default) normal 5 V charging as above; 1 faster 5 V charging (CHG_CC 2500 mA, CHGIN_ILIM up
 //                   to what Rp / the 5 V PDO offers, <= 3 A); 2 as 1 plus the 9 V fixed PDO if offered (ILIM <= 1650 mA, 15 W).
 //                   Either only while the battery temperature is validated (below) and 15-38 C.
 // Thermal tiers (battery thermistor, 0.1 C; charger thermistor chg_thm as a second limit), escalation at once, recovery with
-// hysteresis: taper >= 40 C (CHG_CC <= 1000 mA, 5 V; back < 38), hot >= 45 C or chg_thm >= 75 C (CHG_CC <= 500 mA; back < 43 /
-// chg < 70), stop >= 50 C, < 0 C or chg_thm >= 85 C (CNFG_00 CHG off, buck on; back < 47 and >= 2 C, chg < 80). Samsung's own
-// wire limits (vendor DT) are 42 C warm, 50 C overheat. An unreadable or implausible temperature never relaxes a tier and
+// hysteresis: taper >= 40 C (CHG_CC <= 1000 mA, 5 V; back < 38), hot >= 45 C (CHG_CC <= 500 mA; back < 43), stop >= 50 C,
+// < 0 C or chg_thm >= 90 C (CNFG_00 CHG off, buck on; back < 47 and >= 2 C, chg < 85). Charger thermistor: Samsung's own
+// chg_high_temp 80 C / recovery 77 C (CHG_CC <= 1900, CHGIN_ILIM <= 1000 mA, 5 V). v112 read chg_thm 57-63 C with the battery at
+// 30 C and ap_therm shown next to it: the SoC idles hot on this port. Samsung's wire limits (vendor DT) are 42 C warm, 50 C overheat. An unreadable or implausible temperature never relaxes a tier and
 // always ends faster charging (the charger's own settings come back).
 constexpr int kNoTemp = -10000;
 constexpr int kFgResistor = 5;             // vendor DT fuelgauge,fg_resistor
+constexpr int kNormalCcMa = 1500, kNormalIlimMa = 1800, kChgHighCcMa = 1900, kChgHighIlimMa = 1000;
 constexpr int kFastCcMa = 2500, kTaperCcMa = 1000, kHotCcMa = 500, kPd9IlimMa = 1650, kPdPreIlimMa = 500;
 enum : unsigned {kTierNormal, kTierTaper, kTierHot, kTierStop};
 const char *const kTierName[] = {"normal", "taper", "hot", "STOP"};
@@ -855,7 +859,7 @@ struct BattSnap {
 BattSnap gBatt;                 // written by battTick under gBattLock, read by battThread
 IOLock *gBattLock;
 volatile bool gStaticDone;      // the late static initialisers ran (Gts8Battery's metaclass exists)
-unsigned gBattOn = 1, gChgMode, gGuardOn = 1;
+unsigned gBattOn = 1, gChgMode, gGuardOn = 1, gNormalOn = 1;
 
 // ---- PMK8350 ADC7 over SPMI ----
 constexpr uint64_t kSpmiCnfgPa = 0x0c42d000, kSpmiChnlsPa = 0x0c500000;
@@ -929,6 +933,9 @@ const int kThmBlkt[23] = {0x1199e, 0x14bc4, 0x18670, 0x1cc92, 0x21c1a, 0x27a5a, 
                           0x725a8, 0x81740, 0x90f6e, 0xa08bd, 0xaf9a8, 0xbdba5, 0xcaac2, 0xd610c, 0xdfd29, 0xe80ae, 0xeea9e};
 const int kThmChg[23] = {0xec4b, 0x12160, 0x15cd5, 0x1a7a3, 0x1e588, 0x232a5, 0x2a304, 0x32468, 0x3ba57, 0x464f1, 0x521eb, 0x5f470,
                          0x6d8cf, 0x7cb4a, 0x8c52c, 0x9c407, 0xabaa9, 0xba12c, 0xc7a4c, 0xd3429, 0xdd74d, 0xe6239, 0xed23a};
+// sec_thermistor@0 (ap_therm, ADC7 0x144, PM8350 THM1): only shown, as a second look at the board's heat next to chg_thm.
+const int kThmAp[23] = {0xbd91, 0xf5b3, 0x13a97, 0x17951, 0x1c44a, 0x21fc8, 0x28764, 0x303df, 0x39129, 0x4349f, 0x4e6d4, 0x5b5f8,
+                        0x692aa, 0x77ec8, 0x87187, 0x96d66, 0xa68ad, 0xb541e, 0xc302e, 0xcf03e, 0xd9dc2, 0xe316d, 0xeaa50};
 int adcUv(int code) {return code < 0 ? -1 : int(int64_t(code) * 1875000 / 0x70e4);}
 // 0.1 C from uV through a table, or kNoTemp outside it (open or shorted thermistor, or beyond 90 / -20 C).
 int thmTemp(const int (&table)[23], int uv) {
@@ -1035,7 +1042,7 @@ int pdWaitInput(int lo, int hi, bool &ok) {
 
 // ---- Charge control: everything written is read back first; the charger's own values are kept to be put back ----
 int gSavedCc = -1, gSavedIlim = -1;   // CHG_CC / CHGIN_ILIM codes before our first write (-1: ours are not in place)
-bool gChgStopped, gFast, gTempPlausible, gTempJudged, gValidatedNow;
+bool gChgStopped, gFast, gNormal, gChgHigh, gTempPlausible, gTempJudged, gValidatedNow;
 unsigned gTier = kTierNormal, gTempGood, gCapsTries, gPdOurs, gTicks;
 bool gPdFail, gInputPrev, gWdtKick;
 unsigned gOffTicks;
@@ -1078,11 +1085,11 @@ void chgStop(bool stop, const char *why) {
 // The cold stop (below 0 C) only with a temperature judged plausible at boot: a wrong scale must not stop charging that way.
 unsigned tierFor(unsigned cur, int bat, int chg, bool cold) {
     const int c = chg == kNoTemp ? -1000 : chg;
-    const unsigned raw = (bat >= 500 || c >= 850 || (cold && bat < 0)) ? kTierStop : (bat >= 450 || c >= 750) ? kTierHot : bat >= 400 ? kTierTaper : kTierNormal;
+    const unsigned raw = (bat >= 500 || c >= 900 || (cold && bat < 0)) ? kTierStop : bat >= 450 ? kTierHot : bat >= 400 ? kTierTaper : kTierNormal;
     if (raw >= cur) return raw;
     unsigned t = cur;
     while (t > raw) {
-        const bool back = t == kTierStop ? (bat < 470 && (bat >= 20 || !cold) && c < 800) : t == kTierHot ? (bat < 430 && c < 700) : bat < 380;
+        const bool back = t == kTierStop ? (bat < 470 && (bat >= 20 || !cold) && c < 850) : t == kTierHot ? bat < 430 : bat < 380;
         if (!back) break;
         --t;
     }
@@ -1091,7 +1098,7 @@ unsigned tierFor(unsigned cur, int bat, int chg, bool cold) {
 // Every 2 s on the I2C thread.
 void battTick() {
     BattSnap n = {};
-    char b1[12], b2[12], b3[12], b4[12];
+    char b1[12], b2[12], b3[12], b4[12], b5[12];
     ++gTicks;
     // Fuel gauge.
     int soc = 0, vcell = 0, avgV = 0, cur = 0, avg = 0, rep = 0, full = 0, nom = 0, design = 0, cyc = 0, tte = 0, ttf = 0, temp = 0, cfg = 0;
@@ -1157,7 +1164,7 @@ void battTick() {
         gCapsTries = 0; gCaps.n = 0; gPdOurs = 0; gPdFail = false; gDtlsPrev = 0xff;
         if (!n.input) {
             if (gFast) BLOG("chg: fast: off (input gone)");
-            gFast = false;
+            gFast = false; gNormal = false;
             chgRestore("input gone");
             if (gChgStopped) chgStop(false, "input gone");
         }
@@ -1179,10 +1186,26 @@ void battTick() {
     if (gTier != before)
         BLOG("chg: thermal: bat %s C chg %s C: %s -> %s%s", t10(b1, bat), t10(b2, n.chgX10), kTierName[before], kTierName[gTier],
             gGuardOn ? "" : " (gts8-chg-guard=0: logged only)");
+    // The charger thermistor (chg_thm): Samsung's own limit for this model (vendor DT battery,chg_high_temp 80.0 C,
+    // chg_high_temp_recovery 77.0 C, chg_charging_limit_current 1900 mA, chg_input_limit_current 1000 mA), on a valid reading.
+    if (valid && n.chgX10 != kNoTemp) {
+        const bool high = gChgHigh ? n.chgX10 >= 770 : n.chgX10 >= 800;
+        if (high != gChgHigh) BLOG("chg: thermal: charger thermistor %s C: %s%s", t10(b2, n.chgX10), high ? "HIGH (CHG_CC <= 1900, ILIM <= 1000 mA)" : "back under 77 C",
+                                   gGuardOn ? "" : " (gts8-chg-guard=0: logged only)");
+        gChgHigh = high;
+    }
     // Faster charging: only with the guard on, a validated temperature, the normal tier, 15-38 C to start (12-40 C to stay)
-    // and a readable charger thermistor below 60 C (65 C to stay).
-    bool fast = gChgMode >= 1 && gGuardOn && n.input && regsOk && validated && gTier == kTierNormal && n.chgX10 != kNoTemp;
-    fast = fast && (gFast ? (bat >= 120 && bat < 400 && n.chgX10 < 650) : (bat >= 150 && bat < 380 && n.chgX10 < 600));
+    // and a readable charger thermistor below 75 C (77 C to stay; Samsung limits at 80 C).
+    bool fast = gChgMode >= 1 && gGuardOn && n.input && regsOk && validated && gTier == kTierNormal && n.chgX10 != kNoTemp && !gChgHigh;
+    fast = fast && (gFast ? (bat >= 120 && bat < 400 && n.chgX10 < 770) : (bat >= 150 && bat < 380 && n.chgX10 < 750));
+    // Normal 5 V charging (gts8-chg-normal, default 1): v112 found the charger left at CHG_CC 100 mA / CHGIN_ILIM 500 mA (the
+    // bootloader's or recovery's values), which drains the tablet on a charger. With the guard on and a stable battery temperature
+    // judged plausible at boot: CHG_CC 1500 mA, CHGIN_ILIM what the source offers at 5 V up to 1800 mA; the guard's caps apply.
+    const bool normal = gNormalOn && gGuardOn && n.input && regsOk && valid && gTempPlausible;
+    if (normal != gNormal) {
+        BLOG("chg: normal 5 V: %s (bat %s C, chg %s C)", normal ? "ON" : "off, the charger's own values", t10(b1, bat), t10(b2, n.chgX10));
+        gNormal = normal;
+    }
     if (fast != gFast) {
         BLOG("chg: fast: %s (mode %u, bat %s C, chg %s C, tier %s, temp %s)", fast ? "ON" : "off", gChgMode, t10(b1, bat), t10(b2, n.chgX10),
             kTierName[gTier], validated ? "validated" : "not validated");
@@ -1194,13 +1217,16 @@ void battTick() {
         int wantCc = -1, wantIlim = -1;
         bool want9 = false;
         const unsigned tier = gGuardOn ? gTier : kTierNormal;
-        if (tier == kTierHot && origCc > kHotCcMa) wantCc = kHotCcMa;
-        if (tier == kTierTaper && origCc > kTaperCcMa) wantCc = kTaperCcMa;
         unsigned pos9 = 0;
-        // 5 V: what the source offers at 5 V (its 5 V PDO, else Rp 1.5 / 3.0 A), at most 3 A, and only if above the charger's own.
-        int src5 = gCaps.n ? pdoMa(gCaps.pdo[0]) : n.rp == 3 ? 3000 : n.rp == 2 ? 1500 : 0;
+        // 5 V: what the source offers at 5 V (its 5 V PDO, else Rp 1.5 / 3.0 A, else a BC1.2 DCP/CDP 1.5 A), at most 3 A.
+        const int bcNow = regRead(kUsbc, 0x08), chgTyp = bcNow >= 0 ? bcNow & 3 : 0;
+        int src5 = gCaps.n ? pdoMa(gCaps.pdo[0]) : n.rp == 3 ? 3000 : n.rp == 2 ? 1500 : (chgTyp == 2 || chgTyp == 3) ? 1500 : 0;
         if (src5 > 3000) src5 = 3000;
-        const int ilim5 = src5 > origIlim ? src5 : -1;
+        const int ilim5 = src5 > 0 ? src5 : -1;
+        if (gNormal && !gFast) {
+            wantCc = kNormalCcMa;
+            wantIlim = src5 > 0 ? (src5 < kNormalIlimMa ? src5 : kNormalIlimMa) : -1;
+        }
         if (gFast) {
             wantCc = kFastCcMa;
             pos9 = gChgMode >= 2 && !gPdFail ? pdFind9(gCaps) : 0;
@@ -1211,6 +1237,17 @@ void battTick() {
             }
             if (!want9) wantIlim = ilim5;
         }
+        // The guard's caps over whatever is wanted (or over the charger's own values when nothing is).
+        int capCc = 100000, capIlim = 100000;
+        if (tier == kTierHot) capCc = kHotCcMa;
+        if (tier == kTierTaper) capCc = kTaperCcMa;
+        if (gGuardOn && gChgHigh) {
+            if (capCc > kChgHighCcMa) capCc = kChgHighCcMa;
+            capIlim = kChgHighIlimMa;
+            want9 = false;
+        }
+        if ((wantCc >= 0 ? wantCc : origCc) > capCc) wantCc = capCc;
+        if ((wantIlim > 0 ? wantIlim : origIlim) > capIlim) wantIlim = capIlim;
         // 9 V up: input limit to 500 mA first, then the request, then VBYP must reach 8-10 V with CHGIN valid; else back to 5 V
         // for this attach. 9 V down: the 5 V PDO, VBYP back under 6.5 V.
         if (want9 && gPdOurs != pos9) {
@@ -1246,9 +1283,9 @@ void battTick() {
             if (readVbypMv() <= 6500) {gStuckHigh = false; BLOG("chg: pd: input back under 6.5 V");}
             else wantIlim = kPdPreIlimMa;
         }
-        if (wantCc >= 0) {if (gSavedCc < 0) gSavedCc = c2 & 0x3f; chgWriteCc(ccCodeOf(wantCc), gFast ? "fast" : kTierName[tier]);}
+        if (wantCc >= 0) {if (gSavedCc < 0) gSavedCc = c2 & 0x3f; chgWriteCc(ccCodeOf(wantCc), gFast ? "fast" : gNormal ? (tier == kTierNormal && !gChgHigh ? "normal 5 V" : "normal 5 V, guard cap") : "guard cap");}
         else if (gSavedCc >= 0 && chgWriteCc(gSavedCc, "the charger's own value")) gSavedCc = -1;
-        if (wantIlim > 0) {if (gSavedIlim < 0) gSavedIlim = c9 & 0x7f; chgWriteIlim(ilimCodeOf(wantIlim), gStuckHigh ? "input above 6.5 V" : gPdOurs ? "fast, 9 V" : "fast, 5 V");}
+        if (wantIlim > 0) {if (gSavedIlim < 0) gSavedIlim = c9 & 0x7f; chgWriteIlim(ilimCodeOf(wantIlim), gStuckHigh ? "input above 6.5 V" : gPdOurs ? "fast, 9 V" : gFast ? "fast, 5 V" : gNormal ? "normal 5 V" : "guard cap");}
         else if (gSavedIlim >= 0 && chgWriteIlim(gSavedIlim, "the charger's own value")) gSavedIlim = -1;
         const bool stop = tier == kTierStop;
         if (stop != gChgStopped || (stop && (c0 & 1))) chgStop(stop, stop ? "thermal stop" : "thermal recovery");
@@ -1261,7 +1298,7 @@ void battTick() {
         }
     } else if (!regsOk && (gSavedCc >= 0 || gSavedIlim >= 0 || gFast)) {
         BLOG("chg: charger registers unreadable: fast off, the charger's own values back");
-        gFast = false;
+        gFast = false; gNormal = false;
         chgRestore("read failure");
     }
     // The contract for the report.
@@ -1273,11 +1310,11 @@ void battTick() {
     n.charging = n.input && n.chgDtls <= 3 && !gChgStopped;
     if (!(gTicks % 5)) {
         BLOG("soc %d.%d%% %d mV (avg %d) I %d mA (avg %d) cap %d/%d mAh nom %d design %d (raw %x) cyc %d tte %d ttf %d min | "
-            "T bat %s blkt %s chg %s fg %s%s C ok %d validated %d | in %d %s CNFG_00 %02x CC %d ILIM %d mA | pd %d mV %d mA | tier %s fast %d mode %u guard %u",
+            "T bat %s blkt %s chg %s%s ap %s fg %s%s C ok %d validated %d | in %d %s CNFG_00 %02x CC %d ILIM %d mA | pd %d mV %d mA | tier %s normal %d fast %d mode %u guard %u",
             n.socX10 / 10, n.socX10 % 10, n.vcellMv, n.avgVcellMv, n.curMa, n.avgMa, n.repCapMah, n.fullCapMah, n.nomCapMah, n.designMah,
-            n.designRaw, n.cycles, n.tteMin, n.ttfMin, t10(b1, bat), t10(b2, n.blktX10), t10(b3, n.chgX10), t10(b4, n.fgTempX10),
-            n.fgTempHost ? "h" : "", int(valid), int(validated), int(n.input), n.chgDtls <= 15 ? dtlsName(n.chgDtls) : "?", c0 & 0xff, n.ccMa, n.ilimMa,
-            n.pdMv, n.pdMa, kTierName[gTier], int(gFast), gChgMode, gGuardOn);
+            n.designRaw, n.cycles, n.tteMin, n.ttfMin, t10(b1, bat), t10(b2, n.blktX10), t10(b3, n.chgX10), gChgHigh ? "!" : "", t10(b5, thmTemp(kThmAp, adcUv(adcConvert(0x144)))),
+            t10(b4, n.fgTempX10), n.fgTempHost ? "h" : "", int(valid), int(validated), int(n.input), n.chgDtls <= 15 ? dtlsName(n.chgDtls) : "?", c0 & 0xff, n.ccMa, n.ilimMa,
+            n.pdMv, n.pdMa, kTierName[gTier], int(gNormal), int(gFast), gChgMode, gGuardOn);
         if (!n.fgOk) BLOG("fuel gauge (I2C 0x36) not readable");
     }
     IOLockLock(gBattLock);
@@ -2381,10 +2418,11 @@ void usbThread(void *, wait_result_t) {
     PE_parse_boot_argn("gts8-batt", &gBattOn, sizeof gBattOn);
     PE_parse_boot_argn("gts8-chg", &gChgMode, sizeof gChgMode);
     PE_parse_boot_argn("gts8-chg-guard", &gGuardOn, sizeof gGuardOn);
+    PE_parse_boot_argn("gts8-chg-normal", &gNormalOn, sizeof gNormalOn);
     if (gChgMode > 2) gChgMode = 0;
     if (i2c == 1 && gBattOn && (gBattLock = IOLockAlloc())) {
         const bool adc = adcInit();
-        BLOG("start: gts8-chg=%u (0 charger defaults, 1 faster 5 V, 2 also 9 V PD), gts8-chg-guard=%u, thermistors %s", gChgMode, gGuardOn,
+        BLOG("start: gts8-chg=%u (0 normal 5 V, 1 faster 5 V, 2 also 9 V PD), gts8-chg-normal=%u, gts8-chg-guard=%u, thermistors %s", gChgMode, gNormalOn, gGuardOn,
              adc ? "on the PMK8350 ADC" : "NOT readable (no guard, no faster charging)");
         thread_t bt = THREAD_NULL;
         if (kernel_thread_start(battThread, nullptr, &bt) == KERN_SUCCESS) thread_deallocate(bt);
