@@ -1717,7 +1717,8 @@ void i0Event(uint64_t at, const uint32_t (&t)[4]) {
     if (type == 32) epCount(slot, dci, code);
     const bool first = failed && firstOf(slot, dci, code);
     // Default: commands and port changes (at most 400 lines a boot) and a failed transfer's first occurrence; gts8-usb-v=2 every event.
-    if ((gVerbose & 2) || first || (type != 32 && gI0Lines < 400)) {
+    // (type 39, MFINDEX wrap, comes every 2 s: only with gts8-usb-v=2)
+    if ((gVerbose & 2) || first || (type != 32 && type != 39 && gI0Lines < 400)) {
         if (type != 32) ++gI0Lines;
         LOG("xhci: event @%llx: type %u code %u slot %u ep %u ptr %08x%08x param %06x C %u", at, type, code, slot, dci, t[1], t[0], t[2] & 0xffffffu,
             t[3] & 1u);
@@ -2026,7 +2027,7 @@ void storageStats(uint64_t now) {
         for (IORegistryEntry *e = intf->getChildEntry(gIOServicePlane); e && depth < 12 && cu < sizeof chain; e = e->getChildEntry(gIOServicePlane), ++depth)
             cu += snprintf(chain + cu, sizeof chain - cu, "%s%s", depth ? ">" : "", e->getMetaClass()->getClassName());
         unsigned bot = 0, uas = 0, block = 0, media = 0;
-        char bsd[64] = {};
+        char bsd[120] = {};
         unsigned bu = 0;
         if (IORegistryIterator *ri = IORegistryIterator::iterateOver(intf, gIOServicePlane, kIORegistryIterateRecursively)) {
             while (IORegistryEntry *e = ri->getNextObject()) {
@@ -2038,8 +2039,8 @@ void storageStats(uint64_t now) {
                     OSString *name = OSDynamicCast(OSString, e->getProperty("BSD Name"));
                     IOService *svc = OSDynamicCast(IOService, e);
                     if (bu < sizeof bsd)
-                        bu += snprintf(bsd + bu, sizeof bsd - bu, " %s%s", name ? name->getCStringNoCopy() : "(no BSD name)",
-                                       svc && svc->isOpen() ? "(open)" : "");
+                        bu += snprintf(bsd + bu, sizeof bsd - bu, " %s%s[s=%x b=%u]", name ? name->getCStringNoCopy() : "(no BSD name)",
+                                       svc && svc->isOpen() ? "(open)" : "", svc ? unsigned(svc->getState()) : 0, svc ? unsigned(svc->getBusyState()) : 0);
                 }
             }
             ri->release();
@@ -2056,15 +2057,56 @@ void storageStats(uint64_t now) {
             }
             bool seen = false;
             for (const void *d : dumped) seen = seen || d == key;
-            if (key && !seen) {
+            static uint64_t lastProps;
+            if (key && (!seen || now - lastProps >= 300000)) {
                 static unsigned next;
-                dumped[next++ % 16] = key;
+                if (!seen) dumped[next++ % 16] = key;
+                lastProps = now;
                 unsigned budget = 80;
                 propLines(intf, budget);
                 if (IORegistryIterator *ri = IORegistryIterator::iterateOver(intf, gIOServicePlane, kIORegistryIterateRecursively)) {
                     while (IORegistryEntry *e = ri->getNextObject()) propLines(e, budget);
                     ri->release();
                 }
+            }
+        }
+        // IOKit state of every node from the USB device down (s = IOService::getState(): 1 inactive, 2 registered, 4 matched, 8 first
+        // publish, 0x10 first match; b = getBusyState(), which stays non-zero while some node below is still matching or starting and
+        // holds back the matched notifications DiskArbitration waits for), and, to compare, the internal disk0's IOMedia.
+        {
+            char st[440] = {};
+            unsigned su = 0;
+            auto add = [&](IORegistryEntry *e) {
+                IOService *svc = OSDynamicCast(IOService, e);
+                if (!svc || su >= sizeof st) return;
+                OSString *bn = OSDynamicCast(OSString, e->getProperty("BSD Name"));
+                su += snprintf(st + su, sizeof st - su, " %s%s%s:%x/%u", e->getMetaClass()->getClassName(), bn ? "=" : "",
+                               bn ? bn->getCStringNoCopy() : "", unsigned(svc->getState()), unsigned(svc->getBusyState()));
+            };
+            add(dev);
+            add(intf);
+            if (IORegistryIterator *ri = IORegistryIterator::iterateOver(intf, gIOServicePlane, kIORegistryIterateRecursively)) {
+                while (IORegistryEntry *e = ri->getNextObject()) add(e);
+                ri->release();
+            }
+            OSDictionary *bm = IOService::serviceMatching("IOMedia");
+            OSIterator *mi = bm ? IOService::getMatchingServices(bm) : nullptr;
+            while (OSObject *o = mi ? mi->getNextObject() : nullptr) {
+                IOService *svc = OSDynamicCast(IOService, o);
+                OSString *bn = svc ? OSDynamicCast(OSString, svc->getProperty("BSD Name")) : nullptr;
+                if (bn && bn->isEqualTo("disk0")) {
+                    if (su < sizeof st) su += snprintf(st + su, sizeof st - su, " | internal disk0:%x/%u", unsigned(svc->getState()), unsigned(svc->getBusyState()));
+                    break;
+                }
+            }
+            OSSafeReleaseNULL(mi); OSSafeReleaseNULL(bm);
+            static uint32_t lastSt;
+            static uint64_t lastStPrint;
+            uint32_t h = 0;
+            for (unsigned i = 0; i < su && i < sizeof st; ++i) h = h * 31 + uint8_t(st[i]);
+            if (h != lastSt || now - lastStPrint >= 60000) {
+                lastSt = h; lastStPrint = now;
+                LOG("storage: state (class=bsd:state/busy):%s", st);
             }
         }
         const char *pname = proto == 0x50 ? "BOT" : proto == 0x62 ? "UAS" : proto <= 1 ? "CBI" : "?";
