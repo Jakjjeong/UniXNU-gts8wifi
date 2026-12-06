@@ -1115,9 +1115,11 @@ void hostStats() {
         LOG("devices: %u (last %04x:%04x)", count, gts8_usb_stats[14] >> 16, gts8_usb_stats[14] & 0xffff);
         // Apple's port objects (AppleUSBHostPort and subclasses: root and hub ports): their number, string and boolean properties,
         // for the power budget and the port policy behind the suspends right after a reset (at most 60 lines a change).
-        OSDictionary *pm = IOService::serviceMatching("AppleUSBHostPort");
-        OSIterator *ports = pm ? IOService::getMatchingServices(pm) : nullptr;
+        static const char *const kPropClasses[2] = {"AppleUSBHostPort", "IOUSBHostDevice"};
         unsigned plines = 0;
+        for (const char *propClass : kPropClasses) {
+        OSDictionary *pm = IOService::serviceMatching(propClass);
+        OSIterator *ports = pm ? IOService::getMatchingServices(pm) : nullptr;
         while (OSObject *o = ports ? ports->getNextObject() : nullptr) {
             IORegistryEntry *e = OSDynamicCast(IORegistryEntry, o);
             OSDictionary *props = e ? e->dictionaryWithProperties() : nullptr;
@@ -1132,13 +1134,14 @@ void hostStats() {
                 else if (OSString *str = OSDynamicCast(OSString, v)) snprintf(item, sizeof item, " %s=%s", k->getCStringNoCopy(), str->getCStringNoCopy());
                 else continue;
                 const size_t len = strlen(item);
-                if (used + len >= sizeof line - 1) {if (plines < 60) {++plines; LOG("port props %s", line);} used = 0; line[0] = 0;}
+                if (used + len >= sizeof line - 1) {if (plines < 90) {++plines; LOG("port props %s", line);} used = 0; line[0] = 0;}
                 strlcat(line, item, sizeof line); used = strlen(line);
             }
-            if (used && plines < 60) {++plines; LOG("port props %s", line);}
+            if (used && plines < 90) {++plines; LOG("port props %s", line);}
             OSSafeReleaseNULL(ki); OSSafeReleaseNULL(props);
         }
         OSSafeReleaseNULL(ports); OSSafeReleaseNULL(pm);
+        }
     }
     gts8_usb_stats[13] = count;
     {
@@ -1179,8 +1182,14 @@ void hostStats() {
                     OSSafeReleaseNULL(kids);
                 }
                 if (portpm && connected && state < 3) {
-                    LOG("pm: %s %s power state %u with a device: makeUsable", cls, svc->getName(), state);
-                    svc->makeUsable();
+                    // v101: makeUsable (the PM device desire) left the hub device at 2 and its ports at 1 for 30 s. Also the driver desire
+                    // (changePowerStateTo 3: the floor the idle timer may not go below) and, once per object, the temporary clamp on.
+                    static void *clamped[32];
+                    bool first = true;
+                    for (void *&slot : clamped) {if (slot == svc) {first = false; break;} if (!slot) {slot = svc; break;}}
+                    const IOReturn r1 = svc->changePowerStateToPriv(3), r2 = svc->changePowerStateTo(3), r3 = first ? svc->temporaryPowerClampOn() : 0;
+                    LOG("pm: %s %s power state %u with a device: changePowerStateToPriv(3) %x, changePowerStateTo(3) %x%s %x", cls, svc->getName(),
+                        state, r1, r2, first ? ", temporaryPowerClampOn" : "", r3);
                 }
                 ++index;
             }
