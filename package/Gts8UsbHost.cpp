@@ -1370,7 +1370,8 @@ class Gts8UsbNub : public IOService {
         // it, runs the handlers itself and unmasks after 10 ms.
         const uint64_t now = mach_absolute_time();
         if (now - gStormWindowAt > gStorm100ms) {gStormWindowAt = now; gStormCount = 0;}
-        if (++gStormCount > gStormLimit && !gStormMasked) {
+        gStormCount = gStormCount + 1;
+        if (gStormCount > gStormLimit && !gStormMasked) {
             gStormMasked = now;
             gStormTrips = gStormTrips + 1;
             if (armcpu_spi_mask) armcpu_spi_mask(kIrq, true);
