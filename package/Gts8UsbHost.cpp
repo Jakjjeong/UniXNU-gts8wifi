@@ -43,6 +43,8 @@
 #include <libkern/c++/OSMetaClass.h>
 #include <libkern/c++/OSCollectionIterator.h>
 #include <libkern/c++/OSBoolean.h>
+#include <libkern/c++/OSData.h>
+#include <libkern/c++/OSArray.h>
 #include <libkern/OSKextLib.h>
 #include <pexpert/pexpert.h>
 #include <kern/thread.h>
@@ -1926,6 +1928,78 @@ void slotMap(uint64_t now) {
     lastHash = hash; lastPrint = now;
     LOG("slots:%s", used ? line : " none");
 }
+// A registry entry's properties as "storage: props <class> <name>: key=value ..." lines (numbers, booleans, strings, data lengths,
+// one level of dictionaries as key={k=v ...}); budget counts the lines left.
+void propLines(IORegistryEntry *e, unsigned &budget) {
+    OSDictionary *props = e ? e->dictionaryWithProperties() : nullptr;
+    OSCollectionIterator *ki = props ? OSCollectionIterator::withCollection(props) : nullptr;
+    char line[232];
+    snprintf(line, sizeof line, "%s %s:", e ? e->getMetaClass()->getClassName() : "?", e ? e->getName() : "?");
+    auto value = [](OSObject *v, char *out, size_t n) {
+        if (OSNumber *num = OSDynamicCast(OSNumber, v)) snprintf(out, n, "%llu", num->unsigned64BitValue());
+        else if (OSBoolean *b = OSDynamicCast(OSBoolean, v)) snprintf(out, n, "%s", b->isTrue() ? "yes" : "no");
+        else if (OSString *str = OSDynamicCast(OSString, v)) snprintf(out, n, "%s", str->getCStringNoCopy());
+        else if (OSData *d = OSDynamicCast(OSData, v)) snprintf(out, n, "<%u bytes>", d->getLength());
+        else if (OSArray *a = OSDynamicCast(OSArray, v)) snprintf(out, n, "[%u]", a->getCount());
+        else snprintf(out, n, "?");
+    };
+    auto emit = [&](const char *item) {
+        if (strlen(line) + strlen(item) >= sizeof line - 1) {
+            if (budget) {--budget; LOG("storage: props %s", line);}
+            snprintf(line, sizeof line, "  ...");
+        }
+        strlcat(line, item, sizeof line);
+    };
+    while (OSSymbol *k = ki ? OSDynamicCast(OSSymbol, ki->getNextObject()) : nullptr) {
+        OSObject *v = props->getObject(k);
+        char item[200];
+        if (OSDictionary *sub = OSDynamicCast(OSDictionary, v)) {
+            snprintf(item, sizeof item, " %s={", k->getCStringNoCopy());
+            emit(item);
+            OSCollectionIterator *si = OSCollectionIterator::withCollection(sub);
+            while (OSSymbol *sk = si ? OSDynamicCast(OSSymbol, si->getNextObject()) : nullptr) {
+                char val[96];
+                value(sub->getObject(sk), val, sizeof val);
+                snprintf(item, sizeof item, " %s=%s", sk->getCStringNoCopy(), val);
+                emit(item);
+            }
+            OSSafeReleaseNULL(si);
+            emit(" }");
+            continue;
+        }
+        char val[128];
+        value(v, val, sizeof val);
+        snprintf(item, sizeof item, " %s=%s", k->getCStringNoCopy(), val);
+        emit(item);
+    }
+    if (budget) {--budget; LOG("storage: props %s", line);}
+    OSSafeReleaseNULL(ki); OSSafeReleaseNULL(props);
+}
+// File system processes (DiskArbitration, FSKit, the msdos / exFAT modules, fsck, mount), each name with its pid, logged when the
+// set changes (from the 10 s pass): a probe that never starts or never ends shows here.
+void fsProcs() {
+    static const char *const kNames[] = {"diskarbitrationd", "fskit", "msdos", "exfat", "fsck", "mount", "extensionkit", "DiskManagement",
+                                         "Disk Utility", "storagekit", "lifs", "userfs", "FSKit", "com.apple.fskit"};
+    char line[400] = {};
+    unsigned used = 0;
+    for (int pid = 1; pid < 8000; ++pid) {
+        proc_t p = proc_find(pid);
+        if (!p) continue;
+        char name[64] = {};
+        proc_name(pid, name, sizeof name);
+        proc_rele(p);
+        bool match = false;
+        for (const char *k : kNames) {
+            const size_t kl = strlen(k);
+            for (const char *c = name; *c && !match; ++c) match = !strncmp(c, k, kl);
+        }
+        if (match && used < sizeof line) used += snprintf(line + used, sizeof line - used, " %s[%d]", name, pid);
+    }
+    static uint32_t lastHash = 0xffffffffu;
+    uint32_t hash = 0;
+    for (unsigned i = 0; i < used && i < sizeof line; ++i) hash = hash * 31 + uint8_t(line[i]);
+    if (hash != lastHash) {lastHash = hash; LOG("storage: fs processes:%s", used ? line : " none");}
+}
 // Every mass storage interface (class 8): its slot, address, speed, subclass and protocol (0x50 BOT, 0x62 UAS, 0x00/0x01 CBI), the
 // driver chain below it (first child at each level, e.g. IOUSBMassStorageInterfaceNub > IOUSBMassStorageDriverNub >
 // IOUSBMassStorageDriver > ... > IOMedia), the BOT / UAS drivers, block storage drivers and IOMedia anywhere below it (with their BSD
@@ -1962,10 +2036,36 @@ void storageStats(uint64_t now) {
                 if (e->metaCast("IOMedia")) {
                     ++media;
                     OSString *name = OSDynamicCast(OSString, e->getProperty("BSD Name"));
-                    if (bu < sizeof bsd) bu += snprintf(bsd + bu, sizeof bsd - bu, " %s", name ? name->getCStringNoCopy() : "(no BSD name)");
+                    IOService *svc = OSDynamicCast(IOService, e);
+                    if (bu < sizeof bsd)
+                        bu += snprintf(bsd + bu, sizeof bsd - bu, " %s%s", name ? name->getCStringNoCopy() : "(no BSD name)",
+                                       svc && svc->isOpen() ? "(open)" : "");
                 }
             }
             ri->release();
+        }
+        // The first time a disk shows up below the interface: every registry entry from the interface down, with its properties
+        // (DiskArbitration reads IOMedia's Whole / Leaf / Removable / Ejectable / Writable / Content and, from the parents,
+        // Protocol Characteristics / Device Characteristics), at most 80 lines a disk.
+        if (media) {
+            static const void *dumped[16];
+            const void *key = nullptr;
+            if (IORegistryIterator *ri = IORegistryIterator::iterateOver(intf, gIOServicePlane, kIORegistryIterateRecursively)) {
+                while (IORegistryEntry *e = ri->getNextObject()) if (e->metaCast("IOMedia")) {key = e; break;}
+                ri->release();
+            }
+            bool seen = false;
+            for (const void *d : dumped) seen = seen || d == key;
+            if (key && !seen) {
+                static unsigned next;
+                dumped[next++ % 16] = key;
+                unsigned budget = 80;
+                propLines(intf, budget);
+                if (IORegistryIterator *ri = IORegistryIterator::iterateOver(intf, gIOServicePlane, kIORegistryIterateRecursively)) {
+                    while (IORegistryEntry *e = ri->getNextObject()) propLines(e, budget);
+                    ri->release();
+                }
+            }
         }
         const char *pname = proto == 0x50 ? "BOT" : proto == 0x62 ? "UAS" : proto <= 1 ? "CBI" : "?";
         snprintf(lines[n], sizeof lines[n], "slot %u address %u %04x:%04x %s interface %u subclass %02x protocol %02x (%s) | BOT %u UAS %u block %u "
@@ -2580,7 +2680,7 @@ void statsThread(void *, wait_result_t) {
     for (;;) {
         if (gts8_usb_stats[0] == 12) hostStats();
         static unsigned n;
-        if (gts8_usb_stats[0] == 12 && !(n++ % 10)) midiStats();
+        if (gts8_usb_stats[0] == 12 && !(n++ % 10)) {midiStats(); fsProcs();}
         IOSleep(1000);
     }
 }
