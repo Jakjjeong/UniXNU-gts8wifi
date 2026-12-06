@@ -34,6 +34,12 @@
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
 #include <IOKit/pwr_mgt/IOPowerConnection.h>
+#include <IOKit/pwr_mgt/IOPMPowerSource.h>
+#include <IOKit/pwr_mgt/IOPM.h>
+#include <libkern/c++/OSNumber.h>
+#include <libkern/c++/OSString.h>
+#include <libkern/c++/OSSymbol.h>
+#include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSMetaClass.h>
 #include <libkern/c++/OSCollectionIterator.h>
 #include <libkern/c++/OSBoolean.h>
@@ -79,6 +85,7 @@ constexpr uint64_t kGcc = 0x00100000, kTlmm = 0x0f100000, kCore = 0x0a600000, kG
     kRsc = 0x17a20000, kCmdDb = 0x80860000, kQupSe = 0x00994000;
 constexpr uint32_t kCmdDbSize = 0x20000, kIrq = 133 + 32, kSid = 0x0, kQupSid = 0x5a3, kTcs = 2;
 #define LOG(fmt, ...) printf("gts8-usb: " fmt "\n", ##__VA_ARGS__)
+#define BLOG(fmt, ...) printf("gts8-batt: " fmt "\n", ##__VA_ARGS__)
 void stage(int value) {gts8_usb_stats[0] = (uint32_t)value;}
 void barrier() {__asm__ volatile("dsb sy" ::: "memory");}
 inline uint32_t rd(vm_offset_t base, uint32_t off) {return *reinterpret_cast<volatile uint32_t *>(base + off);}
@@ -787,6 +794,495 @@ void vbusPoll() {
         if (c6 >= 0 && regWrite(kCharger, 0xbd, uint8_t((c6 & ~3) | 1))) gts8_usb_stats[26] = gts8_usb_stats[26] + 1;
     }
 }
+
+// ---- The battery (gts8-batt, default 1): fuel gauge, thermistors, charge control and its thermal guard ----
+// Everything here runs on the I2C thread (usbThread, every 2 s from battTick), next to vbusPoll and in the same order, so no
+// register of the charger is written by two threads. Only the IOKit publication (Gts8Battery, an IOPMPowerSource) runs on a
+// thread of its own (battThread): an IOKit call that blocks there cannot stop the CC watch, the boost or the guard.
+//
+// Fuel gauge (MAX77705 FG at 0x36, ModelGauge m5 words, little endian; register names from Samsung's max77705-private.h):
+// RepCap 0x05, RepSOC 0x06 (1/256 %), Temp 0x08 (1/256 C, signed), VCell 0x09 (78.125 uV), Current 0x0A / AvgCurrent 0x0B
+// (signed, 1.5625 uV over the sense resistor, positive = charging), FullCap 0x10, TTE 0x11 / TTF 0x20 (5.625 s), Cycles 0x17,
+// DesignCap 0x18, AvgVCell 0x19, Config 0x1D, FullCapNom 0x23, FullCapRep 0x35. The vendor DT (max77705-fuelgauge) gives
+// fuelgauge,fg_resistor = 5 and battery0,capacity = 0xb40: Samsung's driver multiplies the 10 mOhm current LSB (156.25 uA) by
+// fg_resistor and the 0.5 mAh capacity LSB as well (memory of max77705_fuelgauge.c, not source on disk), i.e. a 2 mOhm sense
+// resistor: 781.25 uA and 2.5 mAh a count, DesignCap 0xb40 = 7200 mAh against the DT's battery_full_capacity 7760 mAh. The 10 s
+// line shows DesignCap raw so the scale can be checked against the DT value on the device. Cycles: 1 % a count (m5 Cycles LSB as
+// in MAX17050/MAX1726x, from memory). The FG's Temp register is host-written when Config.TEx (bit 8) is set (Samsung writes the
+// battery temperature into it, using_temp_compensation): it is shown, never trusted, then.
+// Battery temperature: the vendor DT's battery node says thermal_source = 2 (SEC_BATTERY_THERMAL_SOURCE_ADC): bat_thm is ADC7
+// virtual channel 0x145 (PM8350, SID 1, AMUX THM2 100k pull-up), blkt_thm 0x146, chg_thm 0x148, read on PMK8350's VADC (SID 0
+// peripheral 0x31, "qcom,spmi-adc7") ratiometric, 200 us settle, scale fn 5 (HW_CALIB_DEFAULT: uV = code * 1.875 V / 0x70e4);
+// Samsung's temp_table_adc / blkt / chg_temp_table_adc map those uV to 0.1 C (90.0 .. -20.0 C). Conversion as
+// qcom-spmi-adc5.c adc7_do_conversion: APP_SID 0x40 (bits 3:0), DIG_PARAM 0x42, FAST_AVG 0x43, CH_SEL 0x44, DELAY 0x45,
+// EN_CTL1 0x46 bit 7, CONV_REQ 0x47 bit 7, STATUS1 0x08 (EOC bit 0, REQ_STS bit 1, fault bit 7), DATA 0x50/0x51. Reads go
+// through the EE 0 observer channel, writes through the EE 0 channel (only if the ownership table gives EE 0 the APID), as
+// twrpChannel in LegacyDisplayProbe27.cpp.
+//
+// Charger (max77705-private.h names; field layouts from Samsung's max77705_charger.c, memory): CNFG_00 0xB7 mode 3:0 (bit 0
+// CHG, bit 2 BUCK, 0x05 charge, 0x04 buck only), WDTEN bit 4; CNFG_02 0xB9 CHG_CC 5:0 in 50 mA (0x3F = 3150 mA = the DT's
+// battery,max_charging_current), OTG_ILIM 7:6 untouched; CNFG_09 0xC0 CHGIN_ILIM 6:0 in 25 mA ((code + 1) * 25 read; written
+// as ma / 25 - 1, never above the request); DETAILS_01 0xB4 CHG_DTLS 3:0 (0-2 charging, 3 top-off, 4 done, 8 off).
+// USB PD (the MAX77705 firmware's sink): OPCODE_CURRENT_SRCCAP 0x30 answers [0x30, sel << 3 | count, PDO 1..count LE];
+// OPCODE_SRCCAP_REQUEST 0x32 [position] requests a PDO (max77705.h opcodes; Samsung's max77705_select_pdo). Only fixed PDOs
+// of exactly 5 V or 9 V are ever requested; never an APDO/PPS (that path is the sm5440 direct charger, not driven here).
+//
+// Switches (boot arguments, all optional):
+//  gts8-batt=0      no battery code at all (default 1: read, log every 10 s, publish to macOS, thermal guard).
+//  gts8-chg-guard=0 the thermal guard only logs (default 1: it may lower CHG_CC or stop charging; it never raises anything).
+//  gts8-chg=<n>     0 (default) the charger runs at its own settings; 1 faster 5 V charging (CHG_CC 2500 mA, CHGIN_ILIM up
+//                   to what Rp / the 5 V PDO offers, <= 3 A); 2 as 1 plus the 9 V fixed PDO if offered (ILIM <= 1650 mA, 15 W).
+//                   Either only while the battery temperature is validated (below) and 15-38 C.
+// Thermal tiers (battery thermistor, 0.1 C; charger thermistor chg_thm as a second limit), escalation at once, recovery with
+// hysteresis: taper >= 40 C (CHG_CC <= 1000 mA, 5 V; back < 38), hot >= 45 C or chg_thm >= 75 C (CHG_CC <= 500 mA; back < 43 /
+// chg < 70), stop >= 50 C, < 0 C or chg_thm >= 85 C (CNFG_00 CHG off, buck on; back < 47 and >= 2 C, chg < 80). Samsung's own
+// wire limits (vendor DT) are 42 C warm, 50 C overheat. An unreadable or implausible temperature never relaxes a tier and
+// always ends faster charging (the charger's own settings come back).
+constexpr int kNoTemp = -10000;
+constexpr int kFgResistor = 5;             // vendor DT fuelgauge,fg_resistor
+constexpr int kFastCcMa = 2500, kTaperCcMa = 1000, kHotCcMa = 500, kPd9IlimMa = 1650, kPdPreIlimMa = 500;
+enum : unsigned {kTierNormal, kTierTaper, kTierHot, kTierStop};
+const char *const kTierName[] = {"normal", "taper", "hot", "STOP"};
+struct BattSnap {
+    uint32_t seq;
+    bool fgOk, input, charging, full, fast, tempValid;
+    int socX10, vcellMv, avgVcellMv, curMa, avgMa, repCapMah, fullCapMah, nomCapMah, designMah, designRaw, cycles, tteMin, ttfMin;
+    int fgTempX10, batX10, blktX10, chgX10;
+    bool fgTempHost;
+    unsigned chgDtls, chginDtls, tier, rp;
+    int ccMa, ilimMa, mode, pdMv, pdMa, adapterMv, adapterMa;
+};
+BattSnap gBatt;                 // written by battTick under gBattLock, read by battThread
+IOLock *gBattLock;
+volatile bool gStaticDone;      // the late static initialisers ran (Gts8Battery's metaclass exists)
+unsigned gBattOn = 1, gChgMode, gGuardOn = 1;
+
+// ---- PMK8350 ADC7 over SPMI ----
+constexpr uint64_t kSpmiCnfgPa = 0x0c42d000, kSpmiChnlsPa = 0x0c500000;
+vm_offset_t aCore, aObs, aCh;
+int aApid = -1;
+int adcRd(uint8_t reg) {
+    const vm_offset_t ch = aObs + 0x20u * unsigned(aApid);
+    wr(ch, 0x00, (1u << 27) | (uint32_t(reg) << 4));
+    uint32_t st = 0;
+    for (unsigned i = 0; i < 1000; ++i) {st = rd(ch, 0x08); if (st & 1u) break; IODelay(1);}
+    if (!(st & 1u) || (st & 0xeu)) return -1;
+    return int(rd(ch, 0x18) & 0xff);
+}
+bool adcWr(uint8_t reg, uint8_t value) {
+    wr(aCh, 0x10, value);
+    wr(aCh, 0x00, uint32_t(reg) << 4);   // EXT_WRITEL, one byte
+    uint32_t st = 0;
+    for (unsigned i = 0; i < 1000; ++i) {st = rd(aCh, 0x08); if (st & 1u) break; IODelay(1);}
+    return (st & 1u) && !(st & 0xeu);
+}
+bool adcInit() {
+    aCore = ml_io_map(kSpmiCore, 0x3000); aObs = ml_io_map(kSpmiObs, 0x8000);
+    const vm_offset_t cnfg = ml_io_map(kSpmiCnfgPa, 0x4000);
+    if (!aCore || !aObs || !cnfg || rd(aCore, 0) < 0x70000000u) {BLOG("adc: SPMI arbiter not v7"); return false;}
+    const uint32_t count = rd(aCore, 4) & 0x7ff;
+    uint32_t owner = 0xff;
+    for (uint32_t apid = 0; apid < count && 0x2000 + 4 * apid < 0x3000; ++apid)
+        if (((rd(aCore, 0x2000 + 4 * apid) >> 8) & 0xfff) == 0x031) {aApid = int(apid); owner = rd(cnfg, 4 * apid) & 7; break;}
+    if (aApid < 0 || 0x20u * unsigned(aApid) >= 0x8000u) {BLOG("adc: PMK8350 VADC (SID 0 0x31) not in the APID map"); aApid = -1; return false;}
+    const int type = adcRd(0x04), sub = adcRd(0x05), rev = adcRd(0x01);
+    if (owner != 0 || type != 0x08) {
+        BLOG("adc: apid %d owner EE %u type %02x subtype %02x: not used", aApid, owner, type & 0xff, sub & 0xff);
+        aApid = -1;
+        return false;
+    }
+    aCh = ml_io_map(kSpmiChnlsPa + 0x1000ull * unsigned(aApid), 0x1000);
+    if (!aCh) {aApid = -1; return false;}
+    BLOG("adc: PMK8350 VADC apid %d type %02x subtype %02x rev %02x, SID %02x EN_CTL1 %02x", aApid, type, sub & 0xff, rev & 0xff,
+        adcRd(0x40) & 0xff, adcRd(0x46) & 0xff);
+    return true;
+}
+// One conversion of ADC7 virtual channel (sid << 8 | channel); the code, or -1.
+int adcConvert(unsigned vchan) {
+    if (aApid < 0) return -1;
+    const uint8_t sid = uint8_t(vchan >> 8), chan = uint8_t(vchan);
+    const int app = adcRd(0x40), dig = adcRd(0x42), avg = adcRd(0x43), dly = adcRd(0x45), en = adcRd(0x46);
+    if (app < 0 || dig < 0 || avg < 0 || dly < 0 || en < 0) return -1;
+    if ((app & 0x0f) != sid && !adcWr(0x40, uint8_t((app & ~0x0f) | sid))) return -1;
+    if (!(en & 0x80) && !adcWr(0x46, uint8_t(en | 0x80))) return -1;
+    // DIG_PARAM: CAL_VAL 0 (timer), CAL_SEL 1 (ratiometric), DEC_RATIO 2 (the default); one sample; 200 us settle (code 2).
+    if (!adcWr(0x42, uint8_t((dig & ~0x7c) | (1u << 4) | (2u << 2))) || !adcWr(0x43, uint8_t(avg & ~7)) || !adcWr(0x44, chan) ||
+        !adcWr(0x45, uint8_t((dly & ~0x0f) | 2)) || !adcWr(0x47, 0x80))
+        return -1;
+    int st = -1;
+    for (unsigned i = 0; i < 25; ++i) {
+        IOSleep(1);
+        st = adcRd(0x08);
+        if (st >= 0 && (st & 3) == 1) break;
+    }
+    if (st < 0 || (st & 3) != 1 || (st & 0x80)) return -1;
+    const int lo = adcRd(0x50), hi = adcRd(0x51);
+    if (lo < 0 || hi < 0) return -1;
+    const int code = lo | hi << 8;
+    if (code == 0x8000) return -1;
+    return code > 0x7fff ? 0 : code;
+}
+// Samsung's tables (vendor DT battery node): uV, falling with temperature, for 90.0 .. -20.0 C in 5 C steps.
+const int kThmBat[23] = {0x11e8f, 0x15022, 0x18aee, 0x1d013, 0x22133, 0x2804f, 0x2f0fd, 0x3741d, 0x40883, 0x4b441, 0x571b5, 0x64436,
+                         0x7276b, 0x817d4, 0x90f0d, 0xa07c8, 0xaf958, 0xbdab4, 0xca912, 0xd5f3b, 0xdfb29, 0xe7f49, 0xee9b3};
+const int kThmBlkt[23] = {0x1199e, 0x14bc4, 0x18670, 0x1cc92, 0x21c1a, 0x27a5a, 0x2eadd, 0x36e2b, 0x40292, 0x4afbf, 0x56de1, 0x6413e,
+                          0x725a8, 0x81740, 0x90f6e, 0xa08bd, 0xaf9a8, 0xbdba5, 0xcaac2, 0xd610c, 0xdfd29, 0xe80ae, 0xeea9e};
+const int kThmChg[23] = {0xec4b, 0x12160, 0x15cd5, 0x1a7a3, 0x1e588, 0x232a5, 0x2a304, 0x32468, 0x3ba57, 0x464f1, 0x521eb, 0x5f470,
+                         0x6d8cf, 0x7cb4a, 0x8c52c, 0x9c407, 0xabaa9, 0xba12c, 0xc7a4c, 0xd3429, 0xdd74d, 0xe6239, 0xed23a};
+int adcUv(int code) {return code < 0 ? -1 : int(int64_t(code) * 1875000 / 0x70e4);}
+// 0.1 C from uV through a table, or kNoTemp outside it (open or shorted thermistor, or beyond 90 / -20 C).
+int thmTemp(const int (&table)[23], int uv) {
+    if (uv < table[0] || uv > table[22]) return kNoTemp;
+    for (unsigned i = 0; i < 22; ++i)
+        if (uv <= table[i + 1]) return 900 - 50 * int(i) - int(int64_t(50) * (uv - table[i]) / (table[i + 1] - table[i]));
+    return kNoTemp;
+}
+
+// ---- Fuel gauge ----
+bool fgWord(uint8_t reg, int &out) {
+    uint8_t d[2] = {};
+    if (!i2cXfer(kFuelGauge, &reg, 1, d, 2)) return false;
+    out = int(uint32_t(d[0]) | uint32_t(d[1]) << 8);
+    return true;
+}
+int fgMa(int raw) {return int(int64_t(int16_t(raw)) * 15625 * kFgResistor / 100000);}
+int fgMah(int raw) {return raw * kFgResistor / 2;}
+int fgMv(int raw) {return int(int64_t(raw) * 78125 / 1000000);}
+int fgMin(int raw) {return raw == 0xffff ? -1 : raw * 3 / 32;}   // 5.625 s a count
+
+// ---- Charger fields ----
+int ccMaOf(int c2) {const int c = c2 & 0x3f; return c < 2 ? 100 : c * 50;}
+uint8_t ccCodeOf(int ma) {int c = ma / 50; return uint8_t(c < 2 ? 2 : c > 0x3f ? 0x3f : c);}
+int ilimMaOf(int c9) {const int c = c9 & 0x7f; return c < 3 ? 100 : (c + 1) * 25;}
+uint8_t ilimCodeOf(int ma) {int c = ma / 25 - 1; return uint8_t(c < 3 ? 3 : c > 0x7f ? 0x7f : c);}
+const char *dtlsName(unsigned d) {
+    static const char *const n[16] = {"precharge", "fast CC", "fast CV", "top-off", "done", "dtls5", "timer fault", "suspended", "off",
+                                      "dtls9", "dtlsA", "watchdog", "dtlsC", "dtlsD", "dtlsE", "dtlsF"};
+    return n[d & 15];
+}
+const char *t10(char (&b)[12], int v) {
+    if (v == kNoTemp) snprintf(b, sizeof b, "--");
+    else snprintf(b, sizeof b, "%s%d.%d", v < 0 ? "-" : "", (v < 0 ? -v : v) / 10, (v < 0 ? -v : v) % 10);
+    return b;
+}
+
+// ---- USB PD source capabilities and requests (the port firmware's opcode window) ----
+struct PdCaps {unsigned n, sel; uint32_t pdo[7];};
+bool opcodeQuery(uint8_t op, const uint8_t *arg, unsigned n, uint8_t *answer, unsigned len) {
+    uint8_t w[6] = {op};
+    if (n > 5 || len > 32) return false;
+    for (unsigned i = 0; i < n; ++i) w[1 + i] = arg[i];
+    if (!opcodeSend(w, 1 + n)) return false;
+    for (unsigned i = 0; i < 15; ++i) {
+        IOSleep(10);
+        uint8_t reg = kOpRead;
+        if (i2cXfer(kUsbc, &reg, 1, answer, len) && answer[0] == op) return true;
+    }
+    return false;
+}
+bool pdReadCaps(PdCaps &c) {
+    uint8_t a[30] = {};
+    c.n = 0;
+    if (!opcodeQuery(0x30, nullptr, 0, a, sizeof a)) return false;   // OPCODE_CURRENT_SRCCAP
+    const unsigned n = a[1] & 7;
+    if (!n) return false;
+    for (unsigned i = 0; i < n; ++i)
+        c.pdo[i] = uint32_t(a[2 + 4 * i]) | uint32_t(a[3 + 4 * i]) << 8 | uint32_t(a[4 + 4 * i]) << 16 | uint32_t(a[5 + 4 * i]) << 24;
+    c.sel = (a[1] >> 3) & 7;
+    // USB PD: the first PDO is always the fixed 5 V supply. Anything else is not a list read right.
+    if ((c.pdo[0] >> 30) != 0 || ((c.pdo[0] >> 10) & 0x3ff) != 100) return false;
+    c.n = n;
+    return true;
+}
+bool pdoFixed(uint32_t p) {return (p >> 30) == 0;}
+int pdoMv(uint32_t p) {return int((p >> 10) & 0x3ff) * 50;}
+int pdoMa(uint32_t p) {return int(p & 0x3ff) * 10;}
+unsigned pdFind9(const PdCaps &c) {
+    for (unsigned i = 0; i < c.n; ++i) if (pdoFixed(c.pdo[i]) && pdoMv(c.pdo[i]) == 9000) return i + 1;
+    return 0;
+}
+void pdLogCaps(const PdCaps &c) {
+    char line[256];
+    unsigned at = 0;
+    for (unsigned i = 0; i < c.n && at < sizeof line - 48; ++i) {
+        const uint32_t p = c.pdo[i];
+        if (pdoFixed(p)) at += snprintf(line + at, sizeof line - at, " | %u fixed %d mV %d mA", i + 1, pdoMv(p), pdoMa(p));
+        else if ((p >> 30) == 3) at += snprintf(line + at, sizeof line - at, " | %u pps %u-%u mV %u mA", i + 1, ((p >> 8) & 0xff) * 100,
+                                                ((p >> 17) & 0xff) * 100, (p & 0x7f) * 50);
+        else at += snprintf(line + at, sizeof line - at, " | %u type %u %08x", i + 1, p >> 30, p);
+    }
+    BLOG("chg: pd: source caps, %u PDOs, contract PDO %u%s", c.n, c.sel, line);
+}
+bool gPdEver;   // a 9 V request was sent since the start
+void pdRequest(unsigned pos) {
+    uint8_t a[2] = {}, arg = uint8_t(pos);
+    const bool answered = opcodeQuery(0x32, &arg, 1, a, 2);   // OPCODE_SRCCAP_REQUEST; the answer is optional
+    if (pos != 1) gPdEver = true;
+    BLOG("chg: pd: request PDO %u: %s (answer %02x)", pos, answered ? "answered" : "no answer", a[1]);
+}
+// Waits up to 1.5 s for VBYP (the charger's input side with the boost off) to be within [lo, hi] mV with CHGIN still valid.
+int pdWaitInput(int lo, int hi, bool &ok) {
+    int v = -1;
+    ok = false;
+    for (unsigned i = 0; i < 15; ++i) {
+        IOSleep(100);
+        v = readVbypMv();
+        const int d0 = regRead(kCharger, 0xb3);
+        if (v >= lo && v <= hi && d0 >= 0 && ((d0 >> 5) & 3) == 3) {ok = true; break;}
+    }
+    return v;
+}
+
+// ---- Charge control: everything written is read back first; the charger's own values are kept to be put back ----
+int gSavedCc = -1, gSavedIlim = -1;   // CHG_CC / CHGIN_ILIM codes before our first write (-1: ours are not in place)
+bool gChgStopped, gFast, gTempPlausible, gTempJudged, gValidatedNow;
+unsigned gTier = kTierNormal, gTempGood, gCapsTries, gPdOurs, gTicks;
+bool gPdFail, gInputPrev, gWdtKick;
+unsigned gOffTicks;
+bool gStuckHigh;
+unsigned gDtlsPrev = 0xff;
+int gLastBat = kNoTemp;
+PdCaps gCaps;
+bool chgWriteCc(int code, const char *why) {
+    const int c2 = regRead(kCharger, 0xb9);
+    if (c2 < 0 || !chargerUnlock()) return false;
+    if ((c2 & 0x3f) == code) return true;
+    const bool ok = regWrite(kCharger, 0xb9, uint8_t((c2 & 0xc0) | (code & 0x3f)));
+    const int now = regRead(kCharger, 0xb9);
+    BLOG("chg: CHG_CC %d -> %d mA (%s)%s", ccMaOf(c2), ccMaOf(now), why, ok && now >= 0 && (now & 0x3f) == code ? "" : ": readback differs");
+    return ok;
+}
+bool chgWriteIlim(int code, const char *why) {
+    const int c9 = regRead(kCharger, 0xc0);
+    if (c9 < 0 || !chargerUnlock()) return false;
+    if ((c9 & 0x7f) == code) return true;
+    const bool ok = regWrite(kCharger, 0xc0, uint8_t((c9 & 0x80) | (code & 0x7f)));
+    const int now = regRead(kCharger, 0xc0);
+    BLOG("chg: CHGIN_ILIM %d -> %d mA (%s)%s", ilimMaOf(c9), ilimMaOf(now), why, ok && now >= 0 && (now & 0x7f) == code ? "" : ": readback differs");
+    return ok;
+}
+void chgRestore(const char *why) {
+    if (gSavedCc >= 0 && chgWriteCc(gSavedCc, why)) gSavedCc = -1;
+    if (gSavedIlim >= 0 && chgWriteIlim(gSavedIlim, why)) gSavedIlim = -1;
+}
+void chgStop(bool stop, const char *why) {
+    const int c0 = regRead(kCharger, 0xb7);
+    if (c0 < 0 || gVbusOn || (c0 & 0x0a)) return;   // never next to the boost (OTG/BOOST bits)
+    if (stop == !(c0 & 1)) {gChgStopped = stop; return;}
+    chargerUnlock();
+    regWrite(kCharger, 0xb7, uint8_t(stop ? (c0 & ~1) : (c0 | 1)));
+    gChgStopped = stop;
+    BLOG("chg: charging %s: CNFG_00 %02x -> %02x (%s)", stop ? "STOPPED" : "on again", c0, regRead(kCharger, 0xb7) & 0xff, why);
+}
+// The tier for this reading (0.1 C; chg may be kNoTemp): hotter at once, cooler only past each tier's recovery temperature.
+unsigned tierFor(unsigned cur, int bat, int chg) {
+    const int c = chg == kNoTemp ? -1000 : chg;
+    const unsigned raw = (bat >= 500 || c >= 850 || bat < 0) ? kTierStop : (bat >= 450 || c >= 750) ? kTierHot : bat >= 400 ? kTierTaper : kTierNormal;
+    if (raw >= cur) return raw;
+    unsigned t = cur;
+    while (t > raw) {
+        const bool back = t == kTierStop ? (bat < 470 && bat >= 20 && c < 800) : t == kTierHot ? (bat < 430 && c < 700) : bat < 380;
+        if (!back) break;
+        --t;
+    }
+    return t;
+}
+// Every 2 s on the I2C thread.
+void battTick() {
+    BattSnap n = {};
+    char b1[12], b2[12], b3[12], b4[12];
+    ++gTicks;
+    // Fuel gauge.
+    int soc = 0, vcell = 0, avgV = 0, cur = 0, avg = 0, rep = 0, full = 0, nom = 0, design = 0, cyc = 0, tte = 0, ttf = 0, temp = 0, cfg = 0;
+    n.fgOk = fgWord(0x06, soc) && fgWord(0x09, vcell) && fgWord(0x0a, cur) && fgWord(0x0b, avg) && fgWord(0x05, rep) && fgWord(0x35, full);
+    if (n.fgOk) {
+        fgWord(0x19, avgV); fgWord(0x23, nom); fgWord(0x18, design); fgWord(0x17, cyc); fgWord(0x11, tte); fgWord(0x20, ttf);
+        const bool t = fgWord(0x08, temp), c = fgWord(0x1d, cfg);
+        n.socX10 = soc * 10 / 256; n.vcellMv = fgMv(vcell); n.avgVcellMv = fgMv(avgV); n.curMa = fgMa(cur); n.avgMa = fgMa(avg);
+        n.repCapMah = fgMah(rep); n.fullCapMah = fgMah(full); n.nomCapMah = fgMah(nom); n.designMah = fgMah(design); n.designRaw = design;
+        n.cycles = cyc / 100; n.tteMin = fgMin(tte); n.ttfMin = fgMin(ttf);
+        n.fgTempX10 = t ? int16_t(temp) * 10 / 256 : kNoTemp;
+        n.fgTempHost = !c || (cfg & 0x100);
+        if (n.socX10 > 1000) n.socX10 = 1000;
+    } else {
+        n.fgTempX10 = kNoTemp;
+    }
+    // Thermistors.
+    const int bat = thmTemp(kThmBat, adcUv(adcConvert(0x145)));
+    n.batX10 = bat;
+    n.blktX10 = thmTemp(kThmBlkt, adcUv(adcConvert(0x146)));
+    n.chgX10 = thmTemp(kThmChg, adcUv(adcConvert(0x148)));
+    bool ok = bat != kNoTemp && bat >= -200 && bat <= 850 && !(gLastBat != kNoTemp && (bat - gLastBat > 100 || gLastBat - bat > 100));
+    if (bat != kNoTemp) gLastBat = bat;
+    gTempGood = ok ? gTempGood + 1 : 0;
+    const bool crossBlkt = n.blktX10 != kNoTemp && bat != kNoTemp && n.blktX10 - bat <= 100 && bat - n.blktX10 <= 100;
+    const bool crossFg = !n.fgTempHost && n.fgTempX10 != kNoTemp && bat != kNoTemp && n.fgTempX10 - bat <= 100 && bat - n.fgTempX10 <= 100;
+    if (!gTempJudged && gTempGood >= 3) {
+        // Once per boot: a tablet that just booted is at room temperature, so a first reading outside 10-45 C means the
+        // conversion or the table is wrong; then the guard and faster charging never act on it.
+        gTempJudged = true;
+        gTempPlausible = bat >= 100 && bat <= 450;
+        BLOG("chg: temp: bat %s C blkt %s C chg %s C fg %s C%s: %s, cross-check %s", t10(b1, bat), t10(b2, n.blktX10), t10(b3, n.chgX10),
+            t10(b4, n.fgTempX10), n.fgTempHost ? " (host-written)" : "", gTempPlausible ? "plausible" : "IMPLAUSIBLE (guard and fast charging off)",
+            crossBlkt ? "blkt agrees" : crossFg ? "fg agrees" : "none agrees (fast charging stays off)");
+    }
+    const bool valid = ok && gTempPlausible && gTempGood >= 3;
+    const bool validated = valid && (crossBlkt || crossFg);
+    if (validated != gValidatedNow && gTempJudged) BLOG("chg: temp: %s (bat %s C blkt %s C fg %s C)", validated ? "validated" : "NOT validated",
+                                                     t10(b1, bat), t10(b2, n.blktX10), t10(b4, n.fgTempX10));
+    gValidatedNow = validated;
+    n.tempValid = validated;
+    // Charger and port.
+    const int c0 = regRead(kCharger, 0xb7), d0 = regRead(kCharger, 0xb3), d1 = regRead(kCharger, 0xb4), c2 = regRead(kCharger, 0xb9),
+              c9 = regRead(kCharger, 0xc0), cc = regRead(kUsbc, 0x0a);
+    const bool regsOk = c0 >= 0 && d0 >= 0 && d1 >= 0 && c2 >= 0 && c9 >= 0;
+    n.chginDtls = d0 >= 0 ? (d0 >> 5) & 3 : 0xff;
+    // Off only after two readings in a row (4 s): one failed I2C read must not end a PD contract's bookkeeping.
+    const bool inputNow = regsOk && n.chginDtls == 3 && !gVbusOn;
+    gOffTicks = inputNow ? 0 : gOffTicks + 1;
+    n.input = inputNow || (gInputPrev && gOffTicks < 2 && !gVbusOn);
+    n.chgDtls = d1 >= 0 ? d1 & 15 : 0xff;
+    n.mode = c0; n.ccMa = c2 >= 0 ? ccMaOf(c2) : -1; n.ilimMa = c9 >= 0 ? ilimMaOf(c9) : -1;
+    n.rp = cc >= 0 ? (cc >> 4) & 3 : 0;
+    n.charging = n.input && n.chgDtls <= 3 && !gChgStopped;
+    n.full = n.input && n.chgDtls == 4;
+    if (n.input != gInputPrev) {
+        static const char *const rpName[4] = {"none", "default", "1.5 A", "3.0 A"};
+        BLOG("chg: input %s: DETAILS_00 %02x CC_STATUS0 %02x (Rp %s) BC %02x VBYP %d mV | CHG_CC %d mA CHGIN_ILIM %d mA CNFG_00 %02x (WDTEN %d) "
+            "CHG_DTLS %u | soc %d%% bat %s C", n.input ? "ON" : "off", d0 & 0xff, cc & 0xff, rpName[n.rp], regRead(kUsbc, 0x08) & 0xff,
+            readVbypMv(), n.ccMa, n.ilimMa, c0 & 0xff, (c0 >> 4) & 1, n.chgDtls, n.socX10 / 10, t10(b1, bat));
+        gInputPrev = n.input;
+        gCapsTries = 0; gCaps.n = 0; gPdOurs = 0; gPdFail = false; gDtlsPrev = 0xff;
+        if (!n.input) {
+            if (gFast) BLOG("chg: fast: off (input gone)");
+            gFast = false;
+            chgRestore("input gone");
+            if (gChgStopped) chgStop(false, "input gone");
+        }
+    }
+    if (n.chgDtls != gDtlsPrev && n.input) {
+        BLOG("chg: state: %s -> %s (soc %d.%d%%, %d mA, bat %s C, CHG_CC %d mA, ILIM %d mA)", gDtlsPrev == 0xff ? "-" : dtlsName(gDtlsPrev),
+            dtlsName(n.chgDtls), n.socX10 / 10, n.socX10 % 10, n.curMa, t10(b1, bat), n.ccMa, n.ilimMa);
+    }
+    gDtlsPrev = n.input ? n.chgDtls : 0xff;
+    // USB PD: the source's list once the input has settled (up to 3 tries, 10 s apart), logged; read only.
+    if (n.input && !gCaps.n && gCapsTries < 3 && (gTicks % 5) == 2) {
+        ++gCapsTries;
+        if (pdReadCaps(gCaps)) pdLogCaps(gCaps);
+        else if (gCapsTries == 3) BLOG("chg: pd: no source capabilities (not a PD source, or the list was not readable)");
+    }
+    // Thermal tier (only on a valid reading; an invalid one never relaxes a tier).
+    const unsigned before = gTier;
+    if (valid) gTier = tierFor(gTier, bat, n.chgX10);
+    if (gTier != before)
+        BLOG("chg: thermal: bat %s C chg %s C: %s -> %s%s", t10(b1, bat), t10(b2, n.chgX10), kTierName[before], kTierName[gTier],
+            gGuardOn ? "" : " (gts8-chg-guard=0: logged only)");
+    // Faster charging: only with the guard on, a validated temperature, the normal tier, 15-38 C to start (12-40 C to stay)
+    // and a readable charger thermistor below 60 C (65 C to stay).
+    bool fast = gChgMode >= 1 && gGuardOn && n.input && regsOk && validated && gTier == kTierNormal && n.chgX10 != kNoTemp;
+    fast = fast && (gFast ? (bat >= 120 && bat < 400 && n.chgX10 < 650) : (bat >= 150 && bat < 380 && n.chgX10 < 600));
+    if (fast != gFast) {
+        BLOG("chg: fast: %s (mode %u, bat %s C, chg %s C, tier %s, temp %s)", fast ? "ON" : "off", gChgMode, t10(b1, bat), t10(b2, n.chgX10),
+            kTierName[gTier], validated ? "validated" : "not validated");
+        gFast = fast;
+    }
+    if (!gTempJudged && gTicks == 15) BLOG("chg: temp: no valid battery thermistor reading in 30 s: guard and fast charging stay off");
+    if (n.input && regsOk) {
+        const int origCc = gSavedCc >= 0 ? ccMaOf(gSavedCc) : n.ccMa, origIlim = gSavedIlim >= 0 ? ilimMaOf(gSavedIlim) : n.ilimMa;
+        int wantCc = -1, wantIlim = -1;
+        bool want9 = false;
+        const unsigned tier = gGuardOn ? gTier : kTierNormal;
+        if (tier == kTierHot && origCc > kHotCcMa) wantCc = kHotCcMa;
+        if (tier == kTierTaper && origCc > kTaperCcMa) wantCc = kTaperCcMa;
+        unsigned pos9 = 0;
+        // 5 V: what the source offers at 5 V (its 5 V PDO, else Rp 1.5 / 3.0 A), at most 3 A, and only if above the charger's own.
+        int src5 = gCaps.n ? pdoMa(gCaps.pdo[0]) : n.rp == 3 ? 3000 : n.rp == 2 ? 1500 : 0;
+        if (src5 > 3000) src5 = 3000;
+        const int ilim5 = src5 > origIlim ? src5 : -1;
+        if (gFast) {
+            wantCc = kFastCcMa;
+            pos9 = gChgMode >= 2 && !gPdFail ? pdFind9(gCaps) : 0;
+            if (pos9) {
+                want9 = true;
+                wantIlim = pdoMa(gCaps.pdo[pos9 - 1]) < kPd9IlimMa ? pdoMa(gCaps.pdo[pos9 - 1]) : kPd9IlimMa;
+                if (wantIlim < kPdPreIlimMa) {want9 = false; wantIlim = -1;}
+            }
+            if (!want9) wantIlim = ilim5;
+        }
+        // 9 V up: input limit to 500 mA first, then the request, then VBYP must reach 8-10 V with CHGIN valid; else back to 5 V
+        // for this attach. 9 V down: the 5 V PDO, VBYP back under 6.5 V.
+        if (want9 && gPdOurs != pos9) {
+            if (gSavedIlim < 0) gSavedIlim = c9 & 0x7f;
+            chgWriteIlim(ilimCodeOf(kPdPreIlimMa), "before 9 V");
+            pdRequest(pos9);
+            bool up = false;
+            const int v = pdWaitInput(8000, 10000, up);
+            if (up) {
+                gPdOurs = pos9;
+                BLOG("chg: pd: contract PDO %u: %d mV %d mA (VBYP %d mV)", pos9, pdoMv(gCaps.pdo[pos9 - 1]), pdoMa(gCaps.pdo[pos9 - 1]), v);
+            } else {
+                BLOG("chg: pd: 9 V not seen (VBYP %d mV): back to PDO 1, no 9 V until the cable is plugged again", v);
+                gPdFail = true;
+                pdRequest(1);
+                bool down = false;
+                pdWaitInput(4000, 6500, down);
+                want9 = false;
+                wantIlim = ilim5;
+            }
+        } else if (!want9 && (gPdOurs || (gPdEver && readVbypMv() > 6500)) && (!gStuckHigh || !(gTicks % 15))) {
+            if (gSavedIlim < 0) gSavedIlim = c9 & 0x7f;
+            chgWriteIlim(ilimCodeOf(kPdPreIlimMa), "before 5 V");
+            pdRequest(1);
+            bool down = false;
+            const int v = pdWaitInput(4000, 6500, down);
+            BLOG("chg: pd: contract PDO 1: 5000 mV (VBYP %d mV%s)", v, down ? "" : ", NOT back under 6.5 V: input limit stays 500 mA");
+            gPdOurs = 0;
+            gStuckHigh = !down;
+        }
+        // A source that stays above 6.5 V after our 5 V request: 500 mA input limit (4.5 W at 9 V) until it is back.
+        if (gStuckHigh) {
+            if (readVbypMv() <= 6500) {gStuckHigh = false; BLOG("chg: pd: input back under 6.5 V");}
+            else wantIlim = kPdPreIlimMa;
+        }
+        if (wantCc >= 0) {if (gSavedCc < 0) gSavedCc = c2 & 0x3f; chgWriteCc(ccCodeOf(wantCc), gFast ? "fast" : kTierName[tier]);}
+        else if (gSavedCc >= 0 && chgWriteCc(gSavedCc, "the charger's own value")) gSavedCc = -1;
+        if (wantIlim > 0) {if (gSavedIlim < 0) gSavedIlim = c9 & 0x7f; chgWriteIlim(ilimCodeOf(wantIlim), gStuckHigh ? "input above 6.5 V" : gPdOurs ? "fast, 9 V" : "fast, 5 V");}
+        else if (gSavedIlim >= 0 && chgWriteIlim(gSavedIlim, "the charger's own value")) gSavedIlim = -1;
+        const bool stop = tier == kTierStop;
+        if (stop != gChgStopped || (stop && (c0 & 1))) chgStop(stop, stop ? "thermal stop" : "thermal recovery");
+        // While our values are in place the charger's watchdog (if WDTEN) is fed here, so a stopped guard lets it expire and the
+        // charger fall back to its own settings.
+        if ((gSavedCc >= 0 || gSavedIlim >= 0) && (c0 & 0x10)) {
+            const int c6 = regRead(kCharger, 0xbd);
+            if (c6 >= 0) regWrite(kCharger, 0xbd, uint8_t((c6 & ~3) | 1));
+            if (!gWdtKick) {gWdtKick = true; BLOG("chg: charger watchdog on (WDTEN): fed every 2 s while our values are in place");}
+        }
+    } else if (!regsOk && (gSavedCc >= 0 || gSavedIlim >= 0 || gFast)) {
+        BLOG("chg: charger registers unreadable: fast off, the charger's own values back");
+        gFast = false;
+        chgRestore("read failure");
+    }
+    // The contract for the report.
+    if (gCaps.n && gCaps.sel >= 1 && gCaps.sel <= gCaps.n) {n.pdMv = pdoMv(gCaps.pdo[gCaps.sel - 1]); n.pdMa = pdoMa(gCaps.pdo[gCaps.sel - 1]);}
+    if (gPdOurs) {n.pdMv = pdoMv(gCaps.pdo[gPdOurs - 1]); n.pdMa = pdoMa(gCaps.pdo[gPdOurs - 1]);}
+    n.adapterMv = n.input ? (n.pdMv ? n.pdMv : 5000) : 0;
+    n.adapterMa = n.input ? (n.pdMa ? n.pdMa : n.rp == 3 ? 3000 : n.rp == 2 ? 1500 : 500) : 0;
+    n.tier = gTier; n.fast = gFast;
+    n.charging = n.input && n.chgDtls <= 3 && !gChgStopped;
+    if (!(gTicks % 5)) {
+        BLOG("soc %d.%d%% %d mV (avg %d) I %d mA (avg %d) cap %d/%d mAh nom %d design %d (raw %x) cyc %d tte %d ttf %d min | "
+            "T bat %s blkt %s chg %s fg %s%s C valid %d | in %d %s CNFG_00 %02x CC %d ILIM %d mA | pd %d mV %d mA | tier %s fast %d mode %u guard %u",
+            n.socX10 / 10, n.socX10 % 10, n.vcellMv, n.avgVcellMv, n.curMa, n.avgMa, n.repCapMah, n.fullCapMah, n.nomCapMah, n.designMah,
+            n.designRaw, n.cycles, n.tteMin, n.ttfMin, t10(b1, bat), t10(b2, n.blktX10), t10(b3, n.chgX10), t10(b4, n.fgTempX10),
+            n.fgTempHost ? "h" : "", int(validated), int(n.input), n.chgDtls <= 15 ? dtlsName(n.chgDtls) : "?", c0 & 0xff, n.ccMa, n.ilimMa,
+            n.pdMv, n.pdMa, kTierName[gTier], int(gFast), gChgMode, gGuardOn);
+        if (!n.fgOk) BLOG("fuel gauge (I2C 0x36) not readable");
+    }
+    IOLockLock(gBattLock);
+    n.seq = gBatt.seq + 1;
+    gBatt = n;
+    IOLockUnlock(gBattLock);
+}
 }  // namespace
 
 // ---- The host controller's provider and Apple's xHCI class (QcomDwc3.cpp, host role only) ----
@@ -907,6 +1403,95 @@ public:
     }
 };
 OSDefineMetaClassAndStructors(Gts8UsbXhci, AppleUSBXHCI)
+
+// ---- The battery as macOS sees it: an IOPMPowerSource (gts8-batt) ----
+// powerd matches IOPMPowerSource services (IOServiceMatching("IOPMPowerSource"), PowerManagement's BatteryTimeRemaining.c, from
+// memory of the open source; powerd itself is not on disk here) and reads the standard keys of IOPM.h from the registry each
+// time the source sends kIOPMMessageBatteryStatusHasChanged (IOPMPowerSource::updateStatus). CurrentCapacity / MaxCapacity are
+// percent (MaxCapacity 100) and AppleRawCurrentCapacity / AppleRawMaxCapacity mAh, as Apple Silicon's AppleSmartBattery publishes
+// them; Temperature is 0.01 C. The class is this board's own (not AppleSmartBattery, which the kernel collection's
+// AppleSmartBatteryManager defines). It is not in the power plane (the USB power-tree work hung there, v106/v107).
+class Gts8Battery : public IOPMPowerSource {
+    OSDeclareDefaultStructors(Gts8Battery)
+    void num(const char *key, long long value, unsigned bits = 32) {
+        const OSSymbol *k = OSSymbol::withCString(key);
+        OSNumber *v = OSNumber::withNumber(static_cast<unsigned long long>(value), bits);
+        if (k && v) setPSProperty(k, v);
+        OSSafeReleaseNULL(v);
+        OSSafeReleaseNULL(k);
+    }
+    void flag(const char *key, bool value) {
+        const OSSymbol *k = OSSymbol::withCString(key);
+        if (k) setPSProperty(k, value ? kOSBooleanTrue : kOSBooleanFalse);
+        OSSafeReleaseNULL(k);
+    }
+    void text(const char *key, const char *value) {
+        const OSSymbol *k = OSSymbol::withCString(key);
+        OSString *v = OSString::withCString(value);
+        if (k && v) setPSProperty(k, v);
+        OSSafeReleaseNULL(v);
+        OSSafeReleaseNULL(k);
+    }
+public:
+    void publish(const BattSnap &s);
+};
+OSDefineMetaClassAndStructors(Gts8Battery, IOPMPowerSource)
+
+void Gts8Battery::publish(const BattSnap &s) {
+    int pct = (s.socX10 + 5) / 10;
+    if (s.full) pct = 100;
+    pct = pct < 0 ? 0 : pct > 100 ? 100 : pct;
+    setBatteryInstalled(true);
+    setExternalConnected(s.input);
+    setExternalChargeCapable(s.input);
+    setIsCharging(s.charging);
+    setAtWarnLevel(false);
+    setAtCriticalLevel(false);
+    setCurrentCapacity(unsigned(pct));
+    setMaxCapacity(100);
+    setVoltage(unsigned(s.vcellMv > 0 ? s.vcellMv : 0));
+    setAmperage(s.avgMa);
+    setCycleCount(unsigned(s.cycles > 0 ? s.cycles : 0));
+    setLocation(0);
+    const int remaining = s.charging ? s.ttfMin : s.input ? 0 : s.tteMin;
+    setTimeRemaining(remaining >= 0 ? remaining : 65535);
+    num(kIOPMPSDesignCapacityKey, s.designMah);
+    num("AppleRawCurrentCapacity", s.repCapMah);
+    num("AppleRawMaxCapacity", s.fullCapMah);
+    num("NominalChargeCapacity", s.nomCapMah ? s.nomCapMah : s.fullCapMah);
+    num("AppleRawBatteryVoltage", s.vcellMv);
+    num("InstantAmperage", s.curMa);
+    num("AvgTimeToEmpty", !s.input && s.tteMin >= 0 ? s.tteMin : 65535);
+    num("AvgTimeToFull", s.charging && s.ttfMin >= 0 ? s.ttfMin : 65535);
+    num("InstantTimeToEmpty", !s.input && s.tteMin >= 0 ? s.tteMin : 65535);
+    if (s.batX10 != kNoTemp) num(kIOPMPSBatteryTemperatureKey, s.batX10 * 10);
+    num("PermanentFailureStatus", 0);
+    flag("FullyCharged", s.full);
+    text(kIOPMPSManufacturerKey, "Samsung");
+    text("DeviceName", "SM-X700 battery");
+    // Board diagnostics (ioreg -rc Gts8Battery): thermal tier, faster charging on, temperature validated.
+    text("Gts8ThermalTier", kTierName[s.tier & 3]);
+    flag("Gts8FastCharging", s.fast);
+    flag("Gts8TemperatureValidated", s.tempValid);
+    if (s.input) {
+        OSDictionary *d = OSDictionary::withCapacity(6);
+        if (d) {
+            OSNumber *watts = OSNumber::withNumber(uint64_t(s.adapterMv) * uint64_t(s.adapterMa) / 1000000, 32);
+            OSNumber *ma = OSNumber::withNumber(uint64_t(s.adapterMa), 32), *mv = OSNumber::withNumber(uint64_t(s.adapterMv), 32);
+            OSString *what = OSString::withCString(s.pdMv ? "pd charger" : "usb type-c");
+            if (watts) d->setObject(kIOPMPSAdapterDetailsWattsKey, watts);
+            if (ma) d->setObject(kIOPMPSAdapterDetailsAmperageKey, ma);
+            if (mv) d->setObject("AdapterVoltage", mv);
+            if (what) d->setObject(kIOPMPSAdapterDetailsDescriptionKey, what);
+            d->setObject("IsWireless", kOSBooleanFalse);
+            const OSSymbol *k = OSSymbol::withCString(kIOPMPSAdapterDetailsKey);
+            if (k) setPSProperty(k, d);
+            OSSafeReleaseNULL(k); OSSafeReleaseNULL(watts); OSSafeReleaseNULL(ma); OSSafeReleaseNULL(mv); OSSafeReleaseNULL(what);
+            d->release();
+        }
+    }
+    updateStatus();
+}
 
 namespace {
 Gts8UsbXhci *gHost;
@@ -1725,6 +2310,49 @@ void statsThread(void *, wait_result_t) {
         IOSleep(1000);
     }
 }
+// The publication thread: the power source once the late static initialisers ran and the gauge answered, then every 5 s (at
+// once when the input, the charging state or the percentage changes).
+void battThread(void *, wait_result_t) {
+    thread_set_thread_name(current_thread(), "gts8-battery");
+    Gts8Battery *ps = nullptr;
+    BattSnap last = {}, s = {};
+    unsigned since = 0, waited = 0;
+    bool told = false;
+    for (;;) {
+        IOSleep(1000);
+        IOLockLock(gBattLock);
+        s = gBatt;
+        IOLockUnlock(gBattLock);
+        if (!s.seq || !s.fgOk) continue;
+        if (!ps) {
+            if (!gStaticDone) {
+                if (++waited == 120 && !told) {told = true; BLOG("no power source for macOS: the late static initialisers did not run (USB host start failed)");}
+                continue;
+            }
+            ps = OSTypeAlloc(Gts8Battery);
+            if (!ps || !ps->init() || !ps->attach(IOService::getPlatform())) {
+                BLOG("power source could not be created");
+                OSSafeReleaseNULL(ps);
+                IOSleep(60000);
+                continue;
+            }
+            ps->publish(s);
+            ps->registerService();
+            last = s;
+            since = 0;
+            BLOG("power source published (Gts8Battery, an IOPMPowerSource): %d%% %s%s", (s.socX10 + 5) / 10,
+                s.input ? "on power" : "on battery", s.charging ? ", charging" : "");
+            continue;
+        }
+        const bool now = s.input != last.input || s.charging != last.charging || s.full != last.full ||
+                         (s.socX10 + 5) / 10 != (last.socX10 + 5) / 10;
+        if (now || ++since >= 5) {
+            ps->publish(s);
+            last = s;
+            since = 0;
+        }
+    }
+}
 void usbThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "gts8-usb");
     // After the touch start (the apps SMMU stream table has no lock between its users) and the root mount.
@@ -1747,6 +2375,20 @@ void usbThread(void *, wait_result_t) {
         LOG("cc: CONTROL1 COM_USB %s", gts8_usb_stats[25] == 0x109 ? "written" : "write failed");
         vbusPoll();
     }
+    // The battery (gts8-batt=0 turns it off): the ADC, the publication thread; battTick runs in the loop below every 2 s.
+    PE_parse_boot_argn("gts8-batt", &gBattOn, sizeof gBattOn);
+    PE_parse_boot_argn("gts8-chg", &gChgMode, sizeof gChgMode);
+    PE_parse_boot_argn("gts8-chg-guard", &gGuardOn, sizeof gGuardOn);
+    if (gChgMode > 2) gChgMode = 0;
+    if (i2c == 1 && gBattOn && (gBattLock = IOLockAlloc())) {
+        const bool adc = adcInit();
+        BLOG("start: gts8-chg=%u (0 charger defaults, 1 faster 5 V, 2 also 9 V PD), gts8-chg-guard=%u, thermistors %s", gChgMode, gGuardOn,
+             adc ? "on the PMK8350 ADC" : "NOT readable (no guard, no faster charging)");
+        thread_t bt = THREAD_NULL;
+        if (kernel_thread_start(battThread, nullptr, &bt) == KERN_SUCCESS) thread_deallocate(bt);
+    } else if (i2c == 1) {
+        gBattOn = 0;
+    }
     if (bringUp()) {
         // AppleUSBXHCI has no personality that matches here: its load runs its constructors and IOUSBHostFamily's.
         const OSReturn loaded = OSKextLoadKextWithIdentifier("com.apple.driver.usb.AppleUSBXHCI");
@@ -1757,6 +2399,7 @@ void usbThread(void *, wait_result_t) {
             gts8_usb_static_init();
             if (OSMetaClass::postModLoad(handle)) stage(-10);
             else {
+                gStaticDone = true;
                 stage(11);
                 const bool started = publishHost();
                 stage(started ? 12 : -11);
@@ -1784,8 +2427,10 @@ void usbThread(void *, wait_result_t) {
             }
         }
     }
+    unsigned battPolls = 0;
     for (;;) {
         if (i2c == 1) vbusPoll();
+        if (i2c == 1 && gBattOn && !(++battPolls % 4)) battTick();
         // hostStats runs on its own thread (statsThread): v106/v107 stopped here for good inside it (the power-tree pass's
         // addPowerChild / removePowerChild never returned), which also stopped the CC watch and the boost.
         for (unsigned i = 0; i < 25; ++i) {

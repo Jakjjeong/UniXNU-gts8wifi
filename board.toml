@@ -175,6 +175,10 @@ size_mib = 192
 # scripts/addon-add-firmware.py --bt) sent over QUP2 SE5 at 3.2 Mbaud, HCI Reset and BD_ADDR, all in the kernel log (gts8-bt:).
 # gts8-usb=1: the USB-C port as a USB 2 host (package/Gts8UsbHost.cpp): the MAX77705 drives VBUS (900 mA boost) when a sink is on the
 # cable, the DWC3 runs Apple's xHCI driver; every 10 s a gts8-usb: line in the kernel log.
+# The battery (the same file; gts8-batt=0 turns it off): the MAX77705 fuel gauge and the PMK8350 ADC's battery thermistors every 2 s,
+# a gts8-batt: line every 10 s, the battery published to macOS as an IOPMPowerSource (Gts8Battery) and a thermal guard that only lowers
+# CHG_CC (40/45 C) or stops charging (50 C; gts8-chg-guard=0 logs only). Faster charging is off by default: gts8-chg=1 (5 V, more
+# current) or 2 (also the 9 V PD contract), each only with a validated battery temperature between 15 and 38 C.
 kernel_args = ["debug=0x14e", "kt_fixed_zones=120", "-no_slto_panic", "use_contiguous_hint=0", "native-source-storage=1", "native-ufs-root=1", "native-ufs-diagnostics=1", "apfs-boot-shim=1", "gpu-addon=1", "timebase-hz=24000000", "timebase-user=1", "acm_fastsim=1", "cs-lazy=1", "disable-watchdogd=1", "boot-payload-release=1", "vmm-hide=adid,fairplayd,fairplaydeviceidentityd,akd", "aks=1", "offline-key-events=1", "sheng-aks=1", "sheng-aks-sls=3", "data-persist=2", "smp=1", "cpus=4", "armcpu-diagnostics=1", "gts8-late-graphics=1", "log=1", "msgbuf=1048576", "offline-legacy-register=1", "offline-legacy-gop=1", "offline-legacy-unit-scale=2", "offline-legacy-pm=1", "offline-legacy-validate=1", "offline-legacy-transfer=1", "offline-legacy-phase=4", "fb-half=2", "ethernet=1", "gts8-gpu=10", "vsync=60", "vsync-fixed=1", "vsync-always=1", "fb-gpu=1", "fb-bgra=1", "gts8-display-awake=1", "gts8-rotate=1", "gpu-owned-coherent=1", "gts8-gpu-stop=0", "offline-hid-input=1", "offline-hid-home=1", "touch-hid=1", "native-touch=1", "touch-pointer=1", "bluetooth=1", "no-lc=1", "gts8-usb=1", "gts8-sample=Music", "twrp-app=Chess", "twrp-after=900"]
 
 # WindowServer presents 8-bit BGRA instead of half float (sheng): QuartzCore's IOMFBDisplay::framebuffer_pixel_format (26C5035r,
@@ -206,6 +210,11 @@ roots = ["com.apple.AppleFSCompression.AppleFSCompressionTypeZlib", "com.apple.A
 # The arm64 kernel config is <xsmall>: CONFIG_VNODES 1024, and launchd's daemons were jetsammed for vnodes (reason 1:3).
 # PE_get_default("kern.maxvnodes") replaces it; (4.5 GiB / 64 KiB) + 1024 rounded down, as XNU sizes a Mac.
 "kern.maxvnodes" = 65536
+
+[os_overrides."macos-27.3-26C5035r".adt.product.u32]
+# The tablet has a battery: IOKit's IOPSPowerSourceSupported (26C5035r IOKit.framework) answers "InternalBattery" from /product
+# builtin-battery when it is given no power source snapshot; package/Gts8UsbHost.cpp publishes the battery itself (Gts8Battery).
+"builtin-battery" = 1
 
 [os_overrides."ipados-17.7.11-21H461".kernel.prelink]
 # alioth's root set (the profile's plus IOUSBDeviceFamily): build-gop-legacy-display.py checks the prelinked
