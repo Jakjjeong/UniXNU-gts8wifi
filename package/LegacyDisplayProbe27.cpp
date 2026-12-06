@@ -549,7 +549,7 @@ extern volatile int native_touch_ys[12] __attribute__((weak_import));
 extern char native_touch_stage_name[32] __attribute__((weak_import));
 extern volatile uint32_t native_hid_stage __attribute__((weak_import));
 extern volatile uint32_t native_hid_touch_status __attribute__((weak_import));
-extern volatile uint32_t gts8_usb_stats[58];   // Gts8UsbHost.cpp (gts8-usb=1)
+extern volatile uint32_t gts8_usb_stats[59];   // Gts8UsbHost.cpp (gts8-usb=1)
 void gts8_wifi_report(void) __attribute__((weak_import));   // Gts8WifiProbe.cpp (gts8-wifi=<n>)
 }
 extern "C" int sync(proc_t, void *, int32_t *) __attribute__((weak_import));
@@ -713,10 +713,10 @@ void gts8LogThread(void *, wait_result_t)
                 if (u[0] || u[16])
                     printf("gts8-usb: st=%d id=%x rails=%x gdsc=%x smmu=%x/%x eud=%x phy=%x xhci=%x irq=%u cmd=%x sts=%x port=%x/%x pm=%u "
                            "dev=%u last=%04x:%04x | i2c=%d id=%x cc=%x bc=%x mode=%x chgin=%x byp=%x ilim=%x prot=%x vbus=%u on=%u "
-                           "refused=%u sw=%x wdt=%u err=%u qsmmu=%x cc1=%x ccctl=%x ccw=%u int=%x fw=%x srcerr=%u autovbus=%u caught=%u boost_s=%u vb=%x iman=%x erdp=%x stale=%u bus=%x shim=%u/%u/%u/%u src=%x kick=%u/%u msd=%x\n",
+                           "refused=%u sw=%x wdt=%u err=%u qsmmu=%x cc1=%x ccctl=%x ccw=%u int=%x fw=%x srcerr=%u autovbus=%u caught=%u boost_s=%u vb=%x iman=%x erdp=%x stale=%u bus=%x shim=%u/%u/%u/%u src=%x kick=%u/%u msd=%x vbyp=%u\n",
                            (int)u[0], u[1], u[2], u[3], u[4], u[31], u[5], u[6], u[7], u[8], u[9], u[10], u[11], u[12], u[15],
                            u[13], u[14] >> 16, u[14] & 0xffff, (int)u[16], u[27], u[17], u[18], u[19], u[20], u[21], u[34], u[35],
-                           u[22], u[23], u[32], u[25], u[26], u[24], u[33], u[36], u[37], u[38], u[39], u[40], u[41], u[42], u[43], u[44], u[45], u[46], u[47], u[48], u[49], u[50], u[51], u[52], u[53], u[54], u[55], u[56], u[57]);
+                           u[22], u[23], u[32], u[25], u[26], u[24], u[33], u[36], u[37], u[38], u[39], u[40], u[41], u[42], u[43], u[44], u[45], u[46], u[47], u[48], u[49], u[50], u[51], u[52], u[53], u[54], u[55], u[56], u[57], u[58]);
             }
             // Wi-Fi (Gts8WifiProbe.cpp): PCIe link, MHI, firmware, interface, scan results and association.
             if (gts8_wifi_report) gts8_wifi_report();

@@ -67,8 +67,8 @@ void gts8_usb_static_init(void) __asm__("__GLOBAL__sub_I_Gts8UsbHost.cpp");
 // [44] seconds the boost has been on, [45] VBADC | DETAILS_02 << 8 | OTG_ILIM code << 16 with the boost on, [46] IMAN,
 // [47] ERDP low (bit 3 EHB), [50] coherence shim ring changes cleaned, [51] doorbells rung by it, [52] data buffers cleaned, [53] rings tracked, [54] nub sources registered | enabled << 8 | ever enabled << 16, [55] interrupter kicks by the
 // 1 ms watch, [56] kicks that found no handler for the interrupter,
-// [57] BOT drivers | UAS drivers << 8 | AppleUSBHub instances << 16 | IOMedia << 24, [48] event ring stale reads (cached TRB differed from memory), [49] GSBUSCFG0, [41] AttachSrcErr interrupts seen, [42] firmware auto VBUS (3 switched off at start, 4 write failed), [43] cc_SOURCE reads.
-volatile uint32_t gts8_usb_stats[58];
+// [57] BOT drivers | UAS drivers << 8 | AppleUSBHub instances << 16 | IOMedia << 24, [58] VBYP mV with the boost on, [48] event ring stale reads (cached TRB differed from memory), [49] GSBUSCFG0, [41] AttachSrcErr interrupts seen, [42] firmware auto VBUS (3 switched off at start, 4 write failed), [43] cc_SOURCE reads.
+volatile uint32_t gts8_usb_stats[59];
 }
 
 namespace {
@@ -516,6 +516,15 @@ void ccConfigure(const char *why) {
     LOG("cc: now CCCTRL1/2/3/CTRLREG3 %08x", gts8_usb_stats[37]);
 }
 
+// The fuel gauge's VBYP measurement in mV (MAX77705 FG at 0x36, VBYP_REG 0xB3, 16 bits little endian, 0.427246 mV a count:
+// max77705_fuelgauge.c max77705_fg_read_vbyp), or -1.
+constexpr uint8_t kFuelGauge = 0x36;
+int readVbypMv() {
+    uint8_t reg = 0xb3, d[2] = {};
+    if (!i2cXfer(kFuelGauge, &reg, 1, d, 2)) return -1;
+    const uint32_t w = uint32_t(d[0]) | uint32_t(d[1]) << 8;
+    return int(uint64_t(w) * 427246 / 1000000);
+}
 // ---- VBUS: the MAX77705's boost when the port firmware sees a sink ----
 bool gVbusOn, gLinkSeen;
 // OTG_ILIM code (1 = 900 mA), the last VBADC logged with the boost on, polls with a bypass overcurrent in a row.
@@ -685,7 +694,7 @@ void vbusPoll() {
             const int st1 = regRead(kUsbc, 0x06);
             gts8_usb_stats[45] = uint32_t(st1 >= 0 ? (st1 >> 4) & 15 : 0xff) | uint32_t(d2 & 0xff) << 8 | gIlim << 16;
             if (st1 >= 0 && ((st1 >> 4) & 15) != gLastVbadc) {
-                LOG("vbus: VBADC %d -> %d (DETAILS_02 %02x, ILIM code %u)", int(gLastVbadc), (st1 >> 4) & 15, d2 & 0xff, gIlim);
+                LOG("vbus: VBADC %d -> %d (DETAILS_02 %02x, ILIM code %u, VBYP %d mV)", int(gLastVbadc), (st1 >> 4) & 15, d2 & 0xff, gIlim, readVbypMv());
                 gLastVbadc = (st1 >> 4) & 15;
             }
             // Protection: VBUS above 5.5 V (VBADC >= 3) off at once; a bypass overcurrent (BYP_DTLS bit 0) held for 5 s off, as
@@ -702,27 +711,46 @@ void vbusPoll() {
                     gIlim = 3;
                 }
             }
-            // v83: one reading of VBADC 3 (5.5-6.5 V) right after the boost came on with a C device cut it; an overshoot. VBADC 3 must
-            // hold for two polls (500 ms); VBADC >= 4 (above 6.5 V) still cuts at once.
-            gOverTicks = vbadc >= 3 ? gOverTicks + 1 : 0;
-            // v85: the first VBADC after the boost read 4 (6.5-7.5 V) with CHGIN_DTLS 3 (valid, not over OVLO). VBADC >= 4 is now
-            // read again four times over 120 ms and cuts only if every reading stays >= 4; DETAILS_00 CHGIN_DTLS 2 (over OVLO) cuts at once.
+            // Over-voltage. v100: with only a 2.4G dongle behind the hub, VBADC read 4 and then 3 through 160 ms of our own boost
+            // (DETAILS_00 CHGIN valid, not over OVLO) although v83/v97/v98 read 2 with heavier loads: the MUIC's VBADC (Samsung's
+            // table: 2 = 4.5-5.5 V, 3 = 5.5-6.5 V, 4 = 6.5-7.5 V) does not follow the boost's output at light load. The decision is
+            // now the fuel gauge's VBYP measurement (FG 0x36 register 0xB3, 0.427246 mV a count, max77705_fg_read_vbyp), BYP being the
+            // node the OTG switch feeds VBUS from: above 6000 mV for two polls (500 ms), or above 6500 mV on four readings over
+            // 160 ms, cuts the boost. Only if VBYP cannot be read does VBADC decide as before (3 for 500 ms, >= 4 confirmed).
+            const int vbyp = readVbypMv();
+            gts8_usb_stats[58] = uint32_t(vbyp < 0 ? 0 : vbyp);
             bool high = false;
-            if (vbadc >= 4) {
-                high = true;
-                unsigned seen[4] = {};
-                for (unsigned i = 0; i < 4; ++i) {
-                    IOSleep(40);
-                    const int again = regRead(kUsbc, 0x06);
-                    seen[i] = again >= 0 ? (again >> 4) & 15 : 15;
-                    if (again >= 0 && seen[i] < 4) high = false;
+            if (vbyp >= 0) {
+                gOverTicks = vbyp > 6000 ? gOverTicks + 1 : 0;
+                if (vbyp > 6500) {
+                    high = true;
+                    int seen[4] = {};
+                    for (unsigned i = 0; i < 4; ++i) {IOSleep(40); seen[i] = readVbypMv(); if (seen[i] >= 0 && seen[i] <= 6500) high = false;}
+                    LOG("vbus: VBYP %d mV, then %d %d %d %d mV over 160 ms: %s", vbyp, seen[0], seen[1], seen[2], seen[3], high ? "stays high" : "a transient");
                 }
-                LOG("vbus: VBADC %u, then %u %u %u %u over 160 ms: %s", vbadc, seen[0], seen[1], seen[2], seen[3], high ? "stays high" : "a transient");
+                static int lastLogged = -10000;
+                if ((vbyp - lastLogged > 300 || lastLogged - vbyp > 300) && vbadc >= 3) {
+                    LOG("vbus: VBADC %u but VBYP %d mV (DETAILS_00 %02x): %s", vbadc, vbyp, d0 & 0xff, vbyp > 6000 ? "high" : "the boost's own output, kept");
+                    lastLogged = vbyp;
+                }
+            } else {
+                gOverTicks = vbadc >= 3 ? gOverTicks + 1 : 0;
+                if (vbadc >= 4) {
+                    high = true;
+                    unsigned seen[4] = {};
+                    for (unsigned i = 0; i < 4; ++i) {
+                        IOSleep(40);
+                        const int again = regRead(kUsbc, 0x06);
+                        seen[i] = again >= 0 ? (again >> 4) & 15 : 15;
+                        if (again >= 0 && seen[i] < 4) high = false;
+                    }
+                    LOG("vbus: VBYP unreadable; VBADC %u, then %u %u %u %u over 160 ms: %s", vbadc, seen[0], seen[1], seen[2], seen[3], high ? "stays high" : "a transient");
+                }
             }
             const bool ovlo = ((d0 >> 5) & 3) == 2;
             if (high || ovlo || gOverTicks >= 2 || gBypTicks >= 10) {
                 LOG("vbus: %s (VBADC %u, DETAILS_02 %02x): boost off, 30 s hold | USBC_STATUS1 %02x BC %02x CC_STATUS0 %02x DETAILS_00 %02x "
-                    "DETAILS_01 %02x CNFG_00 %02x CNFG_11 %02x CNFG_12 %02x", ovlo ? "CHGIN over OVLO" : vbadc >= 3 ? "VBUS above 5.5 V" : "bypass overcurrent for 5 s",
+                    "DETAILS_01 %02x CNFG_00 %02x CNFG_11 %02x CNFG_12 %02x", ovlo ? "CHGIN over OVLO" : (high || gOverTicks >= 2) ? "VBUS over-voltage" : "bypass overcurrent for 5 s",
                     vbadc, d2 & 0xff, st1 & 0xff, regRead(kUsbc, 0x08) & 0xff, cc & 0xff, d0 & 0xff, regRead(kCharger, 0xb4) & 0xff, c0 & 0xff,
                     regRead(kCharger, 0xc2) & 0xff, regRead(kCharger, 0xc3) & 0xff);
                 boost(false);
