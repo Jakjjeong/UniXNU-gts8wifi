@@ -261,6 +261,57 @@ extern "C" const OSMetaClass *native_source_storage_parent(void)
     return storageParent;
 }
 
+// ---- Data store status (for the log) ----------------------------------------------------------------------------------------------
+// The Data disk (NativeRamBlock) is the packed seed plus, with data-persist=2, a store window at the end of userdata that holds every page the
+// system changed (drivers/RamBlock/PersistOverlay.h, drivers/ShengUfs/NativeUfs.cpp). Once the Data volume is mounted (that opens the store),
+// and then every 120 s, one line:
+//   SourceStorage: Data store st=<n> <name> hdr=<h> ud+<first> n=<blocks> pages=<p> present=<pages in the store> wr=<pages written this boot>
+//                  cm=<commits> er=<errors> wb=<write back> fl=<flushes> vol=<1 volatile>/<MiB in memory>
+// st: 0 off, 1 blank (read-only probe), 2 resumed (an earlier boot's Data), 3 fresh (made anew: data-reset), 4 refused or failed, 5 degraded
+// after an I/O error, 6 resumed read-only, 7 kept (the store holds no Data of this seed; left untouched). ud+: the window's first 4096-byte
+// block counted from the start of userdata, n: its size in blocks. vol=1: no store this boot, changes live in memory (data-persist=0).
+extern "C" volatile uint32_t native_data_persist_state __attribute__((weak_import)), native_data_persist_header __attribute__((weak_import));
+extern "C" volatile uint64_t native_data_persist_pages __attribute__((weak_import)), native_data_persist_first_lba __attribute__((weak_import)),
+    native_data_persist_present __attribute__((weak_import)), native_data_persist_writes __attribute__((weak_import)),
+    native_data_persist_syncs __attribute__((weak_import)), native_data_persist_errors __attribute__((weak_import)),
+    native_data_flushes __attribute__((weak_import));
+extern "C" volatile uint32_t native_data_write_back __attribute__((weak_import)), native_data_volatile __attribute__((weak_import));
+extern "C" volatile uint64_t native_data_volatile_bytes __attribute__((weak_import));
+static void data_store_line(void)
+{
+    static const char *const names[] = {"off", "blank", "resumed", "fresh", "refused", "degraded", "resumed-ro", "kept"};
+    const uint32_t st = &native_data_persist_state ? native_data_persist_state : 0;
+    const uint64_t pages = &native_data_persist_pages ? native_data_persist_pages : 0;
+    const uint64_t first = &native_data_persist_first_lba ? native_data_persist_first_lba : 0;
+    uint32_t lun = 0;
+    uint64_t udFirst = 0, udBlocks = 0;
+    if (!&native_ufs_part_find || !native_ufs_part_find("userdata", &lun, &udFirst, &udBlocks) || first < udFirst) udFirst = 0;
+    printf("SourceStorage: Data store st=%u %s hdr=%u ud+%llu n=%llu pages=%llu present=%llu wr=%llu cm=%llu er=%llu wb=%u fl=%llu "
+           "vol=%u/%lluMiB\n",
+           st, st < sizeof(names) / sizeof(names[0]) ? names[st] : "?", &native_data_persist_header ? native_data_persist_header : 9,
+           (unsigned long long)(first ? first - udFirst : 0),
+           (unsigned long long)(first ? 1 + (pages + 32767) / 32768 + pages : 0), (unsigned long long)pages,
+           (unsigned long long)(&native_data_persist_present ? native_data_persist_present : 0),
+           (unsigned long long)(&native_data_persist_writes ? native_data_persist_writes : 0),
+           (unsigned long long)(&native_data_persist_syncs ? native_data_persist_syncs : 0),
+           (unsigned long long)(&native_data_persist_errors ? native_data_persist_errors : 0),
+           &native_data_write_back ? native_data_write_back : 0, (unsigned long long)(&native_data_flushes ? native_data_flushes : 0),
+           &native_data_volatile ? native_data_volatile : 0,
+           (unsigned long long)((&native_data_volatile_bytes ? native_data_volatile_bytes : 0) >> 20));
+}
+static void data_store_report(void *, wait_result_t)
+{
+    // The store opens when the Data volume is mounted (about 50 s into a boot); wait for that, at most 10 min.
+    for (unsigned waited = 0; waited < 600; ++waited) {
+        if ((&native_data_persist_state && native_data_persist_state) || (&native_data_volatile && native_data_volatile)) break;
+        IOSleep(1000);
+    }
+    for (;;) {
+        data_store_line();
+        IOSleep(120000);
+    }
+}
+
 // The Data seed the loader placed in /chosen/memory-map. Its disk starts after UFS, whose store window
 // keeps the changed pages of the seed when the board enables persistence.
 static void start_data_disk(IOService *provider)
@@ -274,6 +325,8 @@ static void start_data_disk(IOService *provider)
     const char *step = !disk->init() ? "init" : !disk->attach(provider) ? "attach" : !disk->start(provider) ? "start" : nullptr;
     if (step) panic("SourceStorage: Data disk %s failed", step);
     printf("SourceStorage: Data disk started\n");
+    thread_t report;
+    if (kernel_thread_start(data_store_report, nullptr, &report) == KERN_SUCCESS) thread_deallocate(report);
 }
 
 extern "C" void native_source_storage_start(void)

@@ -1,0 +1,144 @@
+diff --git a/drivers/RamBlock/NativeRamBlock.cpp b/drivers/RamBlock/NativeRamBlock.cpp
+index 070c60b..81a937c 100644
+--- a/drivers/RamBlock/NativeRamBlock.cpp
++++ b/drivers/RamBlock/NativeRamBlock.cpp
+@@ -62,6 +62,10 @@ volatile uint32_t native_data_write_back = 0;
+ volatile uint64_t native_data_persist_pages = 0, native_data_persist_loaded = 0, native_data_persist_writes = 0,
+                   native_data_persist_syncs = 0, native_data_persist_errors = 0, native_data_persist_first_lba = 0,
+                   native_data_persist_present = 0;
++// A disk above 2 GiB whose store is not open read-write (data-persist=0, or the store refused, kept or failed) runs volatile: the pages it
++// changes stay in memory and are lost at restart. 1 while it does; its resident changed bytes; page allocations refused at the limit.
++volatile uint32_t native_data_volatile = 0;
++volatile uint64_t native_data_volatile_bytes = 0, native_data_volatile_refused = 0;
+ }
+ 
+ class NativeRamBlock : public IOBlockStorageDevice {
+@@ -202,6 +206,41 @@ class NativeRamBlock : public IOBlockStorageDevice {
+     }
+   };
+   IOReturn directReadWrite(IOMemoryDescriptor *buffer, uint64_t offset, uint64_t bytes, uint64_t *actual, uint64_t *waited);
++  // The volatile layer of a big disk (native_data_volatile): changed pages by index in leaves of kLeafPages, each made on its first write
++  // from the seed page (or zeros), at most kVolatileLimit bytes. Only used under the gate, once attachStore left the disk without direct mode.
++  static constexpr uint64_t kLeafPages = 512, kVolatileLimit = 2ULL << 30;
++  uint8_t ***vol = nullptr;
++  uint64_t volLeaves = 0;
++  uint8_t *volatilePage(uint64_t i, bool make, bool *noMemory) {
++    if (!vol) {
++      if (!make) return nullptr;
++      volLeaves = (big.bytes / 4096 + kLeafPages - 1) / kLeafPages;
++      vol = static_cast<uint8_t ***>(IOMallocZero(volLeaves * sizeof(uint8_t **)));
++      if (!vol) { volLeaves = 0; *noMemory = true; return nullptr; }
++    }
++    if (i / kLeafPages >= volLeaves) return nullptr;
++    uint8_t **leaf = vol[i / kLeafPages];
++    if (!leaf) {
++      if (!make) return nullptr;
++      leaf = static_cast<uint8_t **>(IOMallocZero(kLeafPages * sizeof(uint8_t *)));
++      if (!leaf) { *noMemory = true; return nullptr; }
++      vol[i / kLeafPages] = leaf;
++    }
++    uint8_t *page = leaf[i % kLeafPages];
++    if (!page && make) {
++      if (native_data_volatile_bytes + 4096 > kVolatileLimit) {
++        __atomic_fetch_add(&native_data_volatile_refused, 1, __ATOMIC_RELAXED);
++        *noMemory = true;
++        return nullptr;
++      }
++      page = static_cast<uint8_t *>(IOMallocZero(4096));
++      if (!page) { *noMemory = true; return nullptr; }
++      if (const uint8_t *seed = big.find(i)) memcpy(page, seed, 4096);
++      leaf[i % kLeafPages] = page;
++      native_data_volatile_bytes += 4096;
++    }
++    return page;
++  }
+   void persistFailed() { overlay.active = false; native_data_persist_state = 5; __atomic_fetch_add(&native_data_persist_errors, 1, __ATOMIC_RELAXED); }
+ public:
+   // Called once, before the Data volume is mounted (native_ram_block_volume_seed): open the store window, put the pages that
+@@ -217,7 +256,9 @@ public:
+     if (storeAttached) { IOLockUnlock(gate); return; }
+     storeAttached = true;
+     unsigned mode = &native_ufs_store_mode ? native_ufs_store_mode() : 0;
+-    if (mode && (sparse.pages || isBig) && &native_ufs_store_open && &native_ufs_store_read && &native_ufs_store_write &&
++    // A big disk opens its store only read-write (data-persist=2): the read-only probe's loader fills sparse.pages, which it does not have.
++    if (isBig && mode == 1) IOLog("NativeRamBlock: a disk above 2 GiB opens its store only with data-persist=2\n");
++    if (mode && (sparse.pages || (isBig && mode == 2)) && &native_ufs_store_open && &native_ufs_store_read && &native_ufs_store_write &&
+         &native_ufs_store_sync && &native_ufs_store_gpt_check) {
+       uint64_t pages = (isBig ? big.bytes : sparse.bytes) / 4096, first = 0;
+       const char *why = "";
+@@ -308,6 +349,11 @@ public:
+         native_data_persist_gpt_after = native_ufs_store_gpt_check();
+       }
+     }
++    if (isBig && !direct) {
++      native_data_volatile = 1;
++      IOLog("NativeRamBlock: the %llu GiB Data disk is volatile this boot (store state %u): changes stay in memory\n",
++            (unsigned long long)(big.bytes >> 30), native_data_persist_state);
++    }
+     IOLockUnlock(gate);
+   }
+ 
+@@ -470,7 +516,7 @@ IOReturn NativeRamBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 blo
+   uint64_t actual;bool noMemory=false;
+   if(isBig && !direct) {
+     // Before the store is attached (APFS probes the disk for its volume UUID long before the kernel asks for the Data volume, which is what
+-    // attaches the store) a disk this size is read from its seed alone; it has no volatile mode, so writes wait.
++    // attaches the store) a disk this size is read from its seed alone and writes wait; after it, they go to the store or to the volatile layer.
+     if(buffer->getDirection()==kIODirectionIn) {
+       struct SeedReadOps {
+         IOMemoryDescriptor *buffer;
+@@ -481,7 +527,9 @@ IOReturn NativeRamBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 blo
+       while(done<bytes) {
+         uint64_t at=offset+done,index=at/4096,skip=at&4095,n=4096-skip;
+         if(n>bytes-done)n=bytes-done;
+-        const uint8_t *page=big.find(index);
++        bool unused=false;
++        const uint8_t *page=volatilePage(index,false,&unused);
++        if(!page)page=big.find(index);
+         uint64_t got=rops.copy(done,(page?page:zero)+skip,n);
+         done+=got;if(got!=n)break;
+       }
+@@ -492,6 +540,27 @@ IOReturn NativeRamBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 blo
+       completion->action(completion->target,completion->parameter,early,done);
+       return kIOReturnSuccess;
+     }
++    if(storeAttached) {
++      // The store is not open read-write this boot: writes go to the volatile layer (native_data_volatile).
++      uint64_t done=0,offset=block*512;
++      while(done<bytes) {
++        uint64_t at=offset+done,index=at/4096,skip=at&4095,n=4096-skip;
++        if(n>bytes-done)n=bytes-done;
++        uint8_t *page=volatilePage(index,true,&noMemory);
++        if(!page)break;
++        uint64_t got=buffer->readBytes(done,page+skip,n);
++        done+=got;if(got!=n)break;
++      }
++      __atomic_fetch_add(&native_ram_block_writes,1,__ATOMIC_RELAXED);
++      __atomic_fetch_add(&native_data_io_writes,1,__ATOMIC_RELAXED);
++      __atomic_fetch_add(&native_data_io_write_bytes,done,__ATOMIC_RELAXED);
++      IOReturn status=done==bytes?kIOReturnSuccess:noMemory?kIOReturnNoMemory:kIOReturnIOError;
++      if(status)__atomic_fetch_add(&native_ram_block_failures,1,__ATOMIC_RELAXED);
++      native_ram_block_resident_bytes=big.resident+native_data_volatile_bytes;
++      IOLockUnlock(gate);
++      completion->action(completion->target,completion->parameter,status,done);
++      return kIOReturnSuccess;
++    }
+     IOLockUnlock(gate);return kIOReturnNotReady;
+   }
+   if(sparse.pages||isBig){
+@@ -609,6 +678,15 @@ void NativeRamBlock::free()
+   for (unsigned k = 1; k < stageCount; ++k) { IOFree(stagePool[k], kStagePages * persist::kBlock); stagePool[k] = nullptr; }
+   stageCount = 0;
+   if (stage) { IOFree(stage, kStagePages * persist::kBlock); stage = nullptr; }
++  if (vol) {
++    for (uint64_t l = 0; l < volLeaves; ++l) {
++      if (!vol[l]) continue;
++      for (uint64_t k = 0; k < kLeafPages; ++k) if (vol[l][k]) IOFree(vol[l][k], 4096);
++      IOFree(vol[l], kLeafPages * sizeof(uint8_t *));
++    }
++    IOFree(vol, volLeaves * sizeof(uint8_t **));
++    vol = nullptr; volLeaves = 0;
++  }
+   if (isBig) {
+     for (uint64_t k = 0; k < big.count; ++k) IOFree(big.page[k], 4096);
+     if (big.index) IOFree(big.index, (big.capacity ? big.capacity : 1) * sizeof(uint64_t));

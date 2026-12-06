@@ -1514,6 +1514,9 @@ uint64_t gLogRegionFirst, gLogRegionBlocks;
 // is unused. log-reserve=<MiB>, default 1024; 0 gives all the room to Data and is only accepted with the log off. The store's place
 // depends on it, so an image keeps one value for its whole life (a different value moves the store: the old one is read as blank).
 constexpr uint32_t kDefaultReserveMiB = 1024;
+// gts8wifi: the raw firmware table (GTS8FW01, package/Gts8WifiFile.c) starts this many blocks (512 MiB) before the end of userdata, inside the
+// reserve. A smaller log-reserve would put the store over it, so the store is refused then, whatever the log does.
+constexpr uint64_t kFirmwareTailBlocks = 131072;
 static uint64_t reserveBlocks (void)
 {
   static int64_t cached = -1;
@@ -1551,7 +1554,8 @@ extern "C" int native_ufs_store_open (uint64_t blocks, uint64_t *firstLba, const
     uint64_t partition = gStoreGeometry.last - gStoreGeometry.first + 1;
     uint64_t imageBlocks = (gStoreGeometry.imageBytes + 4095) / 4096;
     const uint64_t reserve = reserveBlocks ();
-    if (!blocks || reserve >= partition || blocks > partition - reserve) reason = "size";
+    if (reserve < kFirmwareTailBlocks) reason = "reserve below the firmware table";
+    else if (!blocks || reserve >= partition || blocks > partition - reserve) reason = "size";
     else if (partition - blocks - reserve < imageBlocks + 1024) reason = "overlaps the root image";
     else {
       // The reserve at the end of the partition belongs to the diagnostic log (its last 32 MiB, with the export region below them);
