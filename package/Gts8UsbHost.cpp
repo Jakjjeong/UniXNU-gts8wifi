@@ -3211,6 +3211,9 @@ void usbThread(void *, wait_result_t) {
     for (;;) {
         if (i2c == 1) vbusPoll();
         if (i2c == 1 && gBattOn && !(++battPolls % 4)) battTick();
+        // ap_therm every round (about 0.5 s) for the thermal governor (LegacyDisplayProbe27.cpp, gts8-therm:); the ADC is only used
+        // from this thread.
+        if (i2c == 1 && gBattOn) gts8_ap_therm_x10 = thmTemp(kThmAp, adcUv(adcConvert(0x144)));
         // hostStats runs on its own thread (statsThread): v106/v107 stopped here for good inside it (the power-tree pass's
         // addPowerChild / removePowerChild never returned), which also stopped the CC watch and the boost.
         // ccwatch=<ms> (default 20): the CC / source watch interval; the VBUS and battery polls stay every 25 rounds.

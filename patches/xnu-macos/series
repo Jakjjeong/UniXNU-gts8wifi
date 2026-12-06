@@ -27,3 +27,7 @@ gts8-idle-poll.patch
 # Bring-up, log only: gts8_thread_report() prints every 30 s the threads that used the most CPU time since the last
 # report, the totals (kernel_task, idle threads, interrupts) and what each core runs now (gts8-cpu: lines).
 gts8-cpu-report.patch
+# The big cores start capped: before the first core of EPSS domain 1 (cpu@400-600, A710) or 2 (cpu@700, X2) is started, the
+# highest non-turbo LUT row at or below bigcap=<MHz> / x2cap=<MHz> (default 1200 each) is voted; the board's thermal
+# governor (gts8-therm:) takes over afterwards. cpus=4 keeps the four A510 cores only.
+gts8-cpu-prestart.patch

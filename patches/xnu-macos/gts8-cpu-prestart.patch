@@ -1,0 +1,83 @@
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -169,7 +169,7 @@
+ {
+ 	static uint64_t last_at, last_wfi[MAX_CPUS], last_ticks[MAX_CPUS], last_polled[MAX_CPUS], last_spun[MAX_CPUS],
+ 	    last_irq[MAX_CPUS], last_timer[MAX_CPUS];
+-	char line[640];
++	char line[1024];
+ 	const uint64_t now = mach_absolute_time(), span = last_at != 0 ? now - last_at : 0;
+ 	int used = snprintf(line, sizeof(line), "gts8-ipi: idle poll=%uus flush=%u", gts8_idle_poll_us, gts8_idle_flush ? 1 : 0);
+ 	const int max_cpu = ml_get_max_cpu_number();
+@@ -193,6 +193,62 @@
+ 	printf("%s\n", line);
+ }
+ 
++/*
++ * gts8wifi (UniXNU, SM8450): the big cores start capped. cpu@400-600 (Cortex-A710) are EPSS frequency domain 1 and cpu@700
++ * (Cortex-X2) domain 2 (vendor DT qcom,cpufreq-hw, "qcom,cpufreq-hw-epss", windows 0x17d92000 and 0x17d93000). Nothing in
++ * macOS votes their frequency, so before the first core of a big domain is started (cpu_start, before the CPU driver's PSCI
++ * CPU_ON) the highest non-turbo LUT row at or below bigcap=<MHz> (A710, default 1200) / x2cap=<MHz> (X2, default 1200) is voted
++ * through perf_state as Linux's qcom-cpufreq-hw target_index does (+4 per further core with per-core DCVS, dcvs_ctrl bit 0).
++ * The board's thermal governor (LegacyDisplayProbe27.cpp, gts8-therm:) takes over the votes later. gts8_epss_prestart[d]:
++ * (row + 1) << 24 | kHz voted, 0 none, 0xff000000 nothing at or below the cap.
++ */
++static TUNABLE(uint32_t, gts8_cap_big_mhz, "bigcap", 1200);
++static TUNABLE(uint32_t, gts8_cap_x2_mhz, "x2cap", 1200);
++uint32_t gts8_epss_prestart[3];
++
++static void
++gts8_cpu_prestart(uint32_t phys)
++{
++	const uint32_t core = (phys >> 8) & 0xff;
++	const unsigned domain = core < 4 ? 0 : core < 7 ? 1 : 2;
++	const unsigned cores = domain == 1 ? 3 : 1;
++	if (domain == 0 || core > 7 || (phys & 0xff00ffU) != 0 || gts8_epss_prestart[domain] != 0) {
++		return;
++	}
++	const vm_offset_t va = ml_io_map(0x17d91000ULL + 0x1000ULL * domain, 0x1000);
++	if (va == 0) {
++		return;
++	}
++	const uint32_t cap_khz = (domain == 1 ? gts8_cap_big_mhz : gts8_cap_x2_mhz) * 1000;
++	int best = -1;
++	uint32_t best_khz = 0, prev = 0;
++	for (unsigned i = 0; i < 40; i++) {
++		const uint32_t row = *(volatile uint32_t *)(va + 0x100 + 4 * i);
++		const uint32_t khz = (row >> 30) ? 19200 * (row & 0xff) : 300000;
++		if (i > 0 && khz == prev) {
++			break;
++		}
++		prev = khz;
++		if (((row >> 16) & 7) == 1 || khz > cap_khz) {
++			continue;
++		}
++		if (khz >= best_khz) {
++			best = (int)i;
++			best_khz = khz;
++		}
++	}
++	if (best < 0) {
++		gts8_epss_prestart[domain] = 0xff000000U;
++		return;
++	}
++	const bool per_core = (*(volatile uint32_t *)(va + 0xb0) & 1) != 0;
++	for (unsigned c = 0; c < (per_core ? cores : 1); c++) {
++		*(volatile uint32_t *)(va + 0x320 + 4 * c) = (uint32_t)best;
++	}
++	__builtin_arm_dsb(DSB_SY);
++	gts8_epss_prestart[domain] = ((uint32_t)(best + 1) << 24) | best_khz;
++}
++
+ #define CPUPM_IDLE_WFE 0x5310300
+ #define CPUPM_IDLE_TIMER_WFE 0x5310304
+ 
+@@ -1060,6 +1116,7 @@
+ #endif
+ #endif /* CONFIG_SPTM */
+ 
++		gts8_cpu_prestart(cpu_data_ptr->cpu_phys_id);
+ 		PE_cpu_start_internal(cpu_data_ptr->cpu_id, (vm_offset_t)NULL, (vm_offset_t)NULL);
+ 
+ 	}

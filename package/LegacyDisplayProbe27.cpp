@@ -640,92 +640,217 @@ void twrpCheck()
 }
 extern "C" volatile int gts8_ap_therm_x10 __attribute__((weak_import));    // Gts8UsbHost.cpp, 0.1 C
 extern "C" volatile int gts8_chg_therm_x10 __attribute__((weak_import));
+extern "C" uint32_t gts8_epss_prestart[3] __attribute__((weak_import));     // XNU gts8-cpu-prestart.patch
+extern "C" void thread_set_thread_name(thread_t, const char *);
 namespace {
-// CPU frequency of the cores macOS runs on (gts8-freq:). cpus=4 runs cpu@0..cpu@300 (MPIDR 0x0..0x300), the Cortex-A510 cluster:
-// EPSS frequency domain 0 of the vendor DT's qcom,cpufreq-hw node ("qcom,cpufreq-hw-epss", freq-domain0 at 0x17d91000, all four
-// cores in qcom,freq-domain <.. 0 4>). Registers as qcom-cpufreq-hw's epss data: 0x0 enable, 0x20 domain state (bits 7:0 the L
-// value now, x 19.2 MHz), 0xb0 dcvs_ctrl (bit 0: one perf-state row per core), 0x100 the frequency LUT (4-byte rows: 31:30
-// source, 0 = GPLL0/2 300 MHz; 18:16 core count, 1 = turbo; 7:0 L value; the table ends at a repeated frequency), 0x200 the
-// voltage LUT (11:0 mV), 0x320 perf state (the LUT row voted, + 4 per further core with per-core DCVS). No OS votes here, so the
-// domain stays where the boot loader left it. cpucap=<MHz> (default 1200; 0 = read only): once, about 50 s after boot, if the
-// domain runs above the cap, vote the highest non-turbo row at or below it, as Linux's target_index does. Only a lower frequency
-// is ever voted. The LUT and the state go to the log once, the state with ap_therm / the charger thermistor every 30 s.
-constexpr uint64_t kEpssDomain0 = 0x17d91000;
+// CPU frequency and the thermal governor (gts8-freq:, gts8-therm:). EPSS (vendor DT qcom,cpufreq-hw, "qcom,cpufreq-hw-epss") has
+// three frequency domains: 0 cpu@0-300 (Cortex-A510, 0x17d91000), 1 cpu@400-600 (Cortex-A710, 0x17d92000), 2 cpu@700 (Cortex-X2,
+// 0x17d93000). Registers as qcom-cpufreq-hw's epss data: 0x0 enable, 0x20 domain state (bits 7:0 the L value now, x 19.2 MHz),
+// 0xb0 dcvs_ctrl (bit 0: one perf-state row per core), 0x100 the frequency LUT (4-byte rows: 31:30 source, 0 = GPLL0/2 300 MHz;
+// 18:16 core count, 1 = turbo; 7:0 L value; the table ends at a repeated frequency), 0x200 the voltage LUT (11:0 mV), 0x320 perf
+// state (the LUT row voted, + 4 per further core with per-core DCVS). Nothing else in macOS votes.
+//
+// The governor (thread gts8-therm, every 500 ms; therm=0 turns it off and leaves the boot-time caps) reads ap_therm (Gts8UsbHost.cpp,
+// about every 0.5 s) and the CPU die sensors of TSENS0 (0x0c263000, vendor DT thermal zones: sensors 1-4 cpuss-0..3, the A510
+// cluster; 5-13 cpu-1-0..8, the A710/X2 cores; TM_Sn_STATUS 0xa0 + 4 n: bits 11:0 the temperature in 0.1 C, bit 21 valid) and
+// keeps each domain's vote at or below its ceiling: cpucap=<MHz> (A510, default 1200), bigcap / x2cap (default 1200, the same
+// values XNU voted before the big cores started). Thresholds from thermhot=<C> (default 46 C on ap_therm):
+//   ap >= hot or big die >= 75 C        hot: every 500 ms one LUT row lower on the big domains, to their lowest row
+//   ap >= hot+4 or die >= 85 C          critical: big domains at their lowest row at once, the A510 at 729 MHz or below
+//   ap >= hot+9 or die >= 95 C          emergency: every domain at its lowest row
+//   ap < hot-2 and die < 70 C           cool: every 5 s one row higher, back up to the ceiling
+// An unreadable ap_therm and die counts as hot. Every change of a vote and of the state is logged, and a summary every 30 s.
+constexpr uint64_t kEpssBase = 0x17d91000, kTsens0 = 0x0c263000;
 constexpr uint32_t kEpssXoKHz = 19200;
-IOMemoryMap *gEpssMap;
-uintptr_t gEpss;
-int gEpssVoted = -1;
-uint32_t gEpssBeforeKHz;
-uint32_t epssRd(uint32_t reg) {return *reinterpret_cast<volatile uint32_t *>(gEpss + reg);}
-uint32_t epssRowKHz(uint32_t row) {return (row >> 30) ? kEpssXoKHz * (row & 0xff) : 300000;}
-uint32_t epssNowKHz() {return (epssRd(0x20) & 0xff) * kEpssXoKHz;}
+constexpr int kNoTemp = -10000;
+struct EpssDomain {
+    uintptr_t va;
+    unsigned cores, rows, ceiling, minRow;
+    uint32_t khz[40];
+    bool turbo[40];
+    int voted;
+};
+EpssDomain gDom[3];
+uintptr_t gTsens;
+unsigned gHotX10 = 460;
+volatile int gThermState;                    // 0 normal, 1 hot, 2 critical, 3 emergency
+volatile int gBigDieX10 = kNoTemp, gLitDieX10 = kNoTemp;
+const char *const kThermStateName[4] = {"normal", "hot", "critical", "EMERGENCY"};
+uint32_t mmioRd(uintptr_t va, uint32_t reg) {return *reinterpret_cast<volatile uint32_t *>(va + reg);}
+uintptr_t mapRange(uint64_t pa, uint64_t len) {
+    IODeviceMemory *memory = IODeviceMemory::withRange(pa, len);
+    IOMemoryMap *map = memory ? memory->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+    if (memory) memory->release();
+    return map ? uintptr_t(map->getVirtualAddress()) : 0;   // kept for the platform's lifetime
+}
+uint32_t epssNowKHz(const EpssDomain &d) {return (mmioRd(d.va, 0x20) & 0xff) * kEpssXoKHz;}
 void tenths(char *b, size_t n, int v) {
-    if (v <= -10000) snprintf(b, n, "--");
+    if (v <= kNoTemp) snprintf(b, n, "--");
     else snprintf(b, n, "%s%d.%d", v < 0 ? "-" : "", (v < 0 ? -v : v) / 10, (v < 0 ? -v : v) % 10);
 }
-void gts8FreqStep()
+// The LUT, its highest non-turbo row at or below capMHz (the ceiling) and its lowest row; logged once.
+void epssLoad(unsigned i, unsigned capMHz) {
+    EpssDomain &d = gDom[i];
+    d.cores = i == 1 ? 3 : i == 0 ? 4 : 1;
+    d.voted = -1;
+    d.va = mapRange(kEpssBase + 0x1000 * i, 0x1000);
+    if (!d.va) {printf("gts8-freq: d%u not mapped\n", i); return;}
+    char line[700];
+    int n = snprintf(line, sizeof line, "gts8-freq: d%u enable=%x state=%x (%u MHz) dcvs_ctrl=%x perf_state=%x/%x/%x/%x | LUT", i,
+                     mmioRd(d.va, 0x0), mmioRd(d.va, 0x20), epssNowKHz(d) / 1000, mmioRd(d.va, 0xb0), mmioRd(d.va, 0x320),
+                     mmioRd(d.va, 0x324), mmioRd(d.va, 0x328), mmioRd(d.va, 0x32c));
+    uint32_t prev = 0;
+    int best = -1;
+    for (unsigned r = 0; r < 40; ++r) {
+        const uint32_t row = mmioRd(d.va, 0x100 + 4 * r), khz = (row >> 30) ? kEpssXoKHz * (row & 0xff) : 300000;
+        if (r > 0 && khz == prev) break;
+        prev = khz;
+        d.rows = r + 1;
+        d.khz[r] = khz;
+        d.turbo[r] = ((row >> 16) & 7) == 1;
+        if (!d.turbo[r] && khz <= capMHz * 1000 && (best < 0 || khz >= d.khz[best])) best = int(r);
+        if (n > 0 && n < int(sizeof line))
+            n += snprintf(line + n, sizeof line - n, " %u:%u%s/%umV", r, khz / 1000, d.turbo[r] ? "t" : "", mmioRd(d.va, 0x200 + 4 * r) & 0xfff);
+    }
+    d.minRow = 0;
+    for (unsigned r = 1; r < d.rows; ++r) if (d.khz[r] < d.khz[d.minRow]) d.minRow = r;
+    d.ceiling = best < 0 ? d.minRow : unsigned(best);
+    printf("%s | ceiling row %u (%u MHz)\n", line, d.ceiling, d.khz[d.ceiling] / 1000);
+    if (i && &gts8_epss_prestart && gts8_epss_prestart[i])
+        printf("gts8-freq: d%u voted before its cores started: row %d (%u MHz)\n", i, int(gts8_epss_prestart[i] >> 24) - 1,
+               gts8_epss_prestart[i] & 0xffffff);
+}
+void epssVote(unsigned i, unsigned row, const char *why) {
+    EpssDomain &d = gDom[i];
+    if (!d.va || row >= d.rows || int(row) == d.voted) return;
+    const bool perCore = mmioRd(d.va, 0xb0) & 1;
+    for (unsigned c = 0; c < (perCore ? d.cores : 1u); ++c) {
+        *reinterpret_cast<volatile uint32_t *>(d.va + 0x320 + 4 * c) = row;
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+    char a[16], b[16], l[16];
+    tenths(a, sizeof a, &gts8_ap_therm_x10 ? gts8_ap_therm_x10 : kNoTemp);
+    tenths(b, sizeof b, gBigDieX10);
+    tenths(l, sizeof l, gLitDieX10);
+    printf("gts8-therm: d%u row %d -> %u (%u MHz, was %u MHz now) %s | ap %s big %s lit %s C\n", i, d.voted, row, d.khz[row] / 1000,
+           epssNowKHz(d) / 1000, why, a, b, l);
+    d.voted = int(row);
+}
+// One row lower or higher in frequency than the vote (the LUT ascends; turbo rows are skipped).
+unsigned rowStep(const EpssDomain &d, int from, int dir, unsigned limit) {
+    int r = from < 0 ? int(d.ceiling) : from;
+    for (int t = r + dir; t >= 0 && t < int(d.rows); t += dir) {
+        if (d.turbo[t]) continue;
+        if (dir > 0 && d.khz[t] > d.khz[limit]) return unsigned(r);
+        return unsigned(t);
+    }
+    return unsigned(r);
+}
+int tsensMax(unsigned first, unsigned last) {
+    int best = kNoTemp;
+    for (unsigned s = first; s <= last && gTsens; ++s) {
+        const uint32_t v = mmioRd(gTsens, 0xa0 + 4 * s);
+        if (!(v & (1u << 21))) continue;
+        int t = int(v & 0xfff);
+        if (t & 0x800) t -= 0x1000;
+        if (t > -400 && t < 1500 && t > best) best = t;
+    }
+    return best;
+}
+void thermThread(void *, wait_result_t)
 {
-    static int stage = -1;   // -1 not started, 0 mapped (LUT logged), 1 decided
-    static unsigned capMHz = 1200;
-    if (stage < 0) {
-        stage = 2;
-        PE_parse_boot_argn("cpucap", &capMHz, sizeof capMHz);
-        IODeviceMemory *memory = IODeviceMemory::withRange(kEpssDomain0, 0x1000);
-        gEpssMap = memory ? memory->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
-        if (memory) memory->release();
-        gEpss = gEpssMap ? uintptr_t(gEpssMap->getVirtualAddress()) : 0;
-        if (!gEpss) {printf("gts8-freq: EPSS domain 0 not mapped\n"); return;}
-        char line[600];
-        int n = snprintf(line, sizeof line, "gts8-freq: d0 enable=%x state=%x (%u MHz) dcvs_ctrl=%x perf_state=%x/%x/%x/%x | LUT",
-                         epssRd(0x0), epssRd(0x20), epssNowKHz() / 1000, epssRd(0xb0), epssRd(0x320), epssRd(0x324), epssRd(0x328), epssRd(0x32c));
-        uint32_t prev = 0;
-        for (unsigned i = 0; i < 40 && n > 0 && n < int(sizeof line); ++i) {
-            const uint32_t row = epssRd(0x100 + 4 * i), khz = epssRowKHz(row);
-            if (i > 0 && khz == prev) break;
-            prev = khz;
-            n += snprintf(line + n, sizeof line - n, " %u:%u%s/%umV", i, khz / 1000, ((row >> 16) & 7) == 1 ? "t" : "", epssRd(0x200 + 4 * i) & 0xfff);
-        }
-        printf("%s\n", line);
-        stage = 0;
-        return;
-    }
-    if (stage == 0 && gts8_log_sequence >= 25) {
-        stage = 1;
-        gEpssBeforeKHz = epssNowKHz();
-        if (!capMHz) {printf("gts8-freq: cap off (cpucap=0): d0 stays at %u MHz\n", gEpssBeforeKHz / 1000); return;}
-        if (gEpssBeforeKHz <= capMHz * 1000) {
-            printf("gts8-freq: d0 at %u MHz, at or below the cap %u MHz: nothing voted\n", gEpssBeforeKHz / 1000, capMHz);
-            return;
-        }
-        int best = -1; uint32_t bestKHz = 0, prev = 0;
-        for (unsigned i = 0; i < 40; ++i) {
-            const uint32_t row = epssRd(0x100 + 4 * i), khz = epssRowKHz(row);
-            if (i > 0 && khz == prev) break;
-            prev = khz;
-            if (((row >> 16) & 7) == 1 || khz > capMHz * 1000 || khz >= gEpssBeforeKHz) continue;
-            if (khz >= bestKHz) {best = int(i); bestKHz = khz;}
-        }
-        if (best < 0) {printf("gts8-freq: no LUT row under %u MHz: nothing voted\n", capMHz); return;}
-        const bool perCore = epssRd(0xb0) & 1;
-        for (unsigned c = 0; c < (perCore ? 4u : 1u); ++c) {
-            *reinterpret_cast<volatile uint32_t *>(gEpss + 0x320 + 4 * c) = uint32_t(best);
-            __asm__ volatile("dsb sy" ::: "memory");
-        }
-        gEpssVoted = best;
+    thread_set_thread_name(current_thread(), "gts8-therm");
+    unsigned capMHz = 1200, bigMHz = 1200, x2MHz = 1200, hot = 46;
+    PE_parse_boot_argn("cpucap", &capMHz, sizeof capMHz);
+    PE_parse_boot_argn("bigcap", &bigMHz, sizeof bigMHz);
+    PE_parse_boot_argn("x2cap", &x2MHz, sizeof x2MHz);
+    PE_parse_boot_argn("thermhot", &hot, sizeof hot);
+    gHotX10 = (hot < 30 || hot > 70 ? 46 : hot) * 10;
+    epssLoad(0, capMHz ? capMHz : 100000);
+    epssLoad(1, bigMHz);
+    epssLoad(2, x2MHz);
+    gTsens = mapRange(kTsens0, 0x1000);
+    {
         char a[16], b[16];
-        tenths(a, sizeof a, &gts8_ap_therm_x10 ? gts8_ap_therm_x10 : -10000);
-        tenths(b, sizeof b, &gts8_chg_therm_x10 ? gts8_chg_therm_x10 : -10000);
-        printf("gts8-freq: d0 capped: %u MHz -> row %d (%u MHz)%s, ap %s C chg %s C before\n", gEpssBeforeKHz / 1000, best, bestKHz / 1000,
-               perCore ? " on all 4 per-core rows" : "", a, b);
-        return;
+        tenths(a, sizeof a, tsensMax(5, 13));
+        tenths(b, sizeof b, tsensMax(1, 4));
+        printf("gts8-therm: governor on: TSENS0 %s (big %s C, A510 %s C), hot at ap %u.%u C, ceilings %u/%u/%u MHz\n",
+               gTsens ? "mapped" : "NOT mapped", a, b, gHotX10 / 10, gHotX10 % 10, gDom[0].va ? gDom[0].khz[gDom[0].ceiling] / 1000 : 0,
+               gDom[1].va ? gDom[1].khz[gDom[1].ceiling] / 1000 : 0, gDom[2].va ? gDom[2].khz[gDom[2].ceiling] / 1000 : 0);
     }
-    if (gEpss && gts8_log_sequence % 15 == 0) {
-        char a[16], b[16];
-        tenths(a, sizeof a, &gts8_ap_therm_x10 ? gts8_ap_therm_x10 : -10000);
-        tenths(b, sizeof b, &gts8_chg_therm_x10 ? gts8_chg_therm_x10 : -10000);
-        printf("gts8-freq: d0 now %u MHz perf_state=%x/%x/%x/%x voted=%d (from %u MHz) | ap %s C chg %s C\n", epssNowKHz() / 1000,
-               epssRd(0x320), epssRd(0x324), epssRd(0x328), epssRd(0x32c), gEpssVoted, gEpssBeforeKHz / 1000, a, b);
+    // The A510 ceiling (cpucap=0: left where the boot loader put it), the big domains at their ceilings (as XNU voted them).
+    if (capMHz) epssVote(0, gDom[0].ceiling, "ceiling (cpucap)");
+    epssVote(1, gDom[1].ceiling, "ceiling (bigcap)");
+    epssVote(2, gDom[2].ceiling, "ceiling (x2cap)");
+    unsigned tick = 0, coolTicks = 0;
+    for (;;) {
+        IOSleep(500);
+        ++tick;
+        const int ap = &gts8_ap_therm_x10 ? gts8_ap_therm_x10 : kNoTemp;
+        gBigDieX10 = tsensMax(5, 13);
+        gLitDieX10 = tsensMax(1, 4);
+        const int die = gBigDieX10 > gLitDieX10 ? gBigDieX10 : gLitDieX10;
+        const int h = int(gHotX10);
+        // A state is entered at its threshold and left only 1 C (ap) / 3 C (die) below it, one state at a time.
+        const int apAt[4] = {0, h, h + 40, h + 90}, dieAt[4] = {0, 750, 850, 950};
+        int state = 0;
+        for (int k = 3; k >= 1 && !state; --k)
+            if ((ap != kNoTemp && ap >= apAt[k]) || die >= dieAt[k]) state = k;
+        if (ap == kNoTemp && die == kNoTemp && state < 1) state = 1;
+        if (state < gThermState) {
+            const int k = gThermState;
+            const bool below = (ap == kNoTemp || ap < apAt[k] - 10) && (die == kNoTemp || die < dieAt[k] - 30);
+            state = below ? k - 1 : k;
+        }
+        const bool cool = state == 0 && ap != kNoTemp && ap < h - 20 && (die == kNoTemp || die < 700);
+        if (state != gThermState) {
+            char a[16], b[16], l[16];
+            tenths(a, sizeof a, ap); tenths(b, sizeof b, gBigDieX10); tenths(l, sizeof l, gLitDieX10);
+            printf("gts8-therm: %s -> %s | ap %s big %s lit %s C\n", kThermStateName[gThermState], kThermStateName[state], a, b, l);
+            gThermState = state;
+        }
+        if (state == 3) {
+            for (unsigned i = 0; i < 3; ++i) epssVote(i, gDom[i].minRow, "emergency");
+        } else if (state == 2) {
+            epssVote(1, gDom[1].minRow, "critical");
+            epssVote(2, gDom[2].minRow, "critical");
+            EpssDomain &d0 = gDom[0];
+            if (d0.va && d0.voted >= 0 && d0.khz[d0.voted] > 729600) {
+                unsigned r = d0.minRow;
+                for (unsigned t = 0; t < d0.rows; ++t) if (!d0.turbo[t] && d0.khz[t] <= 729600 && d0.khz[t] >= d0.khz[r]) r = t;
+                epssVote(0, r, "critical");
+            }
+        } else if (state == 1) {
+            for (unsigned i = 1; i < 3; ++i)
+                if (gDom[i].va) epssVote(i, rowStep(gDom[i], gDom[i].voted, -1, gDom[i].ceiling), "hot");
+        }
+        coolTicks = cool ? coolTicks + 1 : 0;
+        if (cool && coolTicks % 10 == 0) {
+            for (unsigned i = 0; i < 3; ++i) {
+                EpssDomain &d = gDom[i];
+                if (!d.va || (i == 0 && !capMHz) || d.voted < 0 || d.khz[d.voted] >= d.khz[d.ceiling]) continue;
+                epssVote(i, rowStep(d, d.voted, +1, d.ceiling), "cool");
+            }
+        }
+        if (tick % 60 == 0) {
+            char a[16], b[16], l[16];
+            tenths(a, sizeof a, ap); tenths(b, sizeof b, gBigDieX10); tenths(l, sizeof l, gLitDieX10);
+            printf("gts8-therm: %s | ap %s big %s lit %s C | d0 %u MHz (row %d) d1 %u MHz (row %d) d2 %u MHz (row %d)\n",
+                   kThermStateName[state], a, b, l, gDom[0].va ? epssNowKHz(gDom[0]) / 1000 : 0, gDom[0].voted,
+                   gDom[1].va ? epssNowKHz(gDom[1]) / 1000 : 0, gDom[1].voted, gDom[2].va ? epssNowKHz(gDom[2]) / 1000 : 0, gDom[2].voted);
+        }
     }
+}
+void gts8ThermStart()
+{
+    static bool started;
+    if (started) return;
+    started = true;
+    unsigned on = 1;
+    PE_parse_boot_argn("therm", &on, sizeof on);
+    if (!on) {printf("gts8-therm: governor off (therm=0): the boot-time caps stay\n"); return;}
+    thread_t thread = THREAD_NULL;
+    if (kernel_thread_start(thermThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
 }
 }
 namespace {
@@ -933,7 +1058,6 @@ void gts8LogThread(void *, wait_result_t)
             // Wi-Fi (Gts8WifiProbe.cpp): PCIe link, MHI, firmware, interface, scan results and association.
             if (gts8_wifi_report) gts8_wifi_report();
             gts8IpiReport();
-            gts8FreqStep();
             // Every 30 s: the threads that used the most CPU time (gts8-cpu:).
             if (gts8_thread_report && gts8_log_sequence % 15 == 0) gts8_thread_report();
             if (gts8_gpu_text_dump) gts8_gpu_text_dump();
@@ -1033,6 +1157,7 @@ void native_legacy_display_late_probe(void) {
     gts8_backlight_start();
     gts8_ethernet_probe();
     gts8GpuStart();
+    gts8ThermStart();   // before any board driver: the CPU frequency ceilings and the thermal governor
     gts8_bluetooth_start();
     gts8_usb_start();
     if (gts8_wifi_start) gts8_wifi_start();
