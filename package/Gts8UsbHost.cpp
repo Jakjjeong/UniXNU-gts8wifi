@@ -910,7 +910,7 @@ OSDefineMetaClassAndStructors(Gts8UsbXhci, AppleUSBXHCI)
 namespace {
 Gts8UsbXhci *gHost;
 void idle_set(IOService *svc) {
-    unsigned idle = 1;
+    unsigned idle = 0;
     PE_parse_boot_argn("gts8-usb-idle", &idle, sizeof idle);
     if (idle) svc->setProperty("UsbIdlePolicy", 3600000ull, 32);
 }
@@ -929,7 +929,7 @@ bool publishHost() {
             Gts8UsbXhci *host = OSTypeAlloc(Gts8UsbXhci);
             if (host) {
                 // The base idle policy the family may read from its controller or provider (see the device loop in hostStats).
-                unsigned idle = 1;
+                unsigned idle = 0;
                 PE_parse_boot_argn("gts8-usb-idle", &idle, sizeof idle);
                 if (idle) nub->setProperty("UsbIdlePolicy", 3600000ull, 32);
             }
@@ -1177,7 +1177,7 @@ void hostStats() {
         const uint32_t rootState = root ? uint32_t(root->getPowerState()) : 0xffu;
         if (rootState != lastRoot) {LOG("pm: root domain power state %u", rootState); lastRoot = rootState;}
         static unsigned portpm = 2;
-        if (portpm == 2) {portpm = 1; PE_parse_boot_argn("gts8-usb-portpm", &portpm, sizeof portpm);}
+        if (portpm == 2) {portpm = 0; PE_parse_boot_argn("gts8-usb-portpm", &portpm, sizeof portpm);}
         // v104: every USB object's power parent is IOPMrootDomain. IOService::joinPMtree hands a driver to the platform expert, whose
         // generic PMRegisterDevice (IOPlatformExpert.cpp) puts it under the root domain; Apple's ARM platform expert follows the
         // provider instead. With gts8-usb-pmtree=1 (default) each USB port, USB device and hub driver hanging off the root domain is
@@ -1185,7 +1185,7 @@ void hostStats() {
         // hub driver -> its device, hub port -> the hub driver): addPowerChild there first, then removePowerChild from the root
         // domain only if that worked. Once per object, each logged.
         static unsigned pmtree = 2;
-        if (pmtree == 2) {pmtree = 1; PE_parse_boot_argn("gts8-usb-pmtree", &pmtree, sizeof pmtree);}
+        if (pmtree == 2) {pmtree = 0; PE_parse_boot_argn("gts8-usb-pmtree", &pmtree, sizeof pmtree);}
         {
             static bool said;
             static unsigned passes;
@@ -1307,7 +1307,7 @@ void hostStats() {
                 // UsbIdlePolicy (ms; Apple merges 1000 into billboard devices) set to one hour on every port and device object
                 // (gts8-usb-idle=0 leaves it).
                 static unsigned idle = 2;
-                if (idle == 2) {idle = 1; PE_parse_boot_argn("gts8-usb-idle", &idle, sizeof idle);}
+                if (idle == 2) {idle = 0; PE_parse_boot_argn("gts8-usb-idle", &idle, sizeof idle);}
                 if (idle && !svc->getProperty("UsbIdlePolicy")) {
                     svc->setProperty("UsbIdlePolicy", 3600000ull, 32);
                     LOG("pm: %s %s: UsbIdlePolicy set to 3600000 ms", cls, svc->getName());
@@ -1635,6 +1635,15 @@ bool bringUp() {
         rd(xhciRegs, 4), gts8_usb_stats[6]);
     return true;
 }
+// The 1 s statistics and registry passes (device counts, port properties, power states and the opt-in power experiments), on a
+// thread of their own so that an IOKit call that blocks there cannot stop the CC watch, the boost or its protections.
+void statsThread(void *, wait_result_t) {
+    thread_set_thread_name(current_thread(), "gts8-usb-stats");
+    for (;;) {
+        if (gts8_usb_stats[0] == 12) hostStats();
+        IOSleep(1000);
+    }
+}
 void usbThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "gts8-usb");
     // After the touch start (the apps SMMU stream table has no lock between its users) and the root mount.
@@ -1671,6 +1680,10 @@ void usbThread(void *, wait_result_t) {
                 const bool started = publishHost();
                 stage(started ? 12 : -11);
                 if (started) {
+                    thread_t st = THREAD_NULL;
+                    if (kernel_thread_start(statsThread, nullptr, &st) == KERN_SUCCESS) thread_deallocate(st);
+                }
+                if (started) {
                     thread_t pt = THREAD_NULL;
                     if (kernel_thread_start(portThread, nullptr, &pt) == KERN_SUCCESS) thread_deallocate(pt);
                 }
@@ -1690,9 +1703,10 @@ void usbThread(void *, wait_result_t) {
             }
         }
     }
-    for (unsigned tick = 0;; ++tick) {
+    for (;;) {
         if (i2c == 1) vbusPoll();
-        if (gts8_usb_stats[0] == 12 && !(tick & 1)) hostStats();
+        // hostStats runs on its own thread (statsThread): v106/v107 stopped here for good inside it (the power-tree pass's
+        // addPowerChild / removePowerChild never returned), which also stopped the CC watch and the boost.
         for (unsigned i = 0; i < 25; ++i) {
             if (i2c == 1) sourceWatch();
             IOSleep(20);
