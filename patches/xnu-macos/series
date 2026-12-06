@@ -15,3 +15,7 @@ gts8-proc-sample.patch
 # parks none: a stackshot ran while the other cores ran (pmap_tt1_deallocate assert(not_in_kdp)). Refuse it instead
 # (stackshot-unparked=1 restores the stock behaviour).
 gts8-stackshot-unparked-cpus.patch
+# The USB family's objects (AppleUSB*, IOUSBHost*) become power children of their nub when the nub is in the power tree,
+# as on Apple's ARM platform; the generic PMRegisterDevice put them all under the root domain, so a hub port never followed
+# its device and suspended it right after addressing (usb-pm-provider=0 restores the stock placement).
+gts8-usb-pm-provider.patch

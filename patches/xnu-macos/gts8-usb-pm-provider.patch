@@ -1,0 +1,37 @@
+diff --git a/iokit/Kernel/IOPlatformExpert.cpp b/iokit/Kernel/IOPlatformExpert.cpp
+--- a/iokit/Kernel/IOPlatformExpert.cpp
++++ b/iokit/Kernel/IOPlatformExpert.cpp
+@@ -559,9 +559,33 @@
+ // Where this is inappropriate, PMRegisterDevice is overridden in a platform-specific subclass.
+ //*********************************************************************************
+ 
++/*
++ * gts8wifi (UniXNU): the USB family joins its objects to the power tree through IOService::joinPMtree, which comes here.
++ * Apple's ARM platform expert places a device under its provider; this vanilla one put every USB port, device and hub
++ * driver under the root domain, so a device's power desire never reached its port: the port idled to Suspended/Sleep
++ * as soon as its enumeration floor ended and suspended the new device (SET_FEATURE PORT_SUSPEND on a hub port, U3 on
++ * the root port) without ever resuming it. For the USB family's classes (AppleUSB*, IOUSBHost*) the device now becomes a
++ * power child of its nub when the nub is itself in the power tree; anything else, or a failure, keeps the root domain.
++ * usb-pm-provider=0 restores the stock placement.
++ */
+ void
+ IOPlatformExpert::PMRegisterDevice(IOService * theNub, IOService * theDevice)
+ {
++	static int gts8_usb_pm_provider = -1;
++	if (gts8_usb_pm_provider < 0) {
++		unsigned int on = 1;
++		PE_parse_boot_argn("usb-pm-provider", &on, sizeof(on));
++		gts8_usb_pm_provider = on != 0;
++	}
++	if (gts8_usb_pm_provider && theNub != NULL && theDevice != NULL && theNub != theDevice &&
++	    theNub != (IOService *)root && theNub->inPlane(gIOPowerPlane)) {
++		const char * name = theDevice->getMetaClass()->getClassName();
++		if (name != NULL && (strncmp(name, "AppleUSB", 8) == 0 || strncmp(name, "IOUSBHost", 9) == 0)) {
++			if (theNub->addPowerChild(theDevice) == kIOReturnSuccess) {
++				return;
++			}
++		}
++	}
+ 	root->addPowerChild( theDevice );
+ }
+ 
