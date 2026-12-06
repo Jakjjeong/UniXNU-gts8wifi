@@ -67,11 +67,7 @@ extern struct vnode *rootvnode;
 extern volatile uint32_t gts8_input_done;   // LegacyDisplayProbe27.cpp: the touch start (apps SMMU stream table) is done
 void gts8_usb_static_init(void) __asm__("__GLOBAL__sub_I_Gts8UsbHost.cpp");
 void gts8_idle_fast(uint32_t us) __attribute__((weak_import));
-// osfmk/kern/timer_call.h (its struct needs MACH_KERNEL_PRIVATE headers; only the opaque calls are used here).
-struct timer_call;
-struct timer_call *timer_call_alloc(void (*func)(void *, void *), void *param0);
-boolean_t timer_call_enter(struct timer_call *call, uint64_t deadline, uint32_t flags);
-boolean_t timer_call_cancel(struct timer_call *call);   // XNU gts8-idle-poll.patch: a shorter idle poll bound, 0 ends it
+vm_offset_t ml_static_vtop(vm_offset_t va);   // osfmk/arm64/arm_vm_init.c: the physical address of a static kernel (collection) address
 // The 10 s line of LegacyDisplayProbe27.cpp (gts8-usb:). [0] stage (negative: the step that failed), [1] GSNPSID, [2] rails on
 // (bit 0 L2B, 1 L5B, 2 L1C) | voted << 8 | read failures << 16, [3] GDSC, [4] SMMU slot | bank << 16, [5] EUD enable, [6] HS PHY
 // UTMI_CTRL5 | COMMON0 << 8 | CTRL2 << 16, [7] xHCI start (1 ok, 2 failed) | AppleUSBXHCI load result << 16, [8] interrupts,
@@ -1352,10 +1348,6 @@ void battTick() {
 // registered, enabled source's handler, and each checks its own interrupter. The line is unmasked only while no source that was enabled
 // is disabled (a level source that Apple disables until its work loop runs must not leave the line asserted and unmasked).
 constexpr int kSources = 4;
-// gts8-usb-isotimer: the GIC distributor (0x17100000, its first page) and a software-pended SPI 133 waiting for primary().
-vm_offset_t gGicd;
-volatile uint32_t gSwPend;
-constexpr uint32_t kGicdWord = 4 * (kIrq / 32), kGicdBit = 1u << (kIrq % 32);
 class Gts8UsbNub : public IOService {
     OSDeclareDefaultStructors(Gts8UsbNub)
     IOInterruptAction action[kSources] = {};
@@ -1365,9 +1357,6 @@ class Gts8UsbNub : public IOService {
     static Gts8UsbNub *volatile active;
     static void primary(void *) {
         gts8_usb_stats[8] = gts8_usb_stats[8] + 1;
-        // A pending state the isochronous timer set (GICD_ISPENDR) is cleared first (GICD_ICPENDR), so it can never keep the line
-        // pending; the level input pends it again by itself while interrupter 0 still asserts it.
-        if (gSwPend && gGicd) {*reinterpret_cast<volatile uint32_t *>(gGicd + 0x280 + kGicdWord) = kGicdBit; barrier(); gSwPend = 0;}
         Gts8UsbNub *self = active;
         if (!self) return;
         for (int i = 0; i < kSources; ++i)
@@ -1576,6 +1565,82 @@ void idle_set(IOService *svc) {
     PE_parse_boot_argn("gts8-usb-idle", &idle, sizeof idle);
     if (idle) svc->setProperty("UsbIdlePolicy", 3600000ull, 32);
 }
+// ---- gts8-usb-int0: AppleUSBXHCI's transfer TRBs aimed at interrupter 0 ----
+// Only interrupter 0 has an interrupt line here (SPI 133); Apple's TRBs name interrupter 1 (bulk, interrupt, control: io) and 2
+// (isochronous) in dword 2 bits 31:22, and AppleUSBXHCI insists on 3 interrupters ("%d interrupters supported, %d are required"),
+// so their events only reached Apple through the 1 ms watch (v121-v123: the SSL 2 Mk II's playback underran; v124/v125's timer
+// calls reset the board). 26C5035r writes the target as an immediate in four functions:
+//   AppleUSBXHCIRequest::prepare           +0x14f4 orr w8,w8,#0x400000  +0x14fc mov w9,#0x400000  +0x17c4 mov w8,#0x400000
+//                                          +0x18e0 mov w8,#0x400000     +0x199c mov w10,#0x400000
+//   AppleUSBXHCISparseRequest::prepare     +0x204  mov w11,#0x400000
+//   AppleUSBXHCIIsochronousRequest::prepare +0x1208 mov w11,#0x800000   +0x16b4 orr w9,w9,#0x800000  +0x2408 mov w9,#0x800000
+// Each becomes the same instruction without the target (mov wN,#0 / mov wN,wN), so every transfer event lands in interrupter 0's
+// ring and raises the SPI; Apple's primaryInterrupt handles transfer events like ioInterrupt (AppleUSBXHCIDevice::transferEvent ->
+// AppleUSBXHCIEndpoint -> the ring's transferEvent, the isochronous ring's own override included). The collection keeps Apple's
+// layout with one slide: the runtime address of AppleUSBXHCI::gMetaClass (0xfffffe000cc7c3f8 in the 26C5035r kernelcache) gives
+// it. Every word and both neighbours are checked first; a group is patched only if all its sites match (or are already patched),
+// otherwise nothing of it is written and the 1 ms watch keeps serving that interrupter. The words are written through an uncached
+// alias of their physical page (the text mapping stays read-only and executable), then the data and instruction cache lines of
+// the text address are cleaned / invalidated. Before AppleUSBXHCI starts, so no TRB was built yet.
+// gts8-usb-int0=<bits> (default 3): 1 io targets, 2 isochronous targets, 0 off.
+struct XhciSite {uint64_t va; uint32_t before, old, after, repl; unsigned group;};
+constexpr uint64_t kXhciMetaVa = 0xfffffe000cc7c3f8ull;
+constexpr XhciSite kXhciSites[] = {
+    {0xfffffe000b450800ull, 0x530f3908, 0x320a0108, 0xeb00035f, 0x2a0803e8, 1},   // orr w8,w8,#0x400000 -> mov w8,w8
+    {0xfffffe000b450808ull, 0xeb00035f, 0x52a00809, 0x1a882128, 0x52800009, 1},   // mov w9,#0x400000 -> mov w9,#0
+    {0xfffffe000b450ad0ull, 0xf900015f, 0x52a00808, 0xb9000948, 0x52800008, 1},
+    {0xfffffe000b450becull, 0x9a90014a, 0x52a00808, 0xb9000148, 0x52800008, 1},
+    {0xfffffe000b450ca8ull, 0x9a90016b, 0x52a0080a, 0xb900016a, 0x5280000a, 1},
+    {0xfffffe000b497fb8ull, 0x9a90018c, 0x52a0080b, 0xb900018b, 0x5280000b, 1},   // AppleUSBXHCISparseRequest::prepare
+    {0xfffffe000b473ab8ull, 0x9a90018c, 0x52a0100b, 0xb900018b, 0x5280000b, 2},   // isochronous: mov w11,#0x800000 -> #0
+    {0xfffffe000b473f64ull, 0x2a094729, 0x32090129, 0x5280010a, 0x2a0903e9, 2},   // orr w9,w9,#0x800000 -> mov w9,w9
+    {0xfffffe000b474cb8ull, 0x9a90016b, 0x52a01009, 0xb9000169, 0x52800009, 2},
+};
+unsigned xhciInt0() {
+    unsigned want = 3;
+    PE_parse_boot_argn("gts8-usb-int0", &want, sizeof want);
+    want &= 3u;
+    if (!want) {LOG("int0: off (gts8-usb-int0=0): transfer events stay on interrupters 1-2 (1 ms watch)"); return 0;}
+    const OSMetaClass *meta = Gts8UsbXhci::metaClass ? Gts8UsbXhci::metaClass->getSuperClass() : nullptr;
+    if (!meta || strcmp(meta->getClassName(), "AppleUSBXHCI")) {LOG("int0: AppleUSBXHCI's metaclass not found: not patched"); return 0;}
+    const uint64_t delta = uint64_t(uintptr_t(meta)) - kXhciMetaVa;
+    auto word = [&](uint64_t va) {return *reinterpret_cast<const volatile uint32_t *>(uintptr_t(va + delta));};
+    unsigned done = 0;
+    for (unsigned g = 1; g <= 2; g <<= 1) {
+        if (!(want & g)) continue;
+        bool match = true;
+        unsigned already = 0, sites = 0;
+        for (const XhciSite &x : kXhciSites) {
+            if (x.group != g) continue;
+            ++sites;
+            const uint32_t b = word(x.va - 4), w = word(x.va), a = word(x.va + 4);
+            if (b != x.before || a != x.after || (w != x.old && w != x.repl)) {
+                match = false;
+                LOG("int0: %s site %llx: %08x %08x %08x, expected %08x %08x|%08x %08x: group not patched", g == 1 ? "io" : "isochronous",
+                    x.va + delta, b, w, a, x.before, x.old, x.repl, x.after);
+            }
+            already += w == x.repl;
+        }
+        if (!match) continue;
+        unsigned wrote = 0;
+        for (const XhciSite &x : kXhciSites) {
+            if (x.group != g || word(x.va) == x.repl) continue;
+            const uintptr_t va = uintptr_t(x.va + delta);
+            const uint64_t pa = ml_static_vtop(va);
+            const vm_offset_t map = pa ? ml_io_map(pa & ~0x3fffull, 0x4000) : 0;
+            if (!map) {LOG("int0: site %lx: no alias of pa %llx", (unsigned long)va, pa); continue;}
+            __asm__ volatile("dc civac, %0\n dsb sy" :: "r"(va) : "memory");
+            *reinterpret_cast<volatile uint32_t *>(map + (pa & 0x3fff)) = x.repl;
+            __asm__ volatile("dsb sy\n dc civac, %0\n dsb ish\n ic ivau, %0\n dsb ish\n isb" :: "r"(va) : "memory");
+            if (word(x.va) == x.repl) ++wrote;
+            else LOG("int0: site %lx reads %08x after the write", (unsigned long)va, word(x.va));
+        }
+        if (wrote + already == sites) done |= g;
+        LOG("int0: %s Interrupter Target -> 0: %u of %u sites written, %u already, slide %llx", g == 1 ? "io (was 1)" : "isochronous (was 2)",
+            wrote, sites, already, delta);
+    }
+    return done;
+}
 bool publishHost() {
     Gts8UsbNub *nub = OSTypeAlloc(Gts8UsbNub);
     IODeviceMemory *range = IODeviceMemory::withRange(kCore, 0x8000);   // DWC3_XHCI_REGS_END: the host registers below the global ones
@@ -1649,6 +1714,11 @@ uint64_t usNow() {uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time(),
 // ring underrun / overrun / missed service (codes 14, 15, 23) on interrupter 0. Drives the isochronous fast mode of the port watch.
 volatile uint64_t gIsoSeenUs;
 uint32_t gIsoUnderruns, gIsoOverruns, gIsoMissed;
+// Transfer events per interrupter (0-2), the endpoint type of each slot/DCI from its context (epLine), and the gts8-usb-int0
+// result (0 not patched, bit 0 io targets, bit 1 isochronous targets).
+uint32_t gXferEvents[3];
+uint8_t gEpType[65][32];
+unsigned gInt0Mode;
 // The controller's output device context of a slot (DCBAA[slot]), 0 if none; context size from HCCPARAMS1.CSZ.
 unsigned ctxSize() {return (rd(xhciRegs, 0x10) & (1u << 2)) ? 64 : 32;}
 uint64_t outputCtx(unsigned slot) {
@@ -1676,6 +1746,7 @@ void epLine(unsigned slot, unsigned dci, const char *why) {
     uint32_t e[5] = {};
     if (!out || dci < 1 || dci > 31 || !readPhys(out + uint64_t(ctxSize()) * dci, e, 20)) {LOG("xhci: slot %u dci %u %s: no context", slot, dci, why); return;}
     const uint64_t deq = e[2] | uint64_t(e[3]) << 32;
+    if (slot <= 64) gEpType[slot][dci] = uint8_t((e[1] >> 3) & 7u);
     LOG("xhci: slot %u dci %u %s: %s state %u MPS %u burst %u mult %u interval %u CErr %u avgTRB %u maxESIT %u deq %llx DCS %u", slot, dci, why,
         kType[(e[1] >> 3) & 7u], e[0] & 7u, e[1] >> 16, (e[1] >> 8) & 0xffu, (e[0] >> 8) & 3u, (e[0] >> 16) & 0xffu, (e[1] >> 1) & 3u,
         e[4] & 0xffffu, (e[0] >> 24) << 16 | e[4] >> 16, deq & ~0xfull, unsigned(deq & 1u));
@@ -1747,7 +1818,11 @@ unsigned gOkLogs, gI0Lines;
 void i0Event(uint64_t at, const uint32_t (&t)[4]) {
     const unsigned type = (t[3] >> 10) & 63u, code = t[2] >> 24, slot = t[3] >> 24, dci = (t[3] >> 16) & 31u;
     const bool failed = type == 32 && code != 1 && code != 13;
-    if (type == 32) epCount(slot, dci, code);
+    if (type == 32) {
+        epCount(slot, dci, code);
+        ++gXferEvents[0];
+        if (slot <= 64 && (gEpType[slot][dci] == 1 || gEpType[slot][dci] == 5)) gIsoSeenUs = usNow();   // isoch OUT / IN
+    }
     if (type == 32 && (code == 14 || code == 15 || code == 23)) {
         gIsoSeenUs = usNow();
         if (code == 14) ++gIsoUnderruns; else if (code == 15) ++gIsoOverruns; else ++gIsoMissed;
@@ -1774,6 +1849,12 @@ void i0Event(uint64_t at, const uint32_t (&t)[4]) {
             const uint64_t input = (c[0] | uint64_t(c[1]) << 32) & ~0xfull;
             uint32_t icc[2] = {};
             const uint32_t add = readPhys(input, icc, 8) ? icc[1] : 0;
+            // Endpoint types for the isochronous detection, whether or not the lines below are logged.
+            if (cslot <= 64) if (const uint64_t out = outputCtx(cslot))
+                for (unsigned d = 1; d < 32; ++d) {
+                    uint32_t e1[2] = {};
+                    if ((add & (1u << d)) && readPhys(out + uint64_t(ctx) * d, e1, 8)) gEpType[cslot][d] = uint8_t((e1[1] >> 3) & 7u);
+                }
             static const char *const kCmd[3] = {"Address Device", "Configure Endpoint", "Evaluate Context"};
             if (gI0Lines < 400 || (gVerbose & 2)) {
                 ++gI0Lines;
@@ -1855,6 +1936,7 @@ void otherEvents(uint32_t rts) {
             const unsigned type = (t[3] >> 10) & 63u, code = t[2] >> 24;
             if (type == 32) {
                 epCount(t[3] >> 24, (t[3] >> 16) & 31u, code);
+                if (i < 3) ++gXferEvents[i];
                 if (i == 2 || code == 14 || code == 15 || code == 23) gIsoSeenUs = usNow();
                 if (code == 14) ++gIsoUnderruns; else if (code == 15) ++gIsoOverruns; else if (code == 23) ++gIsoMissed;
                 if (code != 1 && code != 13) firstError(i, t);
@@ -2677,6 +2759,9 @@ void epSummary(uint64_t now) {
         if (used >= sizeof line - 24) {LOG("endpoints:%s", line); used = 0; line[0] = 0;}
     }
     if (used) LOG("endpoints (slot/dci: ok/short/other(last code)):%s", line);
+    LOG("int0: gts8-usb-int0 patched %s; transfer events so far i0 %u i1 %u i2 %u; watch kicks %u", gInt0Mode == 3 ? "io+isochronous" :
+        gInt0Mode == 1 ? "io only" : gInt0Mode == 2 ? "isochronous only" : "nothing", gXferEvents[0], gXferEvents[1], gXferEvents[2],
+        gts8_usb_stats[55]);
 }
 constexpr uint32_t kPortRO = 1u << 0 | 1u << 3 | 0xfu << 10 | 1u << 30, kPortRWS = 0xfu << 5 | 1u << 9 | 3u << 14 | 7u << 25;
 void portWrite(vm_offset_t reg, uint32_t pls) {
@@ -2697,47 +2782,16 @@ void portWrite(vm_offset_t reg, uint32_t pls) {
 // seen to ERDP moved per interrupter, the kicks, and the ring underruns / overruns / missed services since the last line.
 uint64_t gWaitSince[4], gConsumeMaxUs[4];
 uint32_t gWaitErdp[4];
-// v123: the watch thread at 250 us really ran every 420 us (max 3.8 ms) and Apple took up to 3.7 ms from IMAN.IP to ERDP: still
-// 430-650 underruns per 10 s. v124 ran Apple's interrupter handler straight from a 125 us timer call and the board reset at
-// 118 s without a panic, as audio started: no Apple code runs in the timer any more.
-// gts8-usb-isotimer=<us> (default 0 = off; 50-1000): while the stream runs, a timer call looks at interrupters 1 and 2 every
-// that many us and, when one has IMAN.IP set, sets SPI 133 pending in the GIC distributor (GICD_ISPENDR) once. The real
-// interrupt path then runs (ArmCpu's dispatch on the boot core, Gts8UsbNub::primary(), every enabled source's handler, as for
-// interrupter 0), and primary() clears the software pending state first (GICD_ICPENDR). The timer only reads two registers
-// and writes one; its next deadline is always taken after its own work.
-struct timer_call *gIsoTimer;
-volatile bool gIsoTimerOn;
-uint64_t gIsoTimerAbs;
-uint32_t gIsoTimerKicks, gIsoTimerRuns;
-void isoTimerFire(void *, void *) {
-    if (!gIsoTimerOn) return;
-    ++gIsoTimerRuns;
-    const uint32_t rts = rd(xhciRegs, 0x18) & ~0x1fu;
-    bool pending = false;
-    for (unsigned i = 1; i < 3 && rts && rts + 0x20 + 32 * i + 0x20 <= 0x8000; ++i) pending = pending || (rd(xhciRegs, rts + 0x20 + 32 * i) & 1u);
-    if (pending && !gSwPend && gGicd) {
-        gSwPend = 1;
-        *reinterpret_cast<volatile uint32_t *>(gGicd + 0x200 + kGicdWord) = kGicdBit;
-        barrier();
-        ++gIsoTimerKicks;
-    }
-    if (gIsoTimerOn) timer_call_enter(gIsoTimer, mach_absolute_time() + gIsoTimerAbs, TIMEOUT_URGENCY_SYS_CRITICAL | TIMEOUT_URGENCY_FIRST_AVAIL);
-}
+// v124/v125: a timer call servicing interrupters 1-2 (first running Apple's handler, then only pending SPI 133 in the GIC) reset
+// the board without a panic as audio started, both times; removed. gts8-usb-int0 (AppleUSBXHCI's Interrupter Targets patched to
+// 0, see xhciInt0()) is the way to real interrupts for transfers.
 unsigned isoFast(unsigned watchMs) {
-    static unsigned isoWatch = 0xffffffffu, isoIdle = 0xffffffffu, isoTimer = 0xffffffffu;
+    static unsigned isoWatch = 0xffffffffu, isoIdle = 0xffffffffu;
     if (isoWatch == 0xffffffffu) {
-        isoWatch = 0; isoIdle = 250; isoTimer = 0;
+        isoWatch = 0; isoIdle = 250;
         PE_parse_boot_argn("gts8-usb-isowatch", &isoWatch, sizeof isoWatch);
         PE_parse_boot_argn("gts8-usb-isoidle", &isoIdle, sizeof isoIdle);
-        PE_parse_boot_argn("gts8-usb-isotimer", &isoTimer, sizeof isoTimer);
         if (isoWatch && isoWatch < 50) isoWatch = 50;
-        if (isoTimer && isoTimer < 50) isoTimer = 50;
-        if (isoTimer > 1000) isoTimer = 1000;
-        if (isoTimer && !(gGicd = ml_io_map(0x17100000, 0x1000))) isoTimer = 0;
-        if (isoTimer) {
-            nanoseconds_to_absolutetime(uint64_t(isoTimer) * 1000, &gIsoTimerAbs);
-            gIsoTimer = timer_call_alloc(isoTimerFire, nullptr);
-        }
     }
     static bool on;
     static uint64_t lastLoop, loopSum, loopMax, loops, lastLine, kicks0;
@@ -2747,13 +2801,8 @@ unsigned isoFast(unsigned watchMs) {
     if (active != on) {
         on = active;
         if (gts8_idle_fast && isoIdle) gts8_idle_fast(on ? isoIdle : 0);
-        if (gIsoTimer) {
-            gIsoTimerOn = on;
-            if (on) timer_call_enter(gIsoTimer, mach_absolute_time() + gIsoTimerAbs, TIMEOUT_URGENCY_SYS_CRITICAL | TIMEOUT_URGENCY_FIRST_AVAIL);
-            else timer_call_cancel(gIsoTimer);
-        }
-        LOG("isoch: stream %s: interrupter timer every %u us, port watch every %u us, idle poll bound %u us (gts8-usb-isotimer, "
-            "gts8-usb-isowatch, gts8-usb-isoidle)%s", on ? "active" : "stopped", on && gIsoTimer ? isoTimer : 0,
+        LOG("isoch: stream %s: transfer events on interrupter %s, port watch every %u us, idle poll bound %u us (gts8-usb-isowatch, "
+            "gts8-usb-isoidle)%s", on ? "active" : "stopped", gInt0Mode == 3 ? "0 (gts8-usb-int0)" : "1-2 (polled)",
             on && isoWatch ? isoWatch : watchMs * 1000, on ? isoIdle : 0, gts8_idle_fast ? "" : "; no gts8_idle_fast in this kernel");
         lastLoop = 0; loopSum = loopMax = loops = 0; lastLine = now;
         kicks0 = gts8_usb_stats[55]; under0 = gIsoUnderruns; over0 = gIsoOverruns; missed0 = gIsoMissed;
@@ -2763,12 +2812,12 @@ unsigned isoFast(unsigned watchMs) {
         if (lastLoop) {const uint64_t d = now - lastLoop; loopSum += d; ++loops; if (d > loopMax) loopMax = d;}
         lastLoop = now;
         if (now - lastLine >= 10000000) {
-            static uint32_t tRuns0, tKicks0;
-            LOG("isoch: watch loop avg %llu us max %llu us; IP-to-ERDP max i1 %llu i2 %llu us; watch kicks %u, timer runs %u kicks %u; "
-                "underruns %u overruns %u missed %u", loops ? loopSum / loops : 0, loopMax, gConsumeMaxUs[1], gConsumeMaxUs[2],
-                gts8_usb_stats[55] - unsigned(kicks0), gIsoTimerRuns - tRuns0, gIsoTimerKicks - tKicks0, gIsoUnderruns - under0,
-                gIsoOverruns - over0, gIsoMissed - missed0);
-            tRuns0 = gIsoTimerRuns; tKicks0 = gIsoTimerKicks;
+            static uint32_t ev0[3];
+            LOG("isoch: watch loop avg %llu us max %llu us; IP-to-ERDP max i1 %llu i2 %llu us; watch kicks %u; transfer events i0 %u i1 %u "
+                "i2 %u; underruns %u overruns %u missed %u", loops ? loopSum / loops : 0, loopMax, gConsumeMaxUs[1], gConsumeMaxUs[2],
+                gts8_usb_stats[55] - unsigned(kicks0), gXferEvents[0] - ev0[0], gXferEvents[1] - ev0[1], gXferEvents[2] - ev0[2],
+                gIsoUnderruns - under0, gIsoOverruns - over0, gIsoMissed - missed0);
+            for (unsigned k = 0; k < 3; ++k) ev0[k] = gXferEvents[k];
             lastLine = now; loopSum = loopMax = loops = 0;
             kicks0 = gts8_usb_stats[55]; under0 = gIsoUnderruns; over0 = gIsoOverruns; missed0 = gIsoMissed;
             for (uint64_t &m : gConsumeMaxUs) m = 0;
@@ -3033,6 +3082,7 @@ void usbThread(void *, wait_result_t) {
             else {
                 gStaticDone = true;
                 stage(11);
+                gInt0Mode = xhciInt0();
                 const bool started = publishHost();
                 stage(started ? 12 : -11);
                 PE_parse_boot_argn("gts8-usb-v", &gVerbose, sizeof gVerbose);
