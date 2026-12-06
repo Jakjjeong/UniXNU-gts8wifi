@@ -1075,13 +1075,14 @@ void chgStop(bool stop, const char *why) {
     BLOG("chg: charging %s: CNFG_00 %02x -> %02x (%s)", stop ? "STOPPED" : "on again", c0, regRead(kCharger, 0xb7) & 0xff, why);
 }
 // The tier for this reading (0.1 C; chg may be kNoTemp): hotter at once, cooler only past each tier's recovery temperature.
-unsigned tierFor(unsigned cur, int bat, int chg) {
+// The cold stop (below 0 C) only with a temperature judged plausible at boot: a wrong scale must not stop charging that way.
+unsigned tierFor(unsigned cur, int bat, int chg, bool cold) {
     const int c = chg == kNoTemp ? -1000 : chg;
-    const unsigned raw = (bat >= 500 || c >= 850 || bat < 0) ? kTierStop : (bat >= 450 || c >= 750) ? kTierHot : bat >= 400 ? kTierTaper : kTierNormal;
+    const unsigned raw = (bat >= 500 || c >= 850 || (cold && bat < 0)) ? kTierStop : (bat >= 450 || c >= 750) ? kTierHot : bat >= 400 ? kTierTaper : kTierNormal;
     if (raw >= cur) return raw;
     unsigned t = cur;
     while (t > raw) {
-        const bool back = t == kTierStop ? (bat < 470 && bat >= 20 && c < 800) : t == kTierHot ? (bat < 430 && c < 700) : bat < 380;
+        const bool back = t == kTierStop ? (bat < 470 && (bat >= 20 || !cold) && c < 800) : t == kTierHot ? (bat < 430 && c < 700) : bat < 380;
         if (!back) break;
         --t;
     }
@@ -1118,16 +1119,17 @@ void battTick() {
     const bool crossBlkt = n.blktX10 != kNoTemp && bat != kNoTemp && n.blktX10 - bat <= 100 && bat - n.blktX10 <= 100;
     const bool crossFg = !n.fgTempHost && n.fgTempX10 != kNoTemp && bat != kNoTemp && n.fgTempX10 - bat <= 100 && bat - n.fgTempX10 <= 100;
     if (!gTempJudged && gTempGood >= 3) {
-        // Once per boot: a tablet that just booted is at room temperature, so a first reading outside 10-45 C means the
-        // conversion or the table is wrong; then the guard and faster charging never act on it.
+        // Once per boot: a tablet that just booted is near room temperature, so a first reading outside 10-45 C suggests a wrong
+        // conversion or table: faster charging and the cold stop never act on it then. The heat tiers still do (they only lower
+        // or stop charging, the safe side of a wrong reading).
         gTempJudged = true;
         gTempPlausible = bat >= 100 && bat <= 450;
         BLOG("chg: temp: bat %s C blkt %s C chg %s C fg %s C%s: %s, cross-check %s", t10(b1, bat), t10(b2, n.blktX10), t10(b3, n.chgX10),
-            t10(b4, n.fgTempX10), n.fgTempHost ? " (host-written)" : "", gTempPlausible ? "plausible" : "IMPLAUSIBLE (guard and fast charging off)",
+            t10(b4, n.fgTempX10), n.fgTempHost ? " (host-written)" : "", gTempPlausible ? "plausible" : "IMPLAUSIBLE (fast charging and the cold stop off; the heat tiers still act)",
             crossBlkt ? "blkt agrees" : crossFg ? "fg agrees" : "none agrees (fast charging stays off)");
     }
-    const bool valid = ok && gTempPlausible && gTempGood >= 3;
-    const bool validated = valid && (crossBlkt || crossFg);
+    const bool valid = ok && gTempGood >= 3;
+    const bool validated = valid && gTempPlausible && (crossBlkt || crossFg);
     if (validated != gValidatedNow && gTempJudged) BLOG("chg: temp: %s (bat %s C blkt %s C fg %s C)", validated ? "validated" : "NOT validated",
                                                      t10(b1, bat), t10(b2, n.blktX10), t10(b4, n.fgTempX10));
     gValidatedNow = validated;
@@ -1173,7 +1175,7 @@ void battTick() {
     }
     // Thermal tier (only on a valid reading; an invalid one never relaxes a tier).
     const unsigned before = gTier;
-    if (valid) gTier = tierFor(gTier, bat, n.chgX10);
+    if (valid) gTier = tierFor(gTier, bat, n.chgX10, gTempPlausible);
     if (gTier != before)
         BLOG("chg: thermal: bat %s C chg %s C: %s -> %s%s", t10(b1, bat), t10(b2, n.chgX10), kTierName[before], kTierName[gTier],
             gGuardOn ? "" : " (gts8-chg-guard=0: logged only)");
@@ -1271,10 +1273,10 @@ void battTick() {
     n.charging = n.input && n.chgDtls <= 3 && !gChgStopped;
     if (!(gTicks % 5)) {
         BLOG("soc %d.%d%% %d mV (avg %d) I %d mA (avg %d) cap %d/%d mAh nom %d design %d (raw %x) cyc %d tte %d ttf %d min | "
-            "T bat %s blkt %s chg %s fg %s%s C valid %d | in %d %s CNFG_00 %02x CC %d ILIM %d mA | pd %d mV %d mA | tier %s fast %d mode %u guard %u",
+            "T bat %s blkt %s chg %s fg %s%s C ok %d validated %d | in %d %s CNFG_00 %02x CC %d ILIM %d mA | pd %d mV %d mA | tier %s fast %d mode %u guard %u",
             n.socX10 / 10, n.socX10 % 10, n.vcellMv, n.avgVcellMv, n.curMa, n.avgMa, n.repCapMah, n.fullCapMah, n.nomCapMah, n.designMah,
             n.designRaw, n.cycles, n.tteMin, n.ttfMin, t10(b1, bat), t10(b2, n.blktX10), t10(b3, n.chgX10), t10(b4, n.fgTempX10),
-            n.fgTempHost ? "h" : "", int(validated), int(n.input), n.chgDtls <= 15 ? dtlsName(n.chgDtls) : "?", c0 & 0xff, n.ccMa, n.ilimMa,
+            n.fgTempHost ? "h" : "", int(valid), int(validated), int(n.input), n.chgDtls <= 15 ? dtlsName(n.chgDtls) : "?", c0 & 0xff, n.ccMa, n.ilimMa,
             n.pdMv, n.pdMa, kTierName[gTier], int(gFast), gChgMode, gGuardOn);
         if (!n.fgOk) BLOG("fuel gauge (I2C 0x36) not readable");
     }
