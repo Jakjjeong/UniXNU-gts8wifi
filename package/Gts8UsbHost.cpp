@@ -48,6 +48,7 @@
 #include <libkern/OSKextLib.h>
 #include <pexpert/pexpert.h>
 #include <kern/thread.h>
+#include <kern/sched_prim.h>
 #include <sys/proc.h>
 #include <kern/clock.h>
 #include <mach/mach_time.h>
@@ -65,6 +66,7 @@ extern kmod_info_t g_kernel_kmod_info;
 extern struct vnode *rootvnode;
 extern volatile uint32_t gts8_input_done;   // LegacyDisplayProbe27.cpp: the touch start (apps SMMU stream table) is done
 void gts8_usb_static_init(void) __asm__("__GLOBAL__sub_I_Gts8UsbHost.cpp");
+void gts8_idle_fast(uint32_t us) __attribute__((weak_import));   // XNU gts8-idle-poll.patch: a shorter idle poll bound, 0 ends it
 // The 10 s line of LegacyDisplayProbe27.cpp (gts8-usb:). [0] stage (negative: the step that failed), [1] GSNPSID, [2] rails on
 // (bit 0 L2B, 1 L5B, 2 L1C) | voted << 8 | read failures << 16, [3] GDSC, [4] SMMU slot | bank << 16, [5] EUD enable, [6] HS PHY
 // UTMI_CTRL5 | COMMON0 << 8 | CTRL2 << 16, [7] xHCI start (1 ok, 2 failed) | AppleUSBXHCI load result << 16, [8] interrupts,
@@ -1620,6 +1622,11 @@ void dumpContexts(const char *what, uint64_t pa, unsigned count, unsigned ctx) {
 // registers whenever ERDP or IMAN moves, 4 successful transfers on interrupter 0 (at most 200).
 unsigned gVerbose;
 uint64_t msNow() {uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns / 1000000;}
+uint64_t usNow() {uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns / 1000;}
+// The last time (us) an isochronous transfer event was seen: any event on interrupter 2 (Apple's isochronous completions), or a
+// ring underrun / overrun / missed service (codes 14, 15, 23) on interrupter 0. Drives the isochronous fast mode of the port watch.
+volatile uint64_t gIsoSeenUs;
+uint32_t gIsoUnderruns, gIsoOverruns, gIsoMissed;
 // The controller's output device context of a slot (DCBAA[slot]), 0 if none; context size from HCCPARAMS1.CSZ.
 unsigned ctxSize() {return (rd(xhciRegs, 0x10) & (1u << 2)) ? 64 : 32;}
 uint64_t outputCtx(unsigned slot) {
@@ -1719,6 +1726,10 @@ void i0Event(uint64_t at, const uint32_t (&t)[4]) {
     const unsigned type = (t[3] >> 10) & 63u, code = t[2] >> 24, slot = t[3] >> 24, dci = (t[3] >> 16) & 31u;
     const bool failed = type == 32 && code != 1 && code != 13;
     if (type == 32) epCount(slot, dci, code);
+    if (type == 32 && (code == 14 || code == 15 || code == 23)) {
+        gIsoSeenUs = usNow();
+        if (code == 14) ++gIsoUnderruns; else if (code == 15) ++gIsoOverruns; else ++gIsoMissed;
+    }
     const bool first = failed && firstOf(slot, dci, code);
     // Default: commands and port changes (at most 400 lines a boot) and a failed transfer's first occurrence; gts8-usb-v=2 every event.
     // (type 39, MFINDEX wrap, comes every 2 s: only with gts8-usb-v=2)
@@ -1822,6 +1833,8 @@ void otherEvents(uint32_t rts) {
             const unsigned type = (t[3] >> 10) & 63u, code = t[2] >> 24;
             if (type == 32) {
                 epCount(t[3] >> 24, (t[3] >> 16) & 31u, code);
+                if (i == 2 || code == 14 || code == 15 || code == 23) gIsoSeenUs = usNow();
+                if (code == 14) ++gIsoUnderruns; else if (code == 15) ++gIsoOverruns; else if (code == 23) ++gIsoMissed;
                 if (code != 1 && code != 13) firstError(i, t);
             }
             if (!(gVerbose & 1) || lines >= 1500) return;
@@ -2649,6 +2662,55 @@ void portWrite(vm_offset_t reg, uint32_t pls) {
     const uint32_t keep = ((v & kPortRO) | (v & kPortRWS) | (1u << 16)) & ~(0xfu << 5);
     wr(reg, 0, keep | ((pls & 15u) << 5));   // LWS with the new PLS; no RW1C bit set
 }
+// Isochronous fast mode (v121: the SSL 2 Mk II's playback lost whole stretches, 993 ring underruns on its isoch OUT in a few
+// minutes). AppleUSBAudio refills an isochronous ring from the completions of its earlier frame lists, which reach it only
+// through (1) this watch noticing interrupter 2's IMAN.IP (no interrupt line), (2) the kick running Apple's filter, which
+// signals the controller's work loop thread, and (3) that thread, and later coreaudiod's IO thread, getting a core: a thread
+// made runnable for an idle core waits for that core's next idle poll (idlepoll, 2000 us), as no IPI can wake it. While an
+// isochronous event was seen in the last 500 ms:
+//  - gts8-usb-isowatch=<us> (default 250, 0 off): this watch runs every that many us instead of every usbwatch ms;
+//  - gts8-usb-isoidle=<us> (default 250, 0 off): idle cores poll at most that far ahead (gts8_idle_fast(), XNU
+//    gts8-idle-poll.patch), restored when the stream stops.
+// Every 10 s while it is on: "isoch:" with the watch's real loop period (average and maximum), the longest wait from IMAN.IP
+// seen to ERDP moved per interrupter, the kicks, and the ring underruns / overruns / missed services since the last line.
+uint64_t gWaitSince[4], gConsumeMaxUs[4];
+uint32_t gWaitErdp[4];
+unsigned isoFast(unsigned watchMs) {
+    static unsigned isoWatch = 0xffffffffu, isoIdle = 0xffffffffu;
+    if (isoWatch == 0xffffffffu) {
+        isoWatch = 250; isoIdle = 250;
+        PE_parse_boot_argn("gts8-usb-isowatch", &isoWatch, sizeof isoWatch);
+        PE_parse_boot_argn("gts8-usb-isoidle", &isoIdle, sizeof isoIdle);
+        if (isoWatch && isoWatch < 50) isoWatch = 50;
+    }
+    static bool on;
+    static uint64_t lastLoop, loopSum, loopMax, loops, lastLine, kicks0;
+    static uint32_t under0, over0, missed0;
+    const uint64_t now = usNow();
+    const bool active = gIsoSeenUs && now - gIsoSeenUs < 500000;
+    if (active != on) {
+        on = active;
+        if (gts8_idle_fast && isoIdle) gts8_idle_fast(on ? isoIdle : 0);
+        LOG("isoch: stream %s: port watch every %u us, idle poll bound %u us (gts8-usb-isowatch, gts8-usb-isoidle)%s", on ? "active" : "stopped",
+            on && isoWatch ? isoWatch : watchMs * 1000, on ? isoIdle : 0, gts8_idle_fast ? "" : "; no gts8_idle_fast in this kernel");
+        lastLoop = 0; loopSum = loopMax = loops = 0; lastLine = now;
+        kicks0 = gts8_usb_stats[55]; under0 = gIsoUnderruns; over0 = gIsoOverruns; missed0 = gIsoMissed;
+        for (uint64_t &m : gConsumeMaxUs) m = 0;
+    }
+    if (on) {
+        if (lastLoop) {const uint64_t d = now - lastLoop; loopSum += d; ++loops; if (d > loopMax) loopMax = d;}
+        lastLoop = now;
+        if (now - lastLine >= 10000000) {
+            LOG("isoch: watch loop avg %llu us max %llu us; IP-to-ERDP max i1 %llu i2 %llu us; kicks %u; underruns %u overruns %u missed %u",
+                loops ? loopSum / loops : 0, loopMax, gConsumeMaxUs[1], gConsumeMaxUs[2], gts8_usb_stats[55] - unsigned(kicks0),
+                gIsoUnderruns - under0, gIsoOverruns - over0, gIsoMissed - missed0);
+            lastLine = now; loopSum = loopMax = loops = 0;
+            kicks0 = gts8_usb_stats[55]; under0 = gIsoUnderruns; over0 = gIsoOverruns; missed0 = gIsoMissed;
+            for (uint64_t &m : gConsumeMaxUs) m = 0;
+        }
+    }
+    return on ? isoWatch : 0;
+}
 void portThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "gts8-usb-port");
     unsigned u0 = 1;
@@ -2694,6 +2756,17 @@ void portThread(void *, wait_result_t) {
             for (unsigned i = 1; i < 4 && rts && rts + 0x20 + 32 * i + 0x20 <= 0x8000; ++i) {
                 const uint32_t iman = rd(xhciRegs, rts + 0x20 + 32 * i);
                 const uint64_t now = msNow();
+                // How long Apple takes to consume what it was kicked for: from the first look that finds IMAN.IP set to the first
+                // look that finds ERDP moved (its work loop ran), in us; the maximum per 10 s goes into the isoch line.
+                {
+                    const uint32_t erdp = rd(xhciRegs, rts + 0x20 + 32 * i + 0x18);
+                    if (gWaitSince[i] && erdp != gWaitErdp[i]) {
+                        const uint64_t lat = usNow() - gWaitSince[i];
+                        if (lat > gConsumeMaxUs[i]) gConsumeMaxUs[i] = lat;
+                        gWaitSince[i] = 0;
+                    }
+                    if ((iman & 1u) && !gWaitSince[i]) {gWaitSince[i] = usNow(); gWaitErdp[i] = erdp;}
+                }
                 if (!(iman & 1u)) {pendingSince[i] = 0; continue;}
                 if (!pendingSince[i]) pendingSince[i] = now;
                 // Pending: run the interrupter's handler now (it acknowledges IMAN.IP and consumes the events). Once a millisecond at most.
@@ -2720,10 +2793,18 @@ void portThread(void *, wait_result_t) {
             const uint64_t now = msNow();
             if (now - lastSummary >= 10000) {lastSummary = now; epSummary(now);}
         }
-        // usbwatch=<ms> (default 1): the port watch and interrupter 1-3 service interval.
+        // usbwatch=<ms> (default 1): the port watch and interrupter 1-3 service interval; while an isochronous stream runs,
+        // isoFast() gives the interval in us instead.
         static unsigned watchMs = 0;
         if (!watchMs) {unsigned v = 1; PE_parse_boot_argn("usbwatch", &v, sizeof v); watchMs = v < 1 ? 1 : v > 100 ? 100 : v;}
-        IOSleep(watchMs);
+        const unsigned fastUs = isoFast(watchMs);
+        if (fastUs) {
+            static char wake;
+            assert_wait_timeout(&wake, THREAD_UNINT, fastUs, NSEC_PER_USEC);
+            thread_block(THREAD_CONTINUE_NULL);
+        } else {
+            IOSleep(watchMs);
+        }
     }
 }
 void shimThread(void *, wait_result_t) {
