@@ -15,7 +15,10 @@
 //           translation is ever set up for it (that reset the sheng board).
 //   proof   every period must come back once, in order, with its own token and address, and at the pace of the interface: 10 ms each.
 //           A DSP that only acknowledged buffers would return them at once.
-// Silent by construction: every sample is zero (looked at again before each period is sent), the TDM pins (GPIO126-129) are not switched to the
+// With bit 128 (step 4, off by default) the same PCM loop carries the speaker test's tone instead of zeros only: Gts8AmpTone.cpp owns the
+// amplifiers, the TDM pins, the reset and the cutoff; this file only asks it what each period carries and checks the result against the
+// limit before it is sent. When the loop fails or ends it puts the reset low before anything else.
+// Without bit 128, silent by construction: every sample is zero (looked at again before each period is sent), the TDM pins (GPIO126-129) are not switched to the
 // interface, no amplifier register is written, and the graphs start only while the amplifiers' shared reset (GPIO18) reads low; bit 8
 // (reset kept released) refuses the whole step. TLMM is only read; the
 // one register block written is the apps SMMU (bit 64).
@@ -33,7 +36,9 @@
 #include <mach/mach_time.h>
 extern "C" {
 #include "Gts8Adsp.h"
+#include "Gts8AmpTone.h"
 #include "Gts8AudioReach.h"
+#include "Gts8Cs35l45.h"
 #include "ShengGpr.h"
 vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 void gts8_audio_announce(const char *what);
@@ -71,7 +76,9 @@ bool gDead;                                           // no answer or no DSP: se
 bool gClock, gDevice, gStream, gDeviceOn, gStreamOn;  // what has to be taken down
 
 // The silent PCM run (bit 64).
-bool gPcm, gFilled, gMapped, gDownOk = true;
+constexpr uint32_t kTonePeriods = 6000, kToneAfter = 50, kCoolMs = 240000;   // at most 60 s of PCM; the test starts after 0.5 s of it
+static_assert(AR_TDM_SLOTS == CS45_AMPS && kRate == CS45_TONE_RATE, "the tone's format");
+bool gTone, gPcm, gFilled, gMapped, gDownOk = true;
 volatile uint8_t *gBuffer;      // kBufferPa, normal non-cacheable; set once, never unmapped
 vm_offset_t gSmmu;
 uint32_t gHandle, gSent, gDone, gBad;
@@ -289,20 +296,35 @@ bool smmuStill() {
 
 bool submit() {
     const uint32_t slot = gSent % kSlots;
-    if (!allWords(kPage + slot * kPage, kPeriodBytes, 0)) {LOG("pcm: period %u is not silent: not sent", gSent); return false;}
+    if (gTone) {
+        static int16_t period[kPeriodFrames * CS45_AMPS];   // only this thread
+        unsigned channel = CS45_AMPS;
+        uint32_t first = 0;
+        gts8_tone_next(kPeriodFrames, &channel, &first);
+        cs45_fill(period, kPeriodFrames, first, channel);
+        volatile int16_t *to = reinterpret_cast<volatile int16_t *>(gBuffer + kPage + slot * kPage);
+        for (uint32_t i = 0; i < kPeriodFrames * CS45_AMPS; ++i) to[i] = period[i];
+        __asm__ volatile("dsb sy" ::: "memory");
+        if (!cs45_within_limits(to, kPeriodFrames, channel)) {LOG("pcm: period %u is above the limit: not sent", gSent); return false;}
+    } else if (!allWords(kPage + slot * kPage, kPeriodBytes, 0)) {
+        LOG("pcm: period %u is not silent: not sent", gSent);
+        return false;
+    }
     uint8_t b[GPR_MAX_PACKET];
     const uint32_t n = ar_write(b, sizeof b, kPort, kTokenBase + gSent, kDspData + slot * kPage, gHandle, kPeriodBytes);
     if (!n || gts8_adsp_send(gChannel, b, n)) {LOG("pcm: period %u not sent (queue)", gSent); return false;}
     ++gSent;
     return true;
 }
-// Plays kPeriods silent periods. True when all came back in order at the interface's pace.
-bool playSilence() {
-    const uint64_t start = nowMs(), end = start + kPeriods * 10 + 3000;
+// Plays kPeriods silent periods, or keeps the PCM going until the speaker test has ended. True when all came back in order at the interface's pace.
+bool play() {
+    const uint32_t limit = gTone ? kTonePeriods : kPeriods;
+    const uint64_t start = nowMs(), end = start + limit * 10 + 3000;
+    bool toneOn = false;
     uint64_t moved = start;
     const char *why = nullptr;
-    while (gDone < kPeriods && !why) {
-        while (gSent < kPeriods && gSent - gDone < kInFlight) if (!submit()) {why = "a period could not be sent"; break;}
+    while (gDone < limit && !why && !(toneOn && gts8_tone_state())) {
+        while (gSent < limit && gSent - gDone < kInFlight) if (!submit()) {why = "a period could not be sent"; break;}
         if (why) break;
         ArAnswer a;
         const uint32_t before = gDone;
@@ -312,7 +334,13 @@ bool playSilence() {
         else if (gBad) why = "a bad return";
         else if (nowMs() - moved > 1000) why = "no period came back for 1 s";
         else if (nowMs() >= end) why = "too slow";
-        else if (gDone != before && gDone % 50 == 0 && !ampsHeld(nullptr)) why = "the amplifier reset went high";
+        else if (gDone != before && gDone % 50 == 0 && !toneOn && !ampsHeld(nullptr)) why = "the amplifier reset went high";
+        else if (gTone && !toneOn && gDone >= kToneAfter) {if (gts8_tone_start()) why = "the speaker test did not start"; else toneOn = true;}
+    }
+    if (toneOn && !gts8_tone_state()) {
+        // The test still runs: the reset goes low here and now, then its thread is given time to finish.
+        gts8_tone_abort(why ? why : "the PCM limit");
+        for (unsigned i = 0; i < 300 && !gts8_tone_state(); ++i) IOSleep(10);
     }
     // Periods still out: give the running graph 500 ms to return them before it is stopped.
     for (const uint64_t drain = nowMs() + 500; !gDead && gDone < gSent && nowMs() < drain;) {
@@ -325,7 +353,7 @@ bool playSilence() {
     LOG("pcm: %u sent, %u returned, %u bad; %llu us per period over %u periods (expected %u: %s), longest gap %llu us, first %u in %llu us%s%s",
         gSent, gDone, gBad, (unsigned long long)each, counted, kPeriodUs, pace ? "PACED by the interface" : "WRONG PACE",
         (unsigned long long)gMaxGapUs, kSettle, (unsigned long long)(gDone > kSettle ? gSettledUs - gFirstUs : 0), why ? "; ended: " : "", why ? why : "");
-    return !why && gDone == kPeriods && !gBad && pace;
+    return !why && (gTone ? toneOn && gts8_tone_state() == 1 && gDone == gSent : gDone == kPeriods) && !gBad && pace;
 }
 
 void takeDown() {
@@ -338,7 +366,13 @@ void takeDown() {
     if (gMapped && closed) gDownOk &= command("unmap the PCM buffer", AR_OP_MEM_UNMAP, b, ar_unmap(b, sizeof b, kPort, ++gToken, gHandle));
     if (gClock) gDownOk &= command("release the TDM bit clock", AR_OP_PRM_RELEASE, b,
                                    ar_prm_clock_attr(b, sizeof b, kPort, ++gToken, AR_CLK_PRI_TDM_IBIT, 0, kClockAttribute));
-    if (gFilled) {
+    if (gFilled && gTone) {
+        // The DSP gave the buffer back (or is dead): leave zeros behind.
+        if (closed && !gDead) for (uint32_t i = kPage; i < kPage + kDataBytes; i += 4) writeWord(i, 0);
+        const bool guards = allWords(0, kPage, kGuard) && allWords(kPage + kDataBytes, kPage, kGuard);
+        LOG("pcm: buffer after the run: guards %s; it stays reserved until the restart", guards ? "intact" : "CHANGED");
+        gDownOk &= guards;
+    } else if (gFilled) {
         const bool clean = allWords(0, kPage, kGuard) && allWords(kPage, kDataBytes, 0) && allWords(kPage + kDataBytes, kPage, kGuard);
         LOG("pcm: buffer after the run: %s; it stays reserved until the restart", clean ? "still zero, guards intact" : "CHANGED");
         gDownOk &= clean;
@@ -352,6 +386,14 @@ bool bringUp() {
     const ArFormat f = {kRate, 16, AR_TDM_SLOTS};
     step(3);
     if (!ampsHeld("before")) {LOG("the amplifier reset is not low: refused"); return false;}
+    if (gTone) {
+        int t = 0;
+        const uint64_t end = nowMs() + kCoolMs;
+        if (!gts8_tone_cool(&t)) LOG("the speaker test waits up to %u s for the board to cool (%d.%d C)", kCoolMs / 1000, t / 10, (t < 0 ? -t : t) % 10);
+        while (!gts8_tone_cool(&t) && nowMs() < end && !dspGone()) IOSleep(500);
+        if (!gts8_tone_cool(&t)) {LOG("the board is too warm for the speaker test (%d.%d C): refused", t / 10, (t < 0 ? -t : t) % 10); return false;}
+        LOG("board at %d.%d C", t / 10, t % 10);
+    }
     if (gPcm && (!setupBuffer() || !setupSmmu())) return false;
     gts8_audio_announce("the DSP's LPASS clocks (PRM: primary TDM bit clock 6144000 Hz) and its graph manager");
     if (!(gClock = command("TDM bit clock 6144000 Hz", AR_OP_PRM_REQUEST, b,
@@ -377,8 +419,8 @@ bool bringUp() {
     if (!(gStreamOn = graph("start stream", AR_OP_GRAPH_START, AR_SG_PLAY))) return false;
     step(8);
     if (gPcm) {
-        LOG("RUNNING: primary TDM, 4 slots of 32 bits, 48 kHz, %u periods of 10 ms of zeros", kPeriods);
-        return playSilence();
+        LOG("RUNNING: primary TDM, 4 slots of 32 bits, 48 kHz, %s", gTone ? "zeros until the speaker test asks for a tone" : "500 periods of 10 ms of zeros");
+        return play();
     }
     LOG("RUNNING: primary TDM, 4 slots of 32 bits, 48 kHz, no data; held %u ms", kHoldMs);
     ArAnswer a;
@@ -404,16 +446,17 @@ void graphThread(void *, wait_result_t) {
     takeDown();
     const bool down = !gDead && gDownOk;
     if (ok && down) step(9); else step(-reached);
-    LOG("%s: step %d, %d answers, %d unexpected, %u dropped%s", ok && down ? gPcm ? "PASS (silent PCM), all taken down" : "PASS, all taken down" : ok ? "ran, but the take-down FAILED" :
+    LOG("%s: step %d, %d answers, %d unexpected, %u dropped%s", ok && down ? gTone ? "PASS (speaker test), all taken down" : gPcm ? "PASS (silent PCM), all taken down" : "PASS, all taken down" : ok ? "ran, but the take-down FAILED" :
         "FAILED", reached, gts8_graph_stats[2], gts8_graph_stats[4], gDropped, gDead ? "; the DSP stopped answering, state unknown" : "");
 }
 }  // namespace
 
 // Gts8Audio.cpp calls this right after gts8_adsp_start: the channel has to be registered before the DSP opens it.
-extern "C" void gts8_graph_start(bool pcm) {
+extern "C" void gts8_graph_start(bool pcm, bool tone) {
     static bool started;
     if (started) return;
     started = true;
+    gTone = pcm && tone;
     gPcm = pcm;
     gLock = IOLockAlloc();
     static const Gts8AdspClient client = {dspState, dspReceive};

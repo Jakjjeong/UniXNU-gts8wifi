@@ -11,6 +11,7 @@ kernel link force-loads (configs/gts8wifi_macos_defconfig).
   package/FatVolume.c, QcomMdt.c, QcomQmp.c, QcomGlink.c (+ .h), QcomScm.h: from UniXNU-sheng
 
   package/Gts8AudioGraph.cpp  the primary TDM AudioReach graph (gts8-aud bit 32); Gts8AudioReach.c/.h and ShengGpr.c/.h encode its packets
+  package/Gts8AmpTone.cpp     the speaker test (gts8-aud bit 128, audible); Gts8Cs35l45.c/.h the amplifiers' registers, limits and tone
 
 QcomRpmh.c is linked once, from the USB host's objects (scripts/build-gop-legacy-display-27.py); only its header is used here.
 
@@ -62,7 +63,7 @@ found = {name: sorted(ROOT.glob(f'kits/*/{name}')) for name in
          ('Gts8Audio.cpp', 'QcomSmem.c', 'QcomSmem.h', 'QcomSmp2p.c', 'QcomSmp2p.h', 'SmmuBypass.h', 'Gts8Adsp.cpp', 'Gts8Adsp.h',
           'Gts8AdspFirmware.c', 'FatVolume.c', 'FatVolume.h', 'QcomMdt.c', 'QcomMdt.h', 'QcomQmp.c', 'QcomQmp.h', 'QcomGlink.c',
           'QcomGlink.h', 'QcomScm.h', 'QcomRpmh.h', 'Gts8AudioGraph.cpp', 'Gts8AudioReach.c', 'Gts8AudioReach.h', 'ShengGpr.c',
-          'ShengGpr.h')}
+          'ShengGpr.h', 'Gts8AmpTone.cpp', 'Gts8AmpTone.h', 'Gts8Cs35l45.c', 'Gts8Cs35l45.h')}
 for name, paths in found.items():
     require(len(paths) == 1, f'Expected one device package with {name}, found {paths}')
 board = found['Gts8Audio.cpp'][0].parent
@@ -73,7 +74,7 @@ strict = ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-unnecess
           '-Wno-missing-field-initializers', '-Wno-deprecated-anon-enum-enum-conversion']
 objects = []
 for src in (found[n][0] for n in ('QcomSmem.c', 'QcomSmp2p.c', 'Gts8AdspFirmware.c', 'FatVolume.c', 'QcomMdt.c', 'QcomQmp.c', 'QcomGlink.c',
-                                  'Gts8AudioReach.c', 'ShengGpr.c')):
+                                  'Gts8AudioReach.c', 'ShengGpr.c', 'Gts8Cs35l45.c')):
     obj = OUT / (src.stem + '.o')
     replay(cc, src, obj, includes, ['-Wall', '-Werror', '-Wno-unused-parameter'])
     objects.append(obj)
@@ -85,6 +86,9 @@ replay(cxx, found['Gts8Adsp.cpp'][0], obj, includes + ['-mgeneral-regs-only'], s
 objects.append(obj)
 obj = OUT / 'Gts8AudioGraph.o'
 replay(cxx, found['Gts8AudioGraph.cpp'][0], obj, includes + ['-mgeneral-regs-only'], strict)
+objects.append(obj)
+obj = OUT / 'Gts8AmpTone.o'
+replay(cxx, found['Gts8AmpTone.cpp'][0], obj, includes + ['-mgeneral-regs-only'], strict)
 objects.append(obj)
 
 archive = OUT / 'libGts8Audio.a'

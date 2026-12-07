@@ -28,12 +28,14 @@
 //  32  the AudioReach graph for the primary TDM (Gts8AudioGraph.cpp; opt-in, needs 16, refused with 8): opened, started for 3 s without
 //      data and taken down. The amplifiers stay in reset.
 //  64  with 32: 5 s of silent PCM through that graph from a fixed low DRAM buffer, SMMU stream 0x1801 in pass-through (opt-in).
+// 128  with 1, 16, 32 and 64: the speaker test (Gts8AmpTone.cpp; opt-in, AUDIBLE): one quiet 0.3 s tone per speaker, one at a time.
 #include <stdint.h>
 #include <stddef.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <pexpert/pexpert.h>
 #include <kern/thread.h>
+#include "Gts8AmpTone.h"
 #include "SmmuBypass.h"
 extern "C" {
 #include "QcomSmem.h"
@@ -84,7 +86,7 @@ extern "C" void gts8_audio_announce(const char *what) {
     for (unsigned i = 0; i < 100 && gts8_log_sequence < want; ++i) IOSleep(200);
 }
 extern "C" void gts8_adsp_start(void);   // Gts8Adsp.cpp
-extern "C" void gts8_graph_start(bool pcm);  // Gts8AudioGraph.cpp
+extern "C" void gts8_graph_start(bool pcm, bool tone);  // Gts8AudioGraph.cpp
 namespace {
 void announce(const char *what) {gts8_audio_announce(what);}
 
@@ -188,6 +190,19 @@ bool ampRead(uint8_t addr, uint32_t reg, uint32_t *value, uint32_t *status) {
     cacheRange(buf, 4, true);
     *value = uint32_t(buf[0]) << 24 | uint32_t(buf[1]) << 16 | uint32_t(buf[2]) << 8 | buf[3];
     return good(*status);
+}
+
+// A register write: address and value, 8 bytes.
+bool ampWrite(uint8_t addr, uint32_t reg, uint32_t value) {
+    for (unsigned i = 0; i < 4; ++i) {dmaVirt[i] = uint8_t(reg >> (24 - 8 * i)); dmaVirt[4 + i] = uint8_t(value >> (24 - 8 * i));}
+    cacheRange(dmaVirt, 8, false);
+    wr(se, M_IRQ_CLEAR, 0xffffffff); wr(se, DMA_TX_CLR, 0xffffffff);
+    wr(se, I2C_TX_LEN, 8);
+    wr(se, M_CMD0, (1u << 27) | (uint32_t(addr) << 9));
+    wr(se, DMA_TX_EN_SET, 7);
+    wr(se, DMA_TX_PTR_L, uint32_t(dmaPhys)); wr(se, DMA_TX_PTR_H, uint32_t(dmaPhys >> 32));
+    wr(se, DMA_TX_ATTR, 1); wr(se, DMA_TX_LEN, 8);
+    return good(waitXfer(DMA_TX_STAT, DMA_TX_CLR));
 }
 
 int busInit() {
@@ -330,17 +345,26 @@ void audioThread(void *, wait_result_t) {
     // After the root mount (at most 120 s) and 30 s more, when the boot's own first accesses are over and the log thread runs.
     for (unsigned i = 0; i < 1200 && !rootvnode; ++i) IOSleep(100);
     IOSleep(30000);
-    LOG("start (gts8-aud=%u: 1 amplifier IDs, 2 ADSP state, 4 LPASS read, 8 keep reset released, 16 ADSP boot + GLINK, 32 TDM graph, 64 silent PCM)", gBits);
+    LOG("start (gts8-aud=%u: 1 amplifier IDs, 2 ADSP state, 4 LPASS read, 8 keep reset released, 16 ADSP boot + GLINK, 32 TDM graph, 64 silent PCM, 128 speaker test)", gBits);
     if (gBits & 2) adspSurvey();
     if (gBits & 1) ampsProbe();
     if (gBits & 4) lpassProbe();
     if (gBits & 16) gts8_adsp_start();   // its own thread; its lines are gts8-audio: adsp:
-    if ((gBits & 32) && (gBits & 16) && !(gBits & 8)) gts8_graph_start(gBits & 64);
+    if ((gBits & 128) && ((gBits & (1 | 8 | 16 | 32 | 64)) != (1 | 16 | 32 | 64) || gts8_audio_stats[1] != 0xf)) {
+        LOG("tone: bit 128 needs bits 1, 16, 32 and 64, refuses 8, and needs all four amplifiers to have answered (%x): nothing is started", gts8_audio_stats[1]);
+    } else if ((gBits & 32) && (gBits & 16) && !(gBits & 8)) gts8_graph_start(gBits & 64, gBits & 128);
     else if (gBits & (32 | 64)) LOG("graph: bit 32 needs bit 16, bit 64 needs both, and bit 8 is refused (the amplifiers must stay in reset): not started");
     LOG("done; amplifiers %x, ADSP %x", gts8_audio_stats[1], gts8_audio_stats[6]);
     thread_terminate(current_thread());
 }
 }  // namespace
+
+// For the speaker test (Gts8AmpTone.cpp), after the ID probe is over.
+extern "C" int gts8_amp_read(uint8_t address, uint32_t reg, uint32_t *value) {
+    uint32_t status = 0;
+    return dmaVirt && se && ampRead(address, reg, value, &status) ? 0 : -1;
+}
+extern "C" int gts8_amp_write(uint8_t address, uint32_t reg, uint32_t value) {return dmaVirt && se && ampWrite(address, reg, value) ? 0 : -1;}
 
 // The late display probe (LegacyDisplayProbe27.cpp) calls this; the work runs on its own thread.
 extern "C" void gts8_audio_start(void) {
