@@ -265,3 +265,28 @@ done:
 }
 ''' + s[end:])
 print('patched drivers/AdrenoMetal/shaders/scanout_convert.ll')
+
+# supportsFamily: looked up its caller with dladdr on every call (to answer RenderBox differently). QuartzCore's pixel-format lookups ask it
+# through Metal.framework, several times for each surface it makes, and dladdr walks that image's whole symbol table (28381 entries in
+# 26C5035r's cache) for the nearest name: 26 of 98 on-CPU drawing samples of WindowServer's main thread (v110 to v153a) were in that walk.
+# The answer for a return address never changes, so it is looked up once and kept. The existing A/B file (no-answer-cache) asks every time.
+replace('drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm',
+        "static BOOL (*gFamilyAnswer)(id,SEL,NSUInteger);\n",
+        "static BOOL (*gFamilyAnswer)(id,SEL,NSUInteger);\n"
+        "// Whether a return address lies in RenderBox. Kept for each call site in one word: the address (4-byte aligned) with the answer in bit 0,\n"
+        "// so a reader never sees the address of one site with the answer of another; two sites that share a slot only look up again.\n"
+        "static bool siteInRenderBox(const void *address) {\n"
+        " static std::atomic<uintptr_t> sites[512];\n"
+        " const uintptr_t site=(uintptr_t)address;\n"
+        " std::atomic<uintptr_t> &slot=sites[(site>>2)%512];\n"
+        " const uintptr_t seen=slot.load(std::memory_order_relaxed);\n"
+        " if(!gNoAnswerCache && (seen&~(uintptr_t)1)==site)return seen&1;\n"
+        " Dl_info info;\n"
+        " const bool inside=dladdr(address,&info) && info.dli_fname && strstr(info.dli_fname,\"/RenderBox.framework/\");\n"
+        " slot.store(site|(inside?1:0),std::memory_order_relaxed);\n"
+        " return inside;\n"
+        "}\n")
+replace('drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm',
+        "  Dl_info caller;\n"
+        "  if(dladdr(__builtin_return_address(0),&caller) && caller.dli_fname && strstr(caller.dli_fname,\"/RenderBox.framework/\"))return NO;\n",
+        "  if(siteInRenderBox(__builtin_return_address(0)))return NO;\n")

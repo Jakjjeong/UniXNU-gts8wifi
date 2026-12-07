@@ -1026,13 +1026,13 @@ void gts8IpiReport()
 }
 // After each gts8-cpu report: the user stacks of the user threads that used a tenth of a core or more in it, three shots 150 ms apart
 // (what a busy daemon calls; a shot is the thread's last kernel entry). At most 4 rounds for each process name and 12 names, so a
-// long run does not fill the log. hotsample=0 turns it off. Log only.
+// long run does not fill the log. hotsample=0 turns it off, hotsample=<n> (2..200) allows n rounds for each name. Log only.
 void gts8HotSample()
 {
     if (!&gts8_hot_tid || !&gts8_hot_name || !&gts8_sample_tid || !gts8_sample_process) return;
-    static int on = -1;
-    if (on < 0) {unsigned v = 1; PE_parse_boot_argn("hotsample", &v, sizeof v); on = v != 0;}
-    if (!on) return;
+    static int limit = -1;
+    if (limit < 0) {unsigned v = 1; PE_parse_boot_argn("hotsample", &v, sizeof v); limit = v < 2 ? int(v) * 4 : v > 200 ? 200 : int(v);}
+    if (!limit) return;
     static char names[12][33];
     static unsigned rounds[12];
     unsigned counted = 0;   // names already counted in this report (a process may have several busy threads)
@@ -1042,7 +1042,7 @@ void gts8HotSample()
         if (k == 12) continue;
         if (!names[k][0]) strlcpy(names[k], gts8_hot_name[i], sizeof names[k]);
         if (!(counted & 1u << k)) {
-            if (rounds[k] >= 4) continue;
+            if (rounds[k] >= unsigned(limit)) continue;
             ++rounds[k];
             counted |= 1u << k;
         }
