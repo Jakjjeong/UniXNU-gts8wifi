@@ -857,8 +857,9 @@ void vbusPoll() {
 //                   is validated (below) and 15-38 C; otherwise normal.
 // Heat steps (v114: CHG_CC 2500 / ILIM 3000 at 5 V gave +1.6 A but chg_thm 65 -> 71 C and ap_therm 44 -> 50 C with the battery at
 // 32 C: the heat is the charger IC's and the board's). The allowed CHG_CC follows ap_therm and chg_thm: 2500 mA up to ap 42 /
-// chg 65 C, falling linearly to 1500 mA at ap 46 / chg 70 C, 1000 mA at ap 48 / chg 73 C, 500 mA at ap 50 / chg 76 C, in 250 mA
-// steps. Down at once; up one step per 30 s and only if 1.5 C cooler readings still allow it. A missing ap or chg reading
+// chg 64 C, falling linearly to 1500 mA at ap 46 / chg 68 C; 1500 mA (v113's comfortable charge, ap 44-47 / chg 61-65 C) is the
+// floor below ap 49 / chg 72 C; 1000 mA from ap 49 / chg 72 C, 500 mA from ap 51 / chg 75 C (v137: the old linear fall below
+// 1500 mA held a warm-idling board at 750 mA and +0.07 A). 250 mA steps. Down at once; up one step per 30 s and only if 1.5 C cooler readings still allow it. A missing ap or chg reading
 // allows 1500 mA at most. CHGIN_ILIM follows as 6/5 of CHG_CC at 5 V (2500 -> 3000, 1500 -> 1800). The tiers below cap it further.
 // Thermal tiers (battery thermistor, 0.1 C; charger thermistor chg_thm as a second limit), escalation at once, recovery with
 // hysteresis: taper >= 40 C (CHG_CC <= 1000 mA, 5 V; back < 38), hot >= 45 C (CHG_CC <= 500 mA; back < 43), stop >= 50 C,
@@ -1070,16 +1071,17 @@ int gSavedCc = -1, gSavedIlim = -1;   // CHG_CC / CHGIN_ILIM codes before our fi
 int gHeatCc;              // the heat step's CHG_CC (0: not set since the input came)
 unsigned gHeatTick;       // battTick count at the last step up
 // The CHG_CC a board-heat reading allows (0.1 C; kNoTemp: no reading): see "Heat steps" above.
+// full: 2500 mA at or below; norm: 1500 mA from here (linear in between); low: 1000 mA from here; min: 500 mA from here.
 int heatCapOne(int t, int full, int norm, int low, int min) {
     if (t <= full) return 2500;
-    if (t <= norm) return 2500 - (t - full) * 1000 / (norm - full);
-    if (t <= low) return 1500 - (t - norm) * 500 / (low - norm);
-    if (t <= min) return 1000 - (t - low) * 500 / (min - low);
+    if (t < norm) return 2500 - (t - full) * 1000 / (norm - full);
+    if (t < low) return 1500;
+    if (t < min) return 1000;
     return 500;
 }
 int heatCap(int ap, int chg) {
     const bool apOk = ap != kNoTemp && ap > 0 && ap < 1000, chgOk = chg != kNoTemp && chg > 0 && chg < 1000;
-    int a = apOk ? heatCapOne(ap, 420, 460, 480, 500) : 1500, c = chgOk ? heatCapOne(chg, 650, 700, 730, 760) : 1500;
+    int a = apOk ? heatCapOne(ap, 420, 460, 490, 510) : 1500, c = chgOk ? heatCapOne(chg, 640, 680, 720, 750) : 1500;
     if (!apOk && !chgOk) a = c = 1500;
     const int v = a < c ? a : c;
     return v / 250 * 250;
