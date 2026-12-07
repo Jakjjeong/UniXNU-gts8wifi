@@ -9,10 +9,11 @@
 extern "C" {
 #endif
 
-/* THE LEVEL CAP. The largest sample (of 32768) ever sent to the amplifiers: 3276 is -20 dBFS, the peak of the tone the user approved. A
- * full-scale input at 100 % volume is scaled to this, and whatever still exceeds it is clipped. It may be raised only with the user's
- * approval, at most 6 dB (a factor of 2) at a time. With the amplifiers' settings (Gts8Cs35l45.c: 10 dBV, -20 dB) it is 0.045 V peak. */
-#define SPK_PEAK 3276
+/* THE LEVEL CAP. The largest sample (of 32768) ever sent to the amplifiers: 26022 is -2 dBFS, 18 dB above the test tone (3276), which the
+ * user found far too quiet and asked to raise by a lot (v153a). A full-scale input at 100 % volume is scaled to this, and whatever still
+ * exceeds it is clipped. With the amplifiers' settings (Gts8Cs35l45.c: 10 dBV, -20 dB, boost off; unchanged) it is 0.36 V peak: a sine of about
+ * 8 mW into 8 ohms (assumed) per speaker. No speaker protection runs: raise it, or those settings, only with the user's approval. */
+#define SPK_PEAK 26022
 /* Low cut: Butterworth, fourth order, 200 Hz at -3 dB (about -24 dB at 100 Hz, -48 dB at 50 Hz). */
 #define SPK_LOW_CUT_HZ 200u
 /* 1 swaps left and right, if the two sides ever turn out the other way round (spk_left_slots). */

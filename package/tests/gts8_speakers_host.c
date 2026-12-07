@@ -23,7 +23,7 @@ static double level(double hz, double amplitude, uint32_t volume)
 }
 int main(void)
 {
-    CHECK(SPK_PEAK == 3276 && SPK_RING % SPK_PERIOD == 0);
+    CHECK(SPK_PEAK == 26022 && SPK_RING % SPK_PERIOD == 0);
     CHECK(spk_from_float(bits(0.f)) == 0 && spk_from_float(bits(-0.f)) == 0 && spk_from_float(bits(1.f)) == 8388607 && spk_from_float(bits(-1.f)) == -8388607);
     CHECK(spk_from_float(bits(1e30f)) == 8388607 && spk_from_float(bits(-INFINITY)) == -8388607 && spk_from_float(bits(NAN)) == 0 && spk_from_float(bits(1e-30f)) == 0);
     for (int i = 0; i < 200000; ++i) {const float f = (float)(rand() / (double)RAND_MAX * 2 - 1); CHECK(fabs(spk_from_float(bits(f)) - f * 8388608.) <= 1.01);}

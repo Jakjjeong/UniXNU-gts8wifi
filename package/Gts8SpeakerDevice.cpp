@@ -30,7 +30,7 @@ namespace {
 constexpr UInt32 kSafetyFrames = 4800;
 // From the ring to the speakers: six periods at the DSP and about two in it.
 constexpr UInt32 kLatencyFrames = 8 * SPK_PERIOD;
-// The slider: 48 dB in half decibels. 100 % is 0 dB, which the cap makes -20 dBFS. A new installation starts at -16 dB; macOS keeps the last value.
+// The slider: 48 dB in half decibels. 100 % is 0 dB, which the cap makes -2 dBFS. A new installation starts at -16 dB; macOS keeps the last value.
 constexpr SInt32 kFirstVolume = 64;
 constexpr IOFixed kMinDb = -48 * 65536, kMaxDb = 0;
 constexpr UInt32 kTerminalSpeaker = 0x0301;     // USB terminal types, which the family uses
