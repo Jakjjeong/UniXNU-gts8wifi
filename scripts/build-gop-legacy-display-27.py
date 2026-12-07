@@ -384,9 +384,9 @@ extern "C" int boot_progress_prepare_scanout(void) {return 1;}
 extern "C" void boot_progress_cancel_scanout(void) {}
 extern "C" void boot_progress_stage(const char *) {}
 extern "C" int boot_progress_pulse_anchor(uintptr_t,uint64_t,unsigned,unsigned,unsigned) {return 0;}
-// Touch on macOS: the iPadOS link stubs' HID counters (read by the touch diagnostic), no hardware buttons and no USB console.
+// Touch on macOS: the iPadOS link stubs' HID counters (read by the touch diagnostic) and no USB console. The hardware buttons'
+// native_buttons_set_sink is package/Gts8Keys.cpp's.
 extern "C" {volatile unsigned gts8_hid_obs_count[8];volatile int gts8_hid_obs_last[8];}
-extern "C" void native_buttons_set_sink(void (*)(void *,uint32_t),void *) {}
 extern "C" size_t qcom_usb_debug_write(const void *,size_t size) {return size;}
 ''')
 compile_cpp(support, OUT / 'LegacyDisplaySupport27.o')
