@@ -882,7 +882,7 @@ void vbusPoll() {
 //                   the guard on and a plausible battery temperature; v112 found 100 mA / 500 mA left in the charger).
 //  gts8-chg=<n>     1 (default) adaptive fast charging at 5 V: CHG_CC up to 2500 mA, stepped by board heat (below);
 //                   0 normal 5 V charging as above (1500 mA, also stepped down by heat); 2 as 1 plus the 9 V fixed PDO while the
-//                   heat step is above 1500 mA (CHGIN_ILIM <= 2/3 of CHG_CC, <= 1650 mA). Fast only while the battery temperature
+//                   heat step is 1000 mA or more (CHGIN_ILIM for the battery plus 5 W, <= 1650 mA). Fast only while the battery temperature
 //                   is validated (below) and 15-38 C; otherwise normal.
 // Heat steps (v114: CHG_CC 2500 / ILIM 3000 at 5 V gave +1.6 A but chg_thm 65 -> 71 C and ap_therm 44 -> 50 C with the battery at
 // 32 C: the heat is the charger IC's and the board's). The allowed CHG_CC follows ap_therm and chg_thm: 2500 mA up to ap 42 /
@@ -899,7 +899,7 @@ void vbusPoll() {
 constexpr int kNoTemp = -10000;
 constexpr int kFgResistor = 5;             // vendor DT fuelgauge,fg_resistor
 constexpr int kNormalCcMa = 1500, kChgHighCcMa = 1900, kChgHighIlimMa = 1000;
-constexpr int kFastCcMa = 2500, kTaperCcMa = 1000, kHotCcMa = 500, kPd9IlimMa = 1650, kPdPreIlimMa = 500;
+constexpr int kFastCcMa = 2500, kTaperCcMa = 1000, kHotCcMa = 500, kPd9IlimMa = 1650, kPd9MinCcMa = 1000, kPdPreIlimMa = 500;
 enum : unsigned {kTierNormal, kTierTaper, kTierHot, kTierStop};
 const char *const kTierName[] = {"normal", "taper", "hot", "STOP"};
 struct BattSnap {
@@ -968,8 +968,11 @@ int adcConvert(unsigned vchan) {
     if (!(en & 0x80) && !adcWr(0x46, uint8_t(en | 0x80))) return -1;
     // DIG_PARAM: CAL_VAL 0 (timer), CAL_SEL 1 (ratiometric), DEC_RATIO 2 (the default); one sample; 200 us settle (code 2).
     if (!adcWr(0x42, uint8_t((dig & ~0x7c) | (1u << 4) | (2u << 2))) || !adcWr(0x43, uint8_t(avg & ~7)) || !adcWr(0x44, chan) ||
-        !adcWr(0x45, uint8_t((dly & ~0x0f) | 2)) || !adcWr(0x47, 0x80))
+        !adcWr(0x45, uint8_t((dly & ~0x0f) | 2)))
         return -1;
+    // The selection read back before and after the conversion, and the data twice: a disturbed SPMI byte must not become a temperature.
+    const auto selected = [&] {const int a = adcRd(0x40), c = adcRd(0x44); return a >= 0 && (a & 0x0f) == sid && c == chan;};
+    if (!selected() || !adcWr(0x47, 0x80)) return -1;
     int st = -1;
     for (unsigned i = 0; i < 25; ++i) {
         IOSleep(1);
@@ -978,7 +981,7 @@ int adcConvert(unsigned vchan) {
     }
     if (st < 0 || (st & 3) != 1 || (st & 0x80)) return -1;
     const int lo = adcRd(0x50), hi = adcRd(0x51);
-    if (lo < 0 || hi < 0) return -1;
+    if (lo < 0 || hi < 0 || adcRd(0x50) != lo || adcRd(0x51) != hi || !selected()) return -1;
     const int code = lo | hi << 8;
     if (code == 0x8000) return -1;
     return code > 0x7fff ? 0 : code;
@@ -1000,6 +1003,50 @@ int thmTemp(const int (&table)[23], int uv) {
     for (unsigned i = 0; i < 22; ++i)
         if (uv <= table[i + 1]) return 900 - 50 * int(i) - int(int64_t(50) * (uv - table[i]) / (table[i + 1] - table[i]));
     return kNoTemp;
+}
+// ---- Filtered thermistors ----
+// v141c: single wrong samples (bat 49.9 C between 33.0 C ones, "--") each threw charging back to the charger's own 100 / 500 mA. None
+// in v112-v137; they came with the key polling (083f8e4), whose SPMI reads ran at the same time as the ADC's until 80fa6d6's mutex.
+// On top of that mutex: the median of 3 conversions (one retry); a step of more than 5 C from the last value counts only when the
+// next measurement confirms it (2 s for the battery, so real heat still acts promptly); without a good measurement the last
+// value is held for 10 s, then there is none. fresh is false while a value is held: nothing is raised on a held value.
+constexpr int kThmJump = 50;
+constexpr uint64_t kThmHoldMs = 10000;
+struct Thm {const char *name; unsigned chan; const int (*table)[23]; int value, pending; uint64_t goodMs; bool fresh; unsigned odd;};
+Thm gThmBat = {"bat", 0x145, &kThmBat, kNoTemp, kNoTemp, 0, false, 0}, gThmBlkt = {"blkt", 0x146, &kThmBlkt, kNoTemp, kNoTemp, 0, false, 0},
+    gThmChg = {"chg", 0x148, &kThmChg, kNoTemp, kNoTemp, 0, false, 0}, gThmAp = {"ap", 0x144, &kThmAp, kNoTemp, kNoTemp, 0, false, 0};
+uint64_t battMs() {uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns / 1000000;}
+int absDiff(int a, int b) {return a > b ? a - b : b - a;}
+int thmSample(const Thm &t) {
+    int v[3] = {};
+    unsigned n = 0;
+    for (unsigned tries = 0; tries < 4 && n < 3; ++tries) {
+        const int c = thmTemp(*t.table, adcUv(adcConvert(t.chan)));
+        if (c != kNoTemp) v[n++] = c;
+    }
+    if (n < 2) return kNoTemp;
+    if (n == 2) return absDiff(v[0], v[1]) <= kThmJump ? (v[0] + v[1]) / 2 : kNoTemp;
+    const int lo = v[0] < v[1] ? v[0] : v[1], hi = v[0] < v[1] ? v[1] : v[0];
+    return v[2] < lo ? lo : v[2] > hi ? hi : v[2];
+}
+int thmRead(Thm &t) {
+    const int m = thmSample(t);
+    const uint64_t now = battMs();
+    const bool near = m != kNoTemp && (t.value == kNoTemp || absDiff(m, t.value) <= kThmJump);
+    const bool confirmed = m != kNoTemp && t.pending != kNoTemp && absDiff(m, t.pending) <= kThmJump;
+    t.fresh = near || confirmed;
+    if (t.fresh) {
+        if (!near) BLOG("adc: %s stepped %d -> %d (0.1 C), confirmed", t.name, t.value, m);
+        t.value = m; t.pending = kNoTemp; t.goodMs = now;
+        return m;
+    }
+    ++t.odd;
+    t.pending = m;
+    if (t.value != kNoTemp && now - t.goodMs >= kThmHoldMs) {
+        BLOG("adc: %s: no good reading for 10 s (last %d, now %d, 0.1 C; -10000 none)", t.name, t.value, m);
+        t.value = kNoTemp;
+    }
+    return t.value;
 }
 
 // ---- Fuel gauge ----
@@ -1123,7 +1170,8 @@ bool gPdFail, gInputPrev, gWdtKick;
 unsigned gOffTicks;
 bool gStuckHigh;
 unsigned gDtlsPrev = 0xff;
-int gLastBat = kNoTemp;
+uint64_t gCrossMs;                  // when the cross-check last held
+unsigned gPd9Tick, gPdBad;          // battTick count of the last step back from 9 V (0: none), bad 9 V readings in a row
 PdCaps gCaps;
 bool chgWriteCc(int code, const char *why) {
     const int c2 = regRead(kCharger, 0xb9);
@@ -1176,14 +1224,19 @@ void battTick() {
     char b1[12], b2[12], b3[12], b4[12], b5[12];
     ++gTicks;
     // Fuel gauge.
-    int soc = 0, vcell = 0, avgV = 0, cur = 0, avg = 0, rep = 0, full = 0, nom = 0, design = 0, cyc = 0, tte = 0, ttf = 0, temp = 0, cfg = 0;
+    int soc = 0, vcell = 0, avgV = 0, cur = 0, avg = 0, rep = 0, full = 0, nom = 0, design = 0, cyc = 0, tte = 0, temp = 0, cfg = 0;
     n.fgOk = fgWord(0x06, soc) && fgWord(0x09, vcell) && fgWord(0x0a, cur) && fgWord(0x0b, avg) && fgWord(0x05, rep) && fgWord(0x35, full);
     if (n.fgOk) {
-        fgWord(0x19, avgV); fgWord(0x23, nom); fgWord(0x18, design); fgWord(0x17, cyc); fgWord(0x11, tte); fgWord(0x20, ttf);
+        fgWord(0x19, avgV); fgWord(0x23, nom); fgWord(0x18, design); fgWord(0x17, cyc); fgWord(0x11, tte);
         const bool t = fgWord(0x08, temp), c = fgWord(0x1d, cfg);
         n.socX10 = soc * 10 / 256; n.vcellMv = fgMv(vcell); n.avgVcellMv = fgMv(avgV); n.curMa = fgMa(cur); n.avgMa = fgMa(avg);
         n.repCapMah = fgMah(rep); n.fullCapMah = fgMah(full); n.nomCapMah = fgMah(nom); n.designMah = fgMah(design); n.designRaw = design;
-        n.cycles = cyc / 100; n.tteMin = fgMin(tte); n.ttfMin = fgMin(ttf);
+        n.cycles = cyc / 100; n.tteMin = fgMin(tte);
+        // The gauge's TTF register stays 0 while charging (v141c), so the estimate is the missing charge over the average current.
+        // macOS needs it to change: the login window's battery (LoginUIKit LUIBatteryStatusController, 26C5035r) refreshes only on
+        // com.apple.system.powersources.timeremaining and .lowbattery, not on .percent.
+        n.ttfMin = n.avgMa >= 50 && n.fullCapMah > n.repCapMah ? (n.fullCapMah - n.repCapMah) * 60 / n.avgMa : -1;
+        if (n.ttfMin > 5999) n.ttfMin = -1;
         n.fgTempX10 = t ? int16_t(temp) * 10 / 256 : kNoTemp;
         n.fgTempHost = !c || (cfg & 0x100);
         if (n.socX10 > 1000) n.socX10 = 1000;
@@ -1191,13 +1244,12 @@ void battTick() {
         n.fgTempX10 = kNoTemp;
     }
     // Thermistors.
-    const int bat = thmTemp(kThmBat, adcUv(adcConvert(0x145)));
+    const int bat = thmRead(gThmBat);
     n.batX10 = bat;
-    n.blktX10 = thmTemp(kThmBlkt, adcUv(adcConvert(0x146)));
-    n.chgX10 = thmTemp(kThmChg, adcUv(adcConvert(0x148)));
-    bool ok = bat != kNoTemp && bat >= -200 && bat <= 850 && !(gLastBat != kNoTemp && (bat - gLastBat > 100 || gLastBat - bat > 100));
-    if (bat != kNoTemp) gLastBat = bat;
-    gTempGood = ok ? gTempGood + 1 : 0;
+    n.blktX10 = thmRead(gThmBlkt);
+    n.chgX10 = thmRead(gThmChg);
+    const bool ok = bat != kNoTemp;
+    gTempGood = !ok ? 0 : gThmBat.fresh ? gTempGood + 1 : gTempGood;
     const bool crossBlkt = n.blktX10 != kNoTemp && bat != kNoTemp && n.blktX10 - bat <= 100 && bat - n.blktX10 <= 100;
     const bool crossFg = !n.fgTempHost && n.fgTempX10 != kNoTemp && bat != kNoTemp && n.fgTempX10 - bat <= 100 && bat - n.fgTempX10 <= 100;
     if (!gTempJudged && gTempGood >= 3) {
@@ -1210,8 +1262,11 @@ void battTick() {
             t10(b4, n.fgTempX10), n.fgTempHost ? " (host-written)" : "", gTempPlausible ? "plausible" : "IMPLAUSIBLE (fast charging and the cold stop off; the heat tiers still act)",
             crossBlkt ? "blkt agrees" : crossFg ? "fg agrees" : "none agrees (fast charging stays off)");
     }
-    const bool valid = ok && gTempGood >= 3;
-    const bool validated = valid && gTempPlausible && (crossBlkt || crossFg);
+    // Held values count as valid (thmRead gives up after 10 s); a cross-check that fails must fail for 10 s. The battery's own heat
+    // tiers below do not wait for either.
+    const bool valid = ok && gTempJudged;
+    if (crossBlkt || crossFg) gCrossMs = battMs();
+    const bool validated = valid && gTempPlausible && gCrossMs && battMs() - gCrossMs < kThmHoldMs;
     if (validated != gValidatedNow && gTempJudged) BLOG("chg: temp: %s (bat %s C blkt %s C fg %s C)", validated ? "validated" : "NOT validated",
                                                      t10(b1, bat), t10(b2, n.blktX10), t10(b4, n.fgTempX10));
     gValidatedNow = validated;
@@ -1236,7 +1291,7 @@ void battTick() {
             "CHG_DTLS %u | soc %d%% bat %s C", n.input ? "ON" : "off", d0 & 0xff, cc & 0xff, rpName[n.rp], regRead(kUsbc, 0x08) & 0xff,
             readVbypMv(), n.ccMa, n.ilimMa, c0 & 0xff, (c0 >> 4) & 1, n.chgDtls, n.socX10 / 10, t10(b1, bat));
         gInputPrev = n.input;
-        gCapsTries = 0; gCaps.n = 0; gPdOurs = 0; gPdFail = false; gDtlsPrev = 0xff;
+        gCapsTries = 0; gCaps.n = 0; gPdOurs = 0; gPdFail = false; gPdBad = 0; gPd9Tick = 0; gDtlsPrev = 0xff;
         if (!n.input) {
             if (gFast) BLOG("chg: fast: off (input gone)");
             gFast = false; gNormal = false; gHeatCc = 0;
@@ -1289,7 +1344,7 @@ void battTick() {
     if (!gTempJudged && gTicks == 15) BLOG("chg: temp: no valid battery thermistor reading in 30 s: guard and fast charging stay off");
     if (n.input && regsOk) {
         const int origCc = gSavedCc >= 0 ? ccMaOf(gSavedCc) : n.ccMa, origIlim = gSavedIlim >= 0 ? ilimMaOf(gSavedIlim) : n.ilimMa;
-        int wantCc = -1, wantIlim = -1;
+        int wantCc = -1, wantIlim = -1, ilim5 = -1;
         bool want9 = false;
         const unsigned tier = gGuardOn ? gTier : kTierNormal;
         unsigned pos9 = 0;
@@ -1307,7 +1362,7 @@ void battTick() {
             if (!gHeatCc) {gHeatCc = down < kNormalCcMa ? down : kNormalCcMa; gHeatTick = gTicks; why = "start";}
             if (gHeatCc > top) {gHeatCc = top; why = "mode";}
             if (down < gHeatCc) {gHeatCc = down; why = "hotter";}
-            else if (gHeatCc < top && up >= gHeatCc + 250 && gTicks - gHeatTick >= 15) {gHeatCc += 250; gHeatTick = gTicks; why = "cooler";}
+            else if (gHeatCc < top && gThmAp.fresh && gThmChg.fresh && gThmBat.fresh && up >= gHeatCc + 250 && gTicks - gHeatTick >= 15) {gHeatCc += 250; gHeatTick = gTicks; why = "cooler";}
             if (gHeatCc < before) gHeatTick = gTicks;   // a step down restarts the 30 s before the next step up
             if (gHeatCc != before) {
                 char h1[12], h2[12], h3[12];
@@ -1316,11 +1371,15 @@ void battTick() {
             }
             wantCc = gHeatCc;
             const int ilimHeat = gHeatCc * 6 / 5;
-            wantIlim = src5 > 0 ? (src5 < ilimHeat ? src5 : ilimHeat) : -1;
-            // 9 V (gts8-chg=2): only above the normal step; the input limit then 2/3 of CHG_CC (2500 -> 1666 mA, ~15 W).
-            pos9 = gFast && gChgMode >= 2 && !gPdFail && gHeatCc > kNormalCcMa ? pdFind9(gCaps) : 0;
+            ilim5 = src5 > 0 ? (src5 < ilimHeat ? src5 : ilimHeat) : -1;
+            wantIlim = ilim5;
+            // 9 V (gts8-chg=2): from the 1000 mA step up, at the earliest 60 s after a step back to 5 V. The input limit covers the
+            // battery (CHG_CC at 4 V) and 5 W for the system at 88 % efficiency: 1000 mA -> 1136, 1500 -> 1388, 2000 -> 1641 mA, at most
+            // 1650 mA. v141c: at 5 V the input limit, not CHG_CC, starved the battery.
+            pos9 = gFast && gChgMode >= 2 && !gPdFail && !gStuckHigh && gHeatCc >= kPd9MinCcMa &&
+                   (gPdOurs || !gPd9Tick || gTicks - gPd9Tick >= 30) ? pdFind9(gCaps) : 0;
             if (pos9) {
-                int ilim9 = gHeatCc * 2 / 3;
+                int ilim9 = (gHeatCc * 4 + 5000) * 100 / (9 * 88);
                 if (ilim9 > kPd9IlimMa) ilim9 = kPd9IlimMa;
                 if (ilim9 > pdoMa(gCaps.pdo[pos9 - 1])) ilim9 = pdoMa(gCaps.pdo[pos9 - 1]);
                 if (ilim9 >= kPdPreIlimMa) {want9 = true; wantIlim = ilim9;}
@@ -1337,6 +1396,16 @@ void battTick() {
         }
         if ((wantCc >= 0 ? wantCc : origCc) > capCc) wantCc = capCc;
         if ((wantIlim > 0 ? wantIlim : origIlim) > capIlim) wantIlim = capIlim;
+        // At 9 V the input is checked every 2 s: above 10.5 V at once, outside 7.5-10.5 V (or unreadable) twice in a row, ends 9 V for
+        // this attach.
+        if (gPdOurs) {
+            const int v = readVbypMv();
+            gPdBad = v < 7500 || v > 10500 ? gPdBad + 1 : 0;
+            if (v > 10500 || gPdBad >= 2) {
+                BLOG("chg: pd: 9 V contract but VBYP %d mV: back to 5 V until the cable is plugged again", v);
+                gPdFail = true; want9 = false; wantIlim = ilim5;
+            }
+        }
         // 9 V up: input limit to 500 mA first, then the request, then VBYP must reach 8-10 V with CHGIN valid; else back to 5 V
         // for this attach. 9 V down: the 5 V PDO, VBYP back under 6.5 V.
         if (want9 && gPdOurs != pos9) {
@@ -1354,8 +1423,9 @@ void battTick() {
                 pdRequest(1);
                 bool down = false;
                 pdWaitInput(4000, 6500, down);
+                gStuckHigh = !down;
                 want9 = false;
-                wantIlim = src5 > 0 ? (src5 < gHeatCc * 6 / 5 ? src5 : gHeatCc * 6 / 5) : -1;
+                wantIlim = ilim5;
             }
         } else if (!want9 && (gPdOurs || (gPdEver && readVbypMv() > 6500)) && (!gStuckHigh || !(gTicks % 15))) {
             if (gSavedIlim < 0) gSavedIlim = c9 & 0x7f;
@@ -1364,12 +1434,13 @@ void battTick() {
             bool down = false;
             const int v = pdWaitInput(4000, 6500, down);
             BLOG("chg: pd: contract PDO 1: 5000 mV (VBYP %d mV%s)", v, down ? "" : ", NOT back under 6.5 V: input limit stays 500 mA");
-            gPdOurs = 0;
+            gPdOurs = 0; gPdBad = 0; gPd9Tick = gTicks;
             gStuckHigh = !down;
         }
         // A source that stays above 6.5 V after our 5 V request: 500 mA input limit (4.5 W at 9 V) until it is back.
         if (gStuckHigh) {
-            if (readVbypMv() <= 6500) {gStuckHigh = false; BLOG("chg: pd: input back under 6.5 V");}
+            const int v = readVbypMv();
+            if (v >= 0 && v <= 6500) {gStuckHigh = false; BLOG("chg: pd: input back under 6.5 V");}
             else wantIlim = kPdPreIlimMa;
         }
         if (wantCc >= 0) {if (gSavedCc < 0) gSavedCc = c2 & 0x3f; chgWriteCc(ccCodeOf(wantCc), gFast ? "fast" : gNormal ? (tier == kTierNormal && !gChgHigh ? "normal 5 V" : "normal 5 V, guard cap") : "guard cap");}
@@ -1398,14 +1469,13 @@ void battTick() {
     n.tier = gTier; n.fast = gFast;
     n.charging = n.input && n.chgDtls <= 3 && !gChgStopped;
     if (!(gTicks % 5)) {
-        gts8_ap_therm_x10 = thmTemp(kThmAp, adcUv(adcConvert(0x144)));
         gts8_chg_therm_x10 = n.chgX10;
         BLOG("soc %d.%d%% %d mV (avg %d) I %d mA (avg %d) cap %d/%d mAh nom %d design %d (raw %x) cyc %d tte %d ttf %d min | "
-            "T bat %s blkt %s chg %s%s ap %s fg %s%s C ok %d validated %d | in %d %s CNFG_00 %02x CC %d ILIM %d mA | pd %d mV %d mA | tier %s normal %d fast %d step %d mode %u guard %u",
+            "T bat %s blkt %s chg %s%s ap %s fg %s%s C ok %d validated %d | in %d %s CNFG_00 %02x CC %d ILIM %d mA | pd %d mV %d mA | tier %s normal %d fast %d step %d mode %u guard %u | odd %u/%u/%u/%u",
             n.socX10 / 10, n.socX10 % 10, n.vcellMv, n.avgVcellMv, n.curMa, n.avgMa, n.repCapMah, n.fullCapMah, n.nomCapMah, n.designMah,
             n.designRaw, n.cycles, n.tteMin, n.ttfMin, t10(b1, bat), t10(b2, n.blktX10), t10(b3, n.chgX10), gChgHigh ? "!" : "", t10(b5, gts8_ap_therm_x10),
             t10(b4, n.fgTempX10), n.fgTempHost ? "h" : "", int(valid), int(validated), int(n.input), n.chgDtls <= 15 ? dtlsName(n.chgDtls) : "?", c0 & 0xff, n.ccMa, n.ilimMa,
-            n.pdMv, n.pdMa, kTierName[gTier], int(gNormal), int(gFast), gHeatCc, gChgMode, gGuardOn);
+            n.pdMv, n.pdMa, kTierName[gTier], int(gNormal), int(gFast), gHeatCc, gChgMode, gGuardOn, gThmBat.odd, gThmBlkt.odd, gThmChg.odd, gThmAp.odd);
         if (!n.fgOk) BLOG("fuel gauge (I2C 0x36) not readable");
     }
     IOLockLock(gBattLock);
@@ -3301,7 +3371,7 @@ void usbThread(void *, wait_result_t) {
         if (i2c == 1 && gBattOn && !(++battPolls % 4)) battTick();
         // ap_therm every round (about 0.5 s) for the thermal governor (LegacyDisplayProbe27.cpp, gts8-therm:); the ADC is only used
         // from this thread.
-        if (i2c == 1 && gBattOn) gts8_ap_therm_x10 = thmTemp(kThmAp, adcUv(adcConvert(0x144)));
+        if (i2c == 1 && gBattOn) gts8_ap_therm_x10 = thmRead(gThmAp);
         // hostStats runs on its own thread (statsThread): v106/v107 stopped here for good inside it (the power-tree pass's
         // addPowerChild / removePowerChild never returned), which also stopped the CC watch and the boost.
         // ccwatch=<ms> (default 20): the CC / source watch interval; the VBUS and battery polls stay every 25 rounds.
