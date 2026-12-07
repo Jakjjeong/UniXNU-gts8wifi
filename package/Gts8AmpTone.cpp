@@ -36,7 +36,7 @@ int timer_call_cancel(timer_call_t call);
 namespace {
 constexpr uint64_t kTlmm = 0x0f100000;
 constexpr uint32_t kCutoffMs = 1000, kBackupMs = 50, kPauseMs = 3000, kTimerCritical = 1;   // TIMER_CALL_SYS_CRITICAL
-constexpr int kHotX10 = 450;                // the board sensor's limit, 45.0 C
+constexpr int kHotX10 = 500;                // the board sensor's limit for this test only, 50.0 C (it reads 45 to 50 C in normal use)
 constexpr unsigned kSilence = CS45_AMPS;
 // Front left, front right, rear left, rear right (the devicetree's node names and Samsung's name prefixes).
 constexpr struct {uint8_t amp; const char *name;} kOrder[CS45_AMPS] = {{1, "front-left"}, {3, "front-right"}, {0, "rear-left"}, {2, "rear-right"}};

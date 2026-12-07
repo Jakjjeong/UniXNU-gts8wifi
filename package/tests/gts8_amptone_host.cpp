@@ -57,8 +57,10 @@ int main(int, char **argv) {
     std::thread world([&] {                            // the pin, the chips' reset, the timer interrupt
         bool was = false;
         while (!quit) {
-            const bool now = (pinReset[0] & 512) && (pinReset[1] & 2);
-            pinReset[1] = now ? 3 : 0;
+            uint32_t io = pinReset[1];
+            const bool now = (pinReset[0] & 512) && (io & 2);
+            // Only the input bit follows; a write of the controller in between is kept, as the real register keeps it.
+            if (!__atomic_compare_exchange_n(&pinReset[1], &io, (io & 2u) | (now ? 1u : 0u), false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) continue;
             if (now && !was) {fakeReset(); high = nowNs(); ++ups;}
             if (was && !now && nowNs() - high > longest) longest = nowNs() - high;
             was = now;
@@ -81,7 +83,7 @@ int main(int, char **argv) {
                 if ((is("bus-hang") || is("no-timer")) && first > 4800) busHang = true;
                 if (is("pcm-hang") && first > 4800) pcmHang = true;
                 if (is("fault") && first > 4800) faultNow = true;
-                if (is("hot") && first > 4800) gts8_ap_therm_x10 = 451;
+                if (is("hot") && first > 4800) gts8_ap_therm_x10 = 501;
                 if (is("pcm-abort") && first > 4800) gts8_tone_abort("test");
             }
         }
