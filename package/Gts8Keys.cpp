@@ -6,8 +6,11 @@
 //   * volume up: gpio_keys/vol_up, linux,code 0x73, gpios = PM8350 (SPMI SID 1) GPIO 6, active low, pulled up (key_vol_up_default:
 //     bias-pull-up, input-enable). PMIC GPIO n is peripheral 0x88 + (n - 1), so GPIO 6 is 0x8d; its input level is RT_STS (0x10) bit 0
 //     (pinctrl-spmi-gpio pmic_gpio_get).
-//   * volume down and power: PMK8350 (SID 0) pon_hlos@1300, resin (linux,code 0x72) and pwrkey (0x74). PON_RT_STS (0x10) bit 0 is
-//     KPDPWR_N (power) and bit 1 RESIN_N (volume down), set while pressed (pm8941-pwrkey.c).
+//   * volume down and power: PMK8350 (SID 0) pon_hlos@1300, resin (linux,code 0x72) and pwrkey (0x74), "qcom,pmk8350-*": the PON gen3
+//     layout, where PON_RT_STS (0x10) bit 7 is KPDPWR_N_SET (power) and bit 6 RESIN_N_SET (volume down), set while pressed
+//     (pm8941-pwrkey.c PON_GEN3_KPDPWR_N_SET / PON_GEN3_RESIN_N_SET). Bits 0 and 1 are the older PMICs' layout (v139: the power key
+//     never moved bit 0; RT_STS read 0x10 at idle). gts8-keys-pwr=<bit> and gts8-keys-resin=<bit> override the two bits.
+//     Every change of pon_hlos and pon_pbs (0x0800) RT_STS (0x10) and INT_LATCHED (0x18) is logged raw (gts8-keys: pon raw).
 // The registers are only read, through the SPMI arbiter v7's observer channel (as Gts8BluetoothProbe.cpp reads the rails), every 20 ms
 // on this file's thread; a state counts after two equal reads. Nothing is written to a PMIC.
 //
@@ -34,7 +37,8 @@ extern "C" {volatile int32_t gts8_keys_stats[10];}
 
 namespace {
 constexpr uint64_t kSpmiCore = 0x0c400000, kSpmiObs = 0x0c440000;
-constexpr uint8_t kPonSid = 0, kPonPeriph = 0x13, kGpioSid = 1, kGpioPeriph = 0x8d, kRtSts = 0x10;
+constexpr uint8_t kPonSid = 0, kPonPeriph = 0x13, kPbsPeriph = 0x08, kGpioSid = 1, kGpioPeriph = 0x8d, kRtSts = 0x10, kLatched = 0x18;
+unsigned gPowerBit = 7, gResinBit = 6;
 constexpr uint32_t kPollMs = 20, kLongPressMs = 1500;
 // The consumer report's bits (NativeHidInput report 2).
 constexpr uint32_t kVolumeUp = 1u << 2, kVolumeDown = 1u << 3;
@@ -90,6 +94,8 @@ void keysThread(void *, wait_result_t) {
     if (!gCore || !gObs) {gts8_keys_stats[0] = -1; IOLog("gts8-keys: SPMI arbiter not mapped, no buttons\n"); thread_terminate(current_thread()); return;}
     const uint32_t version = rd(gCore, 0);
     const int pon = version >= 0x70000000u ? apidFor(kPonSid, kPonPeriph) : -1, gpio = version >= 0x70000000u ? apidFor(kGpioSid, kGpioPeriph) : -1;
+    const int pbs = version >= 0x70000000u ? apidFor(kPonSid, kPbsPeriph) : -1;
+    IOLog("gts8-keys: PON decoding: power = pon_hlos RT_STS bit %u, volume down = bit %u; pon_pbs (SID 0 0x08) apid %d\n", gPowerBit, gResinBit, pbs);
     gts8_keys_stats[8] = pon; gts8_keys_stats[9] = gpio;
     const int ponStart = pon >= 0 ? readByte(pon, kRtSts) : -1, gpioStart = gpio >= 0 ? readByte(gpio, kRtSts) : -1;
     // The GPIO's mode and pull, for the log: MODE_CTL 0x40 (bits 5:4 = 0 input), DIG_PULL_CTL 0x42, EN_CTL 0x46 (bit 7).
@@ -111,7 +117,19 @@ void keysThread(void *, wait_result_t) {
         IOSleep(kPollMs);
         const int p = pon >= 0 ? readByte(pon, kRtSts) : 0, g = gpio >= 0 ? readByte(gpio, kRtSts) : 1;
         if (p < 0 || g < 0) continue;
-        const uint32_t now = (p & 1 ? 1u : 0u) | (p & 2 ? 2u : 0u) | (g & 1 ? 0u : 4u);
+        {
+            // Raw, read only: every change of the two PON peripherals' RT_STS and INT_LATCHED (at most 300 lines).
+            static int seen[4] = {-2, -2, -2, -2};
+            static unsigned lines;
+            const int raw[4] = {p, pon >= 0 ? readByte(pon, kLatched) : -1, pbs >= 0 ? readByte(pbs, kRtSts) : -1, pbs >= 0 ? readByte(pbs, kLatched) : -1};
+            if ((raw[0] != seen[0] || raw[1] != seen[1] || raw[2] != seen[2] || raw[3] != seen[3]) && lines < 300) {
+                ++lines;
+                IOLog("gts8-keys: pon raw hlos RT_STS %02x INT_LATCHED %02x | pbs RT_STS %02x INT_LATCHED %02x | GPIO6 %02x\n", raw[0] & 0xff,
+                      raw[1] & 0xff, raw[2] & 0xff, raw[3] & 0xff, g & 0xff);
+            }
+            for (unsigned i = 0; i < 4; ++i) seen[i] = raw[i];
+        }
+        const uint32_t now = ((p >> gPowerBit) & 1 ? 1u : 0u) | ((p >> gResinBit) & 1 ? 2u : 0u) | (g & 1 ? 0u : 4u);
         if (now != last) {last = now; continue;}           // two equal reads
         if (!baseline) {
             baseline = true;
@@ -189,6 +207,10 @@ extern "C" void gts8_keys_start(void) {
     PE_parse_boot_argn("gts8-keys", &enabled, sizeof enabled);
     if (!enabled) {IOLog("gts8-keys: off (gts8-keys=0)\n"); return;}
     PE_parse_boot_argn("gts8-keys-lock", &lock, sizeof lock);
+    PE_parse_boot_argn("gts8-keys-pwr", &gPowerBit, sizeof gPowerBit);
+    PE_parse_boot_argn("gts8-keys-resin", &gResinBit, sizeof gResinBit);
+    if (gPowerBit > 7) gPowerBit = 7;
+    if (gResinBit > 7) gResinBit = 6;
     gLock = lock == 1;
     if (!gSinkLock) gSinkLock = IOLockAlloc();
     thread_t thread = THREAD_NULL;
