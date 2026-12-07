@@ -769,19 +769,23 @@ void thermThread(void *, wait_result_t)
     PE_parse_boot_argn("thermhot", &hot, sizeof hot);
     gHotX10 = (hot < 30 || hot > 70 ? 46 : hot) * 10;
     // v131: the first read of domain 1's window (0x17d92000) with its cores never started came back as an undefined-instruction
-    // exception (the hypervisor's answer to the access) and panicked the boot. Domain 1 and 2 are therefore touched only once
-    // ArmCpu reports one of their cores running (armcpu_smp_step 7), TSENS0 only when big cores are configured (no cpus=, or
-    // cpus>4; tsens=0 never), and with log=1 each first access waits until the line announcing it has reached the log.
-    unsigned cpus = 8, tsensOn = 1, logOn = 0;
+    // exception (the hypervisor's answer to the access) and panicked the boot. With log=1 a first access (now only TSENS0) waits
+    // until the line announcing it has reached the log.
+    // v134b: the first read of EPSS domain 1 (0x17d92000) with its A710 cores running stalled the reading core for good (the
+    // governor never ticked again; v133 lost the log thread the same way). Domains 1 and 2 are never touched: the big cores
+    // cannot be capped from this VM, so cpus>4 is unsupported (it runs them at the firmware's frequency, unthrottled). TSENS0 is
+    // opt-in (tsens=1): never read on this board yet.
+    unsigned cpus = 8, tsensOn = 0, logOn = 0;
     PE_parse_boot_argn("cpus", &cpus, sizeof cpus);
     PE_parse_boot_argn("tsens", &tsensOn, sizeof tsensOn);
     PE_parse_boot_argn("log", &logOn, sizeof logOn);
-    const bool bigWanted = cpus > 4, tsensWanted = bigWanted && tsensOn;
+    const bool bigWanted = cpus > 4, tsensWanted = tsensOn == 1;
     epssLoad(0, capMHz ? capMHz : 100000);
     printf("gts8-therm: governor on: hot at ap %u.%u C, A510 ceiling %u MHz; big cores %s (bigcap %u, x2cap %u MHz), TSENS0 %s\n",
            gHotX10 / 10, gHotX10 % 10, gDom[0].va ? gDom[0].khz[gDom[0].ceiling] / 1000 : 0,
-           bigWanted ? "configured: their domains are read once a core runs" : "not configured (cpus<=4): domains 1-2 never touched",
-           bigMHz, x2MHz, tsensWanted ? "read once announced" : "not read");
+           bigWanted ? "RUNNING WITHOUT FREQUENCY CONTROL (cpus>4 unsupported: their EPSS domains stall the core that reads them)"
+                     : "off (cpus<=4)",
+           bigMHz, x2MHz, tsensWanted ? "read once announced (tsens=1)" : "not read (tsens=1 to try)");
     // The A510 ceiling (cpucap=0: left where the boot loader put it).
     if (capMHz) epssVote(0, gDom[0].ceiling, "ceiling (cpucap)");
     unsigned tick = 0, coolTicks = 0;
@@ -815,18 +819,6 @@ void thermThread(void *, wait_result_t)
             tenths(x, sizeof x, tsensMax(5, 13));
             tenths(y, sizeof y, tsensMax(1, 4));
             printf("gts8-therm: TSENS0 %s: big %s C, A510 %s C\n", gTsens ? "mapped" : "NOT mapped", x, y);
-        }
-        for (unsigned i = 1; i < 3 && bigWanted; ++i) {
-            bool running = false;
-            for (unsigned l = 1; l < 8 && &armcpu_smp_step && &armcpu_smp_mpidr; ++l) {
-                const uint32_t core = (armcpu_smp_mpidr[l] >> 8) & 0xff;
-                if (armcpu_smp_step[l] == 7 && (i == 1 ? core >= 4 && core <= 6 : core == 7)) running = true;
-            }
-            if (!running || !ready(i, i == 1 ? "EPSS domain 1 (A710, 0x17d92000)" : "EPSS domain 2 (X2, 0x17d93000)")) continue;
-            done[i] = true;
-            gThermStage = i == 1 ? "EPSS domain 1 first read" : "EPSS domain 2 first read";
-            epssLoad(i, i == 1 ? bigMHz : x2MHz);
-            epssVote(i, gDom[i].ceiling, i == 1 ? "ceiling (bigcap), core running" : "ceiling (x2cap), core running");
         }
         gThermStage = "governing";
         const int ap = &gts8_ap_therm_x10 ? gts8_ap_therm_x10 : kNoTemp;
@@ -878,9 +870,9 @@ void thermThread(void *, wait_result_t)
         if (tick % 60 == 0) {
             char a[16], b[16], l[16];
             tenths(a, sizeof a, ap); tenths(b, sizeof b, gBigDieX10); tenths(l, sizeof l, gLitDieX10);
-            printf("gts8-therm: %s | ap %s big %s lit %s C | d0 %u MHz (row %d) d1 %u MHz (row %d) d2 %u MHz (row %d)\n",
-                   kThermStateName[state], a, b, l, gDom[0].va ? epssNowKHz(gDom[0]) / 1000 : 0, gDom[0].voted,
-                   gDom[1].va ? epssNowKHz(gDom[1]) / 1000 : 0, gDom[1].voted, gDom[2].va ? epssNowKHz(gDom[2]) / 1000 : 0, gDom[2].voted);
+            printf("gts8-therm: %s | ap %s big %s lit %s C | d0 %u MHz (row %d)%s\n", kThermStateName[state], a, b, l,
+                   gDom[0].va ? epssNowKHz(gDom[0]) / 1000 : 0, gDom[0].voted,
+                   bigWanted ? " | BIG CORES RUNNING UNCAPPED (cpus>4 unsupported)" : "");
         }
     }
 }
