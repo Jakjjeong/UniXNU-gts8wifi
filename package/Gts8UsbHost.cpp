@@ -1170,6 +1170,10 @@ bool gPdFail, gInputPrev, gWdtKick;
 unsigned gOffTicks;
 bool gStuckHigh;
 unsigned gDtlsPrev = 0xff;
+// Relaxing anything (a lower tier, the end of a thermal stop or of the 80 C limit, a heat step up) needs kCoolTicks fresh
+// readings in a row (10 s) that all allow it: one wrong cool reading, within 5 C of the last or not, never raises the current.
+constexpr unsigned kCoolTicks = 5;
+unsigned gTierCool, gHighCool, gHeatCool;
 uint64_t gCrossMs;                  // when the cross-check last held
 unsigned gPd9Tick, gPdBad;          // battTick count of the last step back from 9 V (0: none), bad 9 V readings in a row
 PdCaps gCaps;
@@ -1312,14 +1316,21 @@ void battTick() {
     }
     // Thermal tier (only on a valid reading; an invalid one never relaxes a tier).
     const unsigned before = gTier;
-    if (valid) gTier = tierFor(gTier, bat, n.chgX10, gTempPlausible);
+    if (valid) {
+        const unsigned next = tierFor(gTier, bat, n.chgX10, gTempPlausible);
+        gTierCool = next < gTier && gThmBat.fresh && gThmChg.fresh ? gTierCool + 1 : 0;
+        if (next > gTier || gTierCool >= kCoolTicks) {gTier = next; gTierCool = 0;}
+    } else {
+        gTierCool = 0;
+    }
     if (gTier != before)
         BLOG("chg: thermal: bat %s C chg %s C: %s -> %s%s", t10(b1, bat), t10(b2, n.chgX10), kTierName[before], kTierName[gTier],
             gGuardOn ? "" : " (gts8-chg-guard=0: logged only)");
     // The charger thermistor (chg_thm): Samsung's own limit for this model (vendor DT battery,chg_high_temp 80.0 C,
     // chg_high_temp_recovery 77.0 C, chg_charging_limit_current 1900 mA, chg_input_limit_current 1000 mA), on a valid reading.
     if (valid && n.chgX10 != kNoTemp) {
-        const bool high = gChgHigh ? n.chgX10 >= 770 : n.chgX10 >= 800;
+        gHighCool = gChgHigh && n.chgX10 < 770 && gThmChg.fresh ? gHighCool + 1 : 0;
+        const bool high = gChgHigh ? gHighCool < kCoolTicks : n.chgX10 >= 800;
         if (high != gChgHigh) BLOG("chg: thermal: charger thermistor %s C: %s%s", t10(b2, n.chgX10), high ? "HIGH (CHG_CC <= 1900, ILIM <= 1000 mA)" : "back under 77 C",
                                    gGuardOn ? "" : " (gts8-chg-guard=0: logged only)");
         gChgHigh = high;
@@ -1359,10 +1370,11 @@ void battTick() {
             const int down = heatCap(ap, chg), up = heatCap(ap == kNoTemp ? ap : ap + 15, chg == kNoTemp ? chg : chg + 15);
             const int before = gHeatCc;
             const char *why = nullptr;
+            gHeatCool = gHeatCc && gThmAp.fresh && gThmChg.fresh && gThmBat.fresh && up >= gHeatCc + 250 ? gHeatCool + 1 : 0;
             if (!gHeatCc) {gHeatCc = down < kNormalCcMa ? down : kNormalCcMa; gHeatTick = gTicks; why = "start";}
             if (gHeatCc > top) {gHeatCc = top; why = "mode";}
             if (down < gHeatCc) {gHeatCc = down; why = "hotter";}
-            else if (gHeatCc < top && gThmAp.fresh && gThmChg.fresh && gThmBat.fresh && up >= gHeatCc + 250 && gTicks - gHeatTick >= 15) {gHeatCc += 250; gHeatTick = gTicks; why = "cooler";}
+            else if (gHeatCc < top && gHeatCool >= kCoolTicks && gTicks - gHeatTick >= 15) {gHeatCc += 250; gHeatTick = gTicks; gHeatCool = 0; why = "cooler";}
             if (gHeatCc < before) gHeatTick = gTicks;   // a step down restarts the 30 s before the next step up
             if (gHeatCc != before) {
                 char h1[12], h2[12], h3[12];
