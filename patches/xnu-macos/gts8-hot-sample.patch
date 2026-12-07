@@ -1,0 +1,72 @@
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+index fcf7c71..d6ce71a 100644
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -2047,10 +2047,20 @@ struct gts8_sample {
+ 	uint64_t x[24];
+ };
+ 
++/*
++ * A hot thread (gts8_hot_tid, osfmk/kern/thread.c): while set, only the thread with this id is sampled, with up to 40 frames. Set and
++ * cleared by the log thread, the only caller.
++ */
++extern uint64_t gts8_sample_tid;
++uint64_t gts8_sample_tid;
++
+ static void
+ gts8_sample_thread(thread_t thread, void *arg)
+ {
+ 	struct gts8_sample *sample = arg;
++	if (gts8_sample_tid != 0 && thread_tid(thread) != gts8_sample_tid) {
++		return;
++	}
+ 	struct arm_saved_state *ss = get_user_regs(thread);
+ 	if (ss == NULL || sample->n >= 32) {
+ 		return;
+@@ -2059,7 +2069,7 @@ gts8_sample_thread(thread_t thread, void *arg)
+ 	    (unsigned long long)(get_saved_state_lr(ss) & 0x00007fffffffffffULL));
+ 	/* Every thread gets its frame chain (the first 12 threads, 16 frames each). */
+ 	uint64_t fp = sample->n < 12 ? get_saved_state_fp(ss) : 0;
+-	for (int i = 0; i < 16 && fp && !(fp & 7) && sample->map; ++i) {
++	for (int i = 0; i < (gts8_sample_tid != 0 ? 40 : 16) && fp && !(fp & 7) && sample->map; ++i) {
+ 		uint64_t frame[2] = {0, 0};
+ 		if (vm_map_read_user(sample->map, (vm_map_address_t)fp, frame, (vm_size_t)sizeof(frame)) != KERN_SUCCESS || !frame[1]) {
+ 			break;
+diff --git a/osfmk/kern/thread.c b/osfmk/kern/thread.c
+index 24364fb..c3569af 100644
+--- a/osfmk/kern/thread.c
++++ b/osfmk/kern/thread.c
+@@ -4496,6 +4496,17 @@ gts8_thread_label(thread_t thread, char *out, size_t size)
+ 	}
+ }
+ 
++/*
++ * The user threads of the last report that used a tenth of a core or more: their process name (as gts8_sample_process compares
++ * it) and thread id, for the log thread to sample their user stacks (LegacyDisplayProbe27.cpp, hotsample=0 turns that off).
++ */
++#define GTS8_HOT_MAX 4
++extern const char *proc_best_name(struct proc *p);
++extern uint64_t gts8_hot_tid[GTS8_HOT_MAX];
++extern char gts8_hot_name[GTS8_HOT_MAX][33];
++uint64_t gts8_hot_tid[GTS8_HOT_MAX];
++char gts8_hot_name[GTS8_HOT_MAX][33];
++
+ void gts8_thread_report(void);
+ void
+ gts8_thread_report(void)
+@@ -4584,6 +4595,15 @@ gts8_thread_report(void)
+ 			gts8_thread_label(top[i], label, sizeof(label));
+ 			printf("gts8-cpu: top%d %llu ms %s pri=%d state=%x\n", i + 1, ms / 1000000, label, top[i]->sched_pri, top[i]->state);
+ 		}
++		bzero(gts8_hot_tid, sizeof(gts8_hot_tid));
++		for (int i = 0, n = 0; i < GTS8_THREAD_TOP && n < GTS8_HOT_MAX && top[i] != THREAD_NULL; i++) {
++			task_t task = get_threadtask(top[i]);
++			void *bsd = task != TASK_NULL && task != kernel_task ? get_bsdtask_info(task) : NULL;
++			if (bsd != NULL && top_delta[i] >= span / 10) {
++				strlcpy(gts8_hot_name[n], proc_best_name((struct proc *)bsd), sizeof(gts8_hot_name[n]));
++				gts8_hot_tid[n++] = top[i]->thread_id;
++			}
++		}
+ 		/* A thread that never leaves its core is charged nothing until it does: the thread on each core now, and since when. */
+ 		for (int cpu = 0; cpu <= max_cpu && cpu < MAX_CPUS; cpu++) {
+ 			processor_t processor = processor_array[cpu];

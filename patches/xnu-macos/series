@@ -31,3 +31,6 @@ gts8-big-park.patch
 # Bring-up, log only: gts8_thread_report() prints every 30 s the threads that used the most CPU time since the last
 # report, the totals (kernel_task, idle threads, interrupts) and what each core runs now (gts8-cpu: lines).
 gts8-cpu-report.patch
+# Bring-up, log only: the user threads that used a tenth of a core or more since the last gts8-cpu report are named
+# (gts8_hot_tid/gts8_hot_name), and gts8_sample_process can sample one thread id with a deeper frame chain (gts8-hot: lines).
+gts8-hot-sample.patch

@@ -553,6 +553,9 @@ extern volatile uint32_t gts8_usb_stats[61];   // Gts8UsbHost.cpp (gts8-usb=1)
 void gts8_wifi_report(void) __attribute__((weak_import));   // Gts8WifiProbe.cpp (gts8-wifi=<n>)
 void gts8_idle_report(void) __attribute__((weak_import));   // XNU gts8-idle-poll.patch (osfmk/arm64/cpu.c)
 void gts8_thread_report(void) __attribute__((weak_import));   // XNU gts8-cpu-report.patch (osfmk/kern/thread.c)
+extern uint64_t gts8_hot_tid[4] __attribute__((weak_import));      // XNU gts8-hot-sample.patch: the report's busy user threads
+extern char gts8_hot_name[4][33] __attribute__((weak_import));
+extern uint64_t gts8_sample_tid __attribute__((weak_import));
 // ArmCpu.cpp: the boot core's GIC state read back after enabling (0 IGROUPR0, 1 ISENABLER0, 2 GICD_CTLR, 3 GICD_TYPER,
 // 4 IGRPMODR0, 5 ICC_PMR, 6 ICC_IGRPEN1, 7 ICC_SRE), the IPI counters and the masked self-SGI probe.
 extern volatile uint32_t armcpu_gic_boot[8] __attribute__((weak_import));
@@ -1021,6 +1024,37 @@ void gts8IpiReport()
                o[0], o[1], o[2], o[3], o[4], o[5], o[6], o[7], o[8]);
     }
 }
+// After each gts8-cpu report: the user stacks of the user threads that used a tenth of a core or more in it, three shots 150 ms apart
+// (what a busy daemon calls; a shot is the thread's last kernel entry). At most 4 rounds for each process name and 12 names, so a
+// long run does not fill the log. hotsample=0 turns it off. Log only.
+void gts8HotSample()
+{
+    if (!&gts8_hot_tid || !&gts8_hot_name || !&gts8_sample_tid || !gts8_sample_process) return;
+    static int on = -1;
+    if (on < 0) {unsigned v = 1; PE_parse_boot_argn("hotsample", &v, sizeof v); on = v != 0;}
+    if (!on) return;
+    static char names[12][33];
+    static unsigned rounds[12];
+    unsigned counted = 0;   // names already counted in this report (a process may have several busy threads)
+    for (unsigned i = 0; i < 4 && gts8_hot_tid[i]; ++i) {
+        unsigned k = 0;
+        while (k < 12 && names[k][0] && strncmp(names[k], gts8_hot_name[i], sizeof names[k])) ++k;
+        if (k == 12) continue;
+        if (!names[k][0]) strlcpy(names[k], gts8_hot_name[i], sizeof names[k]);
+        if (!(counted & 1u << k)) {
+            if (rounds[k] >= 4) continue;
+            ++rounds[k];
+            counted |= 1u << k;
+        }
+        for (unsigned shot = 1; shot <= 3; ++shot) {
+            printf("gts8-hot: %s tid=%llu round %u shot %u\n", names[k], (unsigned long long)gts8_hot_tid[i], rounds[k], shot);
+            gts8_sample_tid = gts8_hot_tid[i];
+            gts8_sample_process(names[k]);
+            gts8_sample_tid = 0;
+            IOSleep(150);
+        }
+    }
+}
 struct Gts8MsgBuf { int magic, size, bufx, bufr; char *bufc; };
 void gts8LogThread(void *, wait_result_t)
 {
@@ -1191,7 +1225,7 @@ void gts8LogThread(void *, wait_result_t)
             gts8IpiReport();
             gts8ThermWatch();
             // Every 30 s: the threads that used the most CPU time (gts8-cpu:).
-            if (gts8_thread_report && gts8_log_sequence % 15 == 0) gts8_thread_report();
+            if (gts8_thread_report && gts8_log_sequence % 15 == 0) {gts8_thread_report(); gts8HotSample();}
             if (gts8_gpu_text_dump) gts8_gpu_text_dump();
             // Thread samples (about 2 KiB each round): every 10 s for the first 2 minutes, then once a minute so a long run does
             // not fill the log with them (samplefast=1 keeps every 10 s).
