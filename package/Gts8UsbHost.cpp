@@ -1555,6 +1555,10 @@ class Gts8Battery : public IOPMPowerSource {
     }
 public:
     void publish(const BattSnap &s);
+    unsigned registryPercent() {
+        OSNumber *n = OSDynamicCast(OSNumber, getProperty(kIOPMPSCurrentCapacityKey));
+        return n ? n->unsigned32BitValue() : 0xffffffffu;
+    }
 };
 OSDefineMetaClassAndStructors(Gts8Battery, IOPMPowerSource)
 
@@ -1587,6 +1591,12 @@ void Gts8Battery::publish(const BattSnap &s) {
     num("InstantTimeToEmpty", !s.input && s.tteMin >= 0 ? s.tteMin : 65535);
     if (s.batX10 != kNoTemp) num(kIOPMPSBatteryTemperatureKey, s.batX10 * 10);
     num("PermanentFailureStatus", 0);
+    // UpdateTime (calendar seconds, as AppleSmartBattery publishes it): it changes on every publication, so updateStatus always
+    // finds a change and always sends kIOPMMessageBatteryStatusHasChanged (v136: macOS kept the first percentage for 9 minutes).
+    clock_sec_t sec = 0;
+    clock_usec_t usec = 0;
+    clock_get_calendar_microtime(&sec, &usec);
+    num("UpdateTime", (long long)sec, 64);
     flag("FullyCharged", s.full);
     text(kIOPMPSManufacturerKey, "Samsung");
     text("DeviceName", "SM-X700 battery");
@@ -3122,7 +3132,7 @@ void battThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "gts8-battery");
     Gts8Battery *ps = nullptr;
     BattSnap last = {}, s = {};
-    unsigned since = 0, waited = 0;
+    unsigned since = 0, waited = 0, published = 0, beat = 0;
     bool told = false;
     for (;;) {
         IOSleep(1000);
@@ -3156,6 +3166,14 @@ void battThread(void *, wait_result_t) {
             ps->publish(s);
             last = s;
             since = 0;
+            ++published;
+        }
+        // Once a minute: the thread is alive, how often it announced, and what the registry holds against the gauge.
+        if (++beat >= 60) {
+            beat = 0;
+            BLOG("ps: %u updates in 60 s, registry CurrentCapacity %u%%, gauge %d.%d%%, %s%s", published, ps->registryPercent(),
+                 s.socX10 / 10, s.socX10 % 10, s.input ? "on power" : "on battery", s.charging ? ", charging" : "");
+            published = 0;
         }
     }
 }
