@@ -318,7 +318,12 @@ namespace {
 unsigned gSleepBits = 15;
 volatile uint64_t gIgnoreInputUntil;     // our own key reports (Gts8Keys.cpp) do not count as input
 IOTimerEventSource *volatile gMonitorTimer;
-constexpr uint32_t kBlankHoldMs = 2000, kMonitorMs = 100;
+constexpr uint32_t kBlankHoldMs = 2000, kMonitorMs = 100, kWakeGraceMs = 10000;
+// When the user last woke the panel: a screen that is still blank gets kWakeGraceMs from then before it goes dark again. Without this
+// the old blank frame darkened the panel within one monitor round of a power press (v141c), before macOS had drawn anything.
+volatile uint64_t gWakeAt;
+// What macOS last said, kept after a wake has cleared the dark reasons: the display is still asleep on its side until it says otherwise.
+volatile bool gNitsZero, gPowerOff;
 uint64_t msToAbs(uint64_t ms) {uint64_t abs = 0; nanoseconds_to_absolutetime(ms * NSEC_PER_MSEC, &abs); return abs;}
 // What the newest swap put on the screen: 2 a blank frame (event 8) with no swap validated after it, 1 a newer swap validated more
 // than 100 ms ago (a picture), 0 not known (no ring, no blank frame in the window, or a swap still in flight).
@@ -349,6 +354,7 @@ void darkChange(uint32_t set, uint32_t clear, const char *why) {
     if (gts8_bright_stats[0] >= 2) {IOLockLock(gLock); applyPanel(why); IOLockUnlock(gLock);}
 }
 
+void wakePanel(const char *why) {gWakeAt = now(); darkChange(0, ~0u, why);}
 }  // namespace
 
 // The service CoreBrightness drives (corebrightnessd and WindowServer on macOS), shaped after UniXNU-sheng's AppleARMBacklight.cpp:
@@ -434,12 +440,13 @@ class Gts8Backlight : public IOService {
     static void monitorFired(OSObject *owner, IOTimerEventSource *sender) {
         Gts8Backlight *self = static_cast<Gts8Backlight *>(owner);   // see impersonate()
         if (!self) return;
-        if (self->inputSeen() && gDark) darkChange(0, ~0u, "input");
+        if (self->inputSeen() && gDark) wakePanel("input");
         if (gSleepBits & 1) {
             const unsigned kind = screenKind();
             if (kind == 2) {
                 if (!self->blankSince) self->blankSince = now();
-                else if (!(gDark & kDarkBlank) && now() - self->blankSince >= msToAbs(kBlankHoldMs)) darkChange(kDarkBlank, 0, "blank frame 2 s");
+                else if (!(gDark & kDarkBlank) && now() - self->blankSince >= msToAbs(kBlankHoldMs) &&
+                         (!gWakeAt || now() - gWakeAt >= msToAbs(kWakeGraceMs))) darkChange(kDarkBlank, 0, "blank frame held");
             } else if (kind == 1) {
                 self->blankSince = 0;
                 if (gDark & kDarkBlank) darkChange(0, kDarkBlank, "picture again");
@@ -583,6 +590,7 @@ public:
             // Signed 16.16 nits; zero or less (the display going dark) stays at the floor.
             const int32_t fixed = (int32_t)nits->unsigned32BitValue();
             __atomic_add_fetch(&gCallsNits, 1u, __ATOMIC_RELAXED);
+            gNitsZero = fixed <= 0;
             if (fixed <= 0) {
                 // The display going dark: with gts8-bl-sleep bit 2 the backlight goes off and the user's level is kept.
                 level = gLevel;
@@ -656,19 +664,27 @@ extern "C" int gts8_backlight_set_percent(int percent) {
 // The framebuffer's power state (NativeLegacyDisplay::setPowerState): 0 dark, 1 lit again (gts8-bl-sleep bit 4).
 extern "C" void gts8_backlight_display_power(unsigned long ordinal) {
     IOLog("gts8-bright: framebuffer power state %lu%s\n", ordinal, (gSleepBits & 4) ? "" : " (not followed, gts8-bl-sleep bit 4 off)");
+    gPowerOff = ordinal == 0;
     if (!(gSleepBits & 4)) return;
     if (ordinal == 0) darkChange(kDarkPower, 0, "framebuffer power 0");
     else darkChange(0, kDarkPower, "framebuffer power on");
 }
-// The power key's short press (Gts8Keys.cpp): dark when lit, lit when dark (any reason). Returns true when it made the panel dark.
+// Whether the user sees nothing: the panel is dark, or macOS's own display is asleep (blank frame, zero nits, framebuffer power 0)
+// behind a lit panel.
+extern "C" bool gts8_backlight_asleep(void) {return gDark || screenKind() == 2 || gNitsZero || gPowerOff;}
+// The power key's short press (Gts8Keys.cpp): only a wake when the user sees nothing, else dark. Returns true when it made the panel dark.
 extern "C" bool gts8_backlight_power_key(void) {
-    if (gDark) {darkChange(0, ~0u, "power key"); return false;}
+    if (gts8_backlight_asleep()) {
+        IOLog("gts8-bright: power key wakes: dark %s, blank %d, zero nits %d, framebuffer off %d\n", darkNames(gDark), screenKind() == 2, gNitsZero, gPowerOff);
+        wakePanel("power key");
+        return false;
+    }
     darkChange(kDarkKey, 0, "power key");
     return true;
 }
 // Any other button (Gts8Keys.cpp): input, so the panel lights again.
 extern "C" void gts8_backlight_input(void) {
-    if (gDark) darkChange(0, ~0u, "button");
+    if (gDark) wakePanel("button");
 }
 // Input the keys driver makes itself (the lock shortcut) is not taken as the user's for this long.
 extern "C" void gts8_backlight_ignore_input_ms(unsigned ms) {

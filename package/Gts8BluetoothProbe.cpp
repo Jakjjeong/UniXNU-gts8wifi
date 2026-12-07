@@ -46,6 +46,7 @@
 #include "qbt_geni.h"
 #include "qbt_transport.h"
 #include "Gts8QbtBoot.h"
+#include "Gts8Spmi.h"
 
 extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 // NativeRamBlock.cpp: the boot payload's GPU addon (NGPUADD2) while it is still mapped.
@@ -93,6 +94,7 @@ int spmiApid(uint8_t sid, uint8_t periph) {
   return -1;
 }
 int spmiRead(int apid, uint8_t reg) {
+  const Gts8SpmiGuard guard;
   const vm_offset_t ch = spmiObs + 0x20u * unsigned(apid);
   wr(ch, 0x00, (1u << 27) | (uint32_t(reg) << 4));
   uint32_t st = 0;

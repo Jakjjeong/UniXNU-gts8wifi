@@ -5,6 +5,16 @@
 #include <sys/types.h>
 #include <sys/sysctl.h>
 #include <sys/errno.h>
+#include <kern/locks.h>
+
+// One SPMI observer read at a time, for every reader in the kernel. The channels are per APID but the answers are not independent: with
+// Gts8Keys.cpp polling the PON beside Gts8UsbHost.cpp's ADC, the PON reads returned the ADC's register values (v140: 0x18, 0x02, 0x01).
+LCK_GRP_DECLARE(gts8_spmi_group, "gts8-spmi");
+LCK_MTX_DECLARE(gts8_spmi_mutex, &gts8_spmi_group);
+void gts8_spmi_lock(void);
+void gts8_spmi_unlock(void);
+void gts8_spmi_lock(void) {lck_mtx_lock(&gts8_spmi_mutex);}
+void gts8_spmi_unlock(void) {lck_mtx_unlock(&gts8_spmi_mutex);}
 
 extern int gts8_backlight_get_percent(void);
 extern int gts8_backlight_set_percent(int percent);

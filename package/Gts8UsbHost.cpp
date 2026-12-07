@@ -27,6 +27,7 @@
 #include "OriginalUsbXhciABI.h"
 #include "SmmuBypass.h"
 #include "QcomRpmh.h"
+#include "Gts8Spmi.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IODeviceMemory.h>
@@ -122,6 +123,7 @@ int spmiApid(uint8_t sid, uint8_t periph) {
 }
 int spmiRead(int apid, uint8_t reg) {
     if (apid < 0 || 0x20u * unsigned(apid) >= 0x8000u) return -1;
+    const Gts8SpmiGuard guard;
     const vm_offset_t ch = spmiObs + 0x20u * unsigned(apid);
     wr(ch, 0x00, (1u << 27) | (uint32_t(reg) << 4));
     uint32_t st = 0;
@@ -919,6 +921,7 @@ constexpr uint64_t kSpmiCnfgPa = 0x0c42d000, kSpmiChnlsPa = 0x0c500000;
 vm_offset_t aCore, aObs, aCh;
 int aApid = -1;
 int adcRd(uint8_t reg) {
+    const Gts8SpmiGuard guard;
     const vm_offset_t ch = aObs + 0x20u * unsigned(aApid);
     wr(ch, 0x00, (1u << 27) | (uint32_t(reg) << 4));
     uint32_t st = 0;
@@ -927,6 +930,7 @@ int adcRd(uint8_t reg) {
     return int(rd(ch, 0x18) & 0xff);
 }
 bool adcWr(uint8_t reg, uint8_t value) {
+    const Gts8SpmiGuard guard;
     wr(aCh, 0x10, value);
     wr(aCh, 0x00, uint32_t(reg) << 4);   // EXT_WRITEL, one byte
     uint32_t st = 0;

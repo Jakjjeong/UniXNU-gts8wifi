@@ -216,7 +216,7 @@ int native_hid_input_probe(void) {
                             if (attached) buttons->detach(resource);
                             OSSafeReleaseNULL(buttons);
                         }
-                        IOLog("gts8-keys: buttons HID device (consumer keys + keyboard for the lock shortcut; consumer only with gts8-keys-lock=0) %s\n", started ? "started" : valid ? "NOT started" : "NOT created");
+                        IOLog("gts8-keys: buttons HID device (consumer keys + keyboard for lock and wake) %s\n", started ? "started" : valid ? "NOT started" : "NOT created");
                     }
                 } else result = 3;
             }

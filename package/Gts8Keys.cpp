@@ -10,15 +10,15 @@
 //     layout, where PON_RT_STS (0x10) bit 7 is KPDPWR_N_SET (power) and bit 6 RESIN_N_SET (volume down), set while pressed
 //     (pm8941-pwrkey.c PON_GEN3_KPDPWR_N_SET / PON_GEN3_RESIN_N_SET). Bits 0 and 1 are the older PMICs' layout (v139: the power key
 //     never moved bit 0; RT_STS read 0x10 at idle). gts8-keys-pwr=<bit> and gts8-keys-resin=<bit> override the two bits.
-//     Every change of pon_hlos and pon_pbs (0x0800) RT_STS (0x10) and INT_LATCHED (0x18) is logged raw (gts8-keys: pon raw).
+//     v140 read 0x90 for the power key and 0x50 for volume down.
 // The registers are only read, through the SPMI arbiter v7's observer channel (as Gts8BluetoothProbe.cpp reads the rails), every 20 ms
 // on this file's thread; a state counts after two equal reads. Nothing is written to a PMIC.
 //
 // The keys reach macOS through the buttons HID device (NativeHidInput's buttons-only mode, started by HidInputProbe27.cpp), whose
 // report 2 is the consumer page (bit 2 Volume Increment, bit 3 Volume Decrement) and report 1 a boot keyboard.
 // The power key never sends HID Power or asks for system sleep (this port cannot wake from it): a short press (< 1.5 s) darkens the
-// panel, or lights it again; before darkening it sends Control-Command-Q (Lock Screen; gts8-keys-lock=0 turns that off). A long press
-// does nothing.
+// panel and sends Control-Command-Q (Lock Screen; gts8-keys-lock=0 turns that off). When the screen is already dark or asleep for any
+// reason it only wakes: the panel lights and Left Shift tells macOS the user is there. A long press does nothing.
 //
 // Boot arguments: gts8-keys=0 turns all of this off (no thread, no HID device); gts8-keys-lock=0 only darkens on the short press (the
 // lock shortcut is on by default since the account has a known password and no auto-login). Log lines start with "gts8-keys:".
@@ -27,10 +27,12 @@
 #include <kern/clock.h>
 #include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
+#include "Gts8Spmi.h"
 
 extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern "C" bool gts8_backlight_power_key(void);
 extern "C" void gts8_backlight_input(void);
+extern "C" bool gts8_backlight_asleep(void);
 extern "C" void gts8_backlight_ignore_input_ms(unsigned ms);
 // [0] stage (1 mapped, 2 polling; negative: the failed step), [1] PON RT_STS at start, [2] GPIO 6 RT_STS at start, [3] reads that failed,
 // [4] volume up presses, [5] volume down presses, [6] power short presses, [7] power long presses, [8] PON APID, [9] GPIO 6 APID.
@@ -38,13 +40,13 @@ extern "C" {volatile int32_t gts8_keys_stats[10];}
 
 namespace {
 constexpr uint64_t kSpmiCore = 0x0c400000, kSpmiObs = 0x0c440000;
-constexpr uint8_t kPonSid = 0, kPonPeriph = 0x13, kPbsPeriph = 0x08, kGpioSid = 1, kGpioPeriph = 0x8d, kRtSts = 0x10, kLatched = 0x18;
+constexpr uint8_t kPonSid = 0, kPonPeriph = 0x13, kGpioSid = 1, kGpioPeriph = 0x8d, kRtSts = 0x10;
 unsigned gPowerBit = 7, gResinBit = 6;
 constexpr uint32_t kPollMs = 20, kLongPressMs = 1500;
 // The consumer report's bits (NativeHidInput report 2).
 constexpr uint32_t kVolumeUp = 1u << 2, kVolumeDown = 1u << 3;
 // A keyboard report through the sink: bit 31, modifiers in 15:8, one key in 23:16. Left Control (bit 0) + Left GUI (bit 3), Q (0x14).
-constexpr uint32_t kKeyboard = 1u << 31, kLockModifiers = 0x09, kKeyQ = 0x14;
+constexpr uint32_t kKeyboard = 1u << 31, kLockModifiers = 0x09, kShift = 0x02, kKeyQ = 0x14;
 
 vm_offset_t gCore, gObs;
 void (*volatile gSink)(void *, uint32_t);
@@ -65,6 +67,7 @@ int apidFor(uint8_t sid, uint8_t periph) {
     return -1;
 }
 int readByte(int apid, uint8_t reg) {
+    const Gts8SpmiGuard guard;
     const vm_offset_t ch = gObs + 0x20u * unsigned(apid);
     wr(ch, 0x00, (1u << 27) | (uint32_t(reg) << 4));
     uint32_t st = 0;
@@ -86,7 +89,17 @@ void send(uint32_t mask) {
 }
 uint64_t ms() {uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns / NSEC_PER_MSEC;}
 
-bool gLock;   // gts8-keys-lock=1
+bool gLock;   // gts8-keys-lock (default 1)
+// Left Shift down and up: a key press macOS takes as user activity, so it wakes its display, and that types nothing.
+void sendActivity() {
+    send(kKeyboard | kShift << 8);
+    IOSleep(30);
+    send(kKeyboard);
+}
+// The display on macOS's side is woken with the panel: the key again every 1.5 s while the screen is still asleep, three times at most.
+unsigned gWakeTries;
+uint64_t gWakeNext;
+void wakeMacos() {gWakeTries = 3; gWakeNext = 0;}
 
 void keysThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "gts8-keys");
@@ -95,8 +108,7 @@ void keysThread(void *, wait_result_t) {
     if (!gCore || !gObs) {gts8_keys_stats[0] = -1; IOLog("gts8-keys: SPMI arbiter not mapped, no buttons\n"); thread_terminate(current_thread()); return;}
     const uint32_t version = rd(gCore, 0);
     const int pon = version >= 0x70000000u ? apidFor(kPonSid, kPonPeriph) : -1, gpio = version >= 0x70000000u ? apidFor(kGpioSid, kGpioPeriph) : -1;
-    const int pbs = version >= 0x70000000u ? apidFor(kPonSid, kPbsPeriph) : -1;
-    IOLog("gts8-keys: PON decoding: power = pon_hlos RT_STS bit %u, volume down = bit %u; pon_pbs (SID 0 0x08) apid %d\n", gPowerBit, gResinBit, pbs);
+    IOLog("gts8-keys: PON decoding: power = pon_hlos RT_STS bit %u, volume down = bit %u\n", gPowerBit, gResinBit);
     gts8_keys_stats[8] = pon; gts8_keys_stats[9] = gpio;
     const int ponStart = pon >= 0 ? readByte(pon, kRtSts) : -1, gpioStart = gpio >= 0 ? readByte(gpio, kRtSts) : -1;
     // The GPIO's mode and pull, for the log: MODE_CTL 0x40 (bits 5:4 = 0 input), DIG_PULL_CTL 0x42, EN_CTL 0x46 (bit 7).
@@ -116,19 +128,23 @@ void keysThread(void *, wait_result_t) {
     bool longLogged = false;
     for (;;) {
         IOSleep(kPollMs);
+        if (gWakeTries && ms() >= gWakeNext) {
+            // The first one always goes out; the next only while the screen is still asleep.
+            if (gWakeTries == 3 || gts8_backlight_asleep()) {
+                sendActivity();
+                IOLog("gts8-keys: wake: Left Shift sent (try %u), screen %s\n", 4 - gWakeTries, gts8_backlight_asleep() ? "still asleep" : "on");
+                --gWakeTries;
+                gWakeNext = ms() + 1500;
+            } else gWakeTries = 0;
+        }
         const int p = pon >= 0 ? readByte(pon, kRtSts) : 0, g = gpio >= 0 ? readByte(gpio, kRtSts) : 1;
         if (p < 0 || g < 0) continue;
-        {
-            // Raw, read only: every change of the two PON peripherals' RT_STS and INT_LATCHED (at most 300 lines).
-            static int seen[4] = {-2, -2, -2, -2};
+        // A byte that cannot be these registers (PON bits 0-3 and 5, a GPIO level above 1) is a misread: counted, not used.
+        if ((p & 0x2f & ~(1 << gPowerBit | 1 << gResinBit)) || (g & 0xfe)) {
+            gts8_keys_stats[3] = gts8_keys_stats[3] + 1;
             static unsigned lines;
-            const int raw[4] = {p, pon >= 0 ? readByte(pon, kLatched) : -1, pbs >= 0 ? readByte(pbs, kRtSts) : -1, pbs >= 0 ? readByte(pbs, kLatched) : -1};
-            if ((raw[0] != seen[0] || raw[1] != seen[1] || raw[2] != seen[2] || raw[3] != seen[3]) && lines < 300) {
-                ++lines;
-                IOLog("gts8-keys: pon raw hlos RT_STS %02x INT_LATCHED %02x | pbs RT_STS %02x INT_LATCHED %02x | GPIO6 %02x\n", raw[0] & 0xff,
-                      raw[1] & 0xff, raw[2] & 0xff, raw[3] & 0xff, g & 0xff);
-            }
-            for (unsigned i = 0; i < 4; ++i) seen[i] = raw[i];
+            if (lines < 20) {++lines; IOLog("gts8-keys: misread skipped: PON %02x GPIO6 %02x (%d in all)\n", p, g, gts8_keys_stats[3]);}
+            continue;
         }
         const uint32_t now = ((p >> gPowerBit) & 1 ? 1u : 0u) | ((p >> gResinBit) & 1 ? 2u : 0u) | (g & 1 ? 0u : 4u);
         if (now != last) {last = now; continue;}           // two equal reads
@@ -165,17 +181,20 @@ void keysThread(void *, wait_result_t) {
             if ((changed & 2) && (stable & 2)) gts8_keys_stats[5] = gts8_keys_stats[5] + 1;
             IOLog("gts8-keys: volume %s %s (PON %02x GPIO6 %02x)\n", (changed & 4) ? "up" : "down", ((changed & 4) ? (stable & 4) : (stable & 2)) ? "pressed" : "released",
                   p & 0xff, g & 0xff);
+            const bool asleep = gts8_backlight_asleep();
             send(mask);
             gts8_backlight_input();
+            if (asleep && held) wakeMacos();
         }
         if (changed & 1) {
             if (stable & 1) {powerDownAt = ms(); longLogged = false; IOLog("gts8-keys: power pressed (PON %02x)\n", p & 0xff); continue;}
             const uint64_t held = ms() - powerDownAt;
             if (held >= kLongPressMs) {IOLog("gts8-keys: power released after %llu ms (long press, nothing done)\n", (unsigned long long)held); continue;}
             gts8_keys_stats[6] = gts8_keys_stats[6] + 1;
-            // Our own key reports and the lock screen's first frames are not the user's input.
-            gts8_backlight_ignore_input_ms(1500);
             const bool darkened = gts8_backlight_power_key();
+            // Our own lock shortcut is not the user's input.
+            if (darkened) {gts8_backlight_ignore_input_ms(1500); gWakeTries = 0;}
+            else wakeMacos();
             if (darkened && gLock) {
                 send(kKeyboard | kLockModifiers << 8 | kKeyQ << 16);
                 IOSleep(60);

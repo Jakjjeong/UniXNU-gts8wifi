@@ -45,14 +45,6 @@ static const unsigned char descriptor[]={
     0x75,0x01,0x95,0x04,0x81,0x02,
     0x75,0x04,0x95,0x01,0x81,0x03,0xc0
 };
-// gts8wifi buttons device with gts8-keys-lock=0: report 2 alone, in a Consumer Control collection, so macOS sees no new keyboard
-// (no Keyboard Setup Assistant) and the volume keys still arrive.
-static const unsigned char consumerDescriptor[]={
-    0x05,0x0c,0x09,0x01,0xa1,0x01,0x85,0x02,
-    0x09,0x40,0x09,0x30,0x09,0xe9,0x09,0xea,0x15,0x00,0x25,0x01,
-    0x75,0x01,0x95,0x04,0x81,0x02,
-    0x75,0x04,0x95,0x01,0x81,0x03,0xc0
-};
 // Report 3: ten-finger Touch Screen collection (Tip Switch, Touch Valid, Contact Identifier, X, Y per finger, then Contact Count).
 // Touch Valid (0x47) is the finger confidence: IOHIDEventDriver turns a finger transducer whose value is 0 into a hand (palm), which
 // multi-finger and system edge gestures ignore, so every finger, down or lifting, sends 1.
@@ -346,7 +338,7 @@ class NativeHidInput : public IOHIDDevice {
     bool touchOnly=false;
     // gts8wifi macOS (Gts8Keys.cpp): a second device with only the keyboard and consumer collections, for the hardware buttons,
     // because the touch-pointer device describes nothing but its mice. It registers the buttons sink; the pointer device does not.
-    bool buttonsOnly=false,buttonsSink=false,buttonsKeyboard=false;
+    bool buttonsOnly=false,buttonsSink=false;
     bool eventDriverFound=false;
     // touch-pointer=1: one contact is button 1 at its position; two or more scroll (vertical motion of the first contact, wheel
     // units), and the press is not made again until every finger has lifted. No digitizer reports are sent then: a system that handles
@@ -513,7 +505,6 @@ class NativeHidInput : public IOHIDDevice {
         if(self->pointerMode)return kIOReturnSuccess;   // the pointer-only device has no consumer collection
         if(!self->hasEventDriverCached())return kIOReturnSuccess;
         if(bits>>31) {
-            if(self->buttonsOnly && !self->buttonsKeyboard)return kIOReturnSuccess;   // no report 1 in the consumer-only descriptor
             // Report 1, the boot keyboard: modifiers, reserved, six keys.
             const unsigned char keys[]={1,static_cast<unsigned char>(bits>>8),0,static_cast<unsigned char>(bits>>16),0,0,0,0,0};
             IOBufferMemoryDescriptor *buffer=IOBufferMemoryDescriptor::withBytes(keys,sizeof(keys),kIODirectionNone);
@@ -594,8 +585,7 @@ class NativeHidInput : public IOHIDDevice {
     }
 public:
     void setTouchOnly() {touchOnly=true;}
-    // The buttons device also carries the boot keyboard (report 1) for the Control-Command-Q lock shortcut, unless gts8-keys-lock=0.
-    void setButtonsOnly() {buttonsOnly=true;unsigned lock=1;PE_parse_boot_argn("gts8-keys-lock",&lock,sizeof(lock));buttonsKeyboard=lock!=0;}
+    void setButtonsOnly() {buttonsOnly=true;}
     IOWorkLoop *getWorkLoop() const override {return inputLoop;}
     OSString *newTransportString() const override {return OSString::withCString(touchOnly?"SPI":"Virtual");}
     OSString *newProductString() const override {
@@ -606,10 +596,6 @@ public:
         unsigned char combined[sizeof(descriptor)+sizeof(touchDescriptor)];
         size_t size;
         if(touchOnly){size=sizeof(touchDescriptor);memcpy(combined,touchDescriptor,size);}
-        else if(buttonsOnly && !buttonsKeyboard) {
-            *out=IOBufferMemoryDescriptor::withBytes(consumerDescriptor,sizeof(consumerDescriptor),kIODirectionNone);
-            return *out?kIOReturnSuccess:kIOReturnNoMemory;
-        }
         else if(pointerMode && !buttonsOnly) {
             *out=IOBufferMemoryDescriptor::withBytes(pointerDescriptor,sizeof(pointerDescriptor),kIODirectionNone);
             return *out?kIOReturnSuccess:kIOReturnNoMemory;

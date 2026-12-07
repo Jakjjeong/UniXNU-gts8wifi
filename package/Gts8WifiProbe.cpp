@@ -43,6 +43,7 @@
 #include "MhiBoot.h"
 #include "QcomRpmh.h"
 #include "SmmuBypass.h"
+#include "Gts8Spmi.h"
 
 extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 // NativeRamBlock.cpp: the boot payload's GPU addon (NGPUADD2) while it is still mapped.
@@ -127,6 +128,7 @@ int spmiApid(uint8_t sid, uint8_t periph) {
 }
 int spmiRead(int apid, uint8_t reg) {
   if (apid < 0 || 0x20u * unsigned(apid) >= 0x8000u) return -1;
+  const Gts8SpmiGuard guard;
   const vm_offset_t ch = spmiObs + 0x20u * unsigned(apid);
   wr(ch, 0x00, (1u << 27) | (uint32_t(reg) << 4));
   uint32_t st = 0;
