@@ -622,6 +622,13 @@ void adspThread(void *, wait_result_t) {
         bool pending = false;
         for (unsigned i = 0; i < gClientCount; ++i) pending |= gClients[i].count != 0;
         service(waitEvents(pending ? 1000 : 10000) | (pending ? kEvSend : 0));
+        if (gSlave & kFatal) {   // crashed while running: hold it in reset and stop; no restart
+            fail(StChannel, -5);
+            gGlinkStarted = false;
+            shutdownDsp();
+            if (!gHandedOver) vote(0, 0);
+            return;
+        }
         if (reports < 10 && mach_absolute_time() - last > period) {
             last = mach_absolute_time();
             ++reports;
@@ -669,6 +676,8 @@ extern "C" int gts8_adsp_send(Gts8AdspChannel *c, const void *data, uint32_t len
     wake(kEvSend);
     return 0;
 }
+
+extern "C" int gts8_adsp_alive(void) {return gts8_adsp_stats[0] < 0 ? -1 : gts8_adsp_stats[0] >= StReady ? 1 : 0;}
 
 // Gts8Audio.cpp's thread calls this with gts8-aud bit 16, after its own probes.
 extern "C" void gts8_adsp_start(void) {

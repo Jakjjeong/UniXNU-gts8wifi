@@ -23,6 +23,8 @@ Gts8AdspChannel *gts8_adsp_channel(const char *name, uint32_t intent_size, uint3
                                      const Gts8AdspClient *client, void *context);
 /* Queues one message (at most GTS8_ADSP_MAX_MESSAGE bytes): 0 queued, -1 queue full or too big, -2 bad arguments. */
 int gts8_adsp_send(Gts8AdspChannel *channel, const void *data, uint32_t length);
+/* 1 the DSP runs, 0 not yet, -1 a step failed or the DSP crashed (final: it is not started again). */
+int gts8_adsp_alive(void);
 
 #ifdef __cplusplus
 }

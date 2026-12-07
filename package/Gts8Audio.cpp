@@ -24,7 +24,9 @@
 //   8  keep the amplifier reset released after the reads (default: restored to what the boot left).
 //  16  boot the audio DSP and bring GLINK up (Gts8Adsp.cpp; opt-in): the firmware read in place from the NON-HLOS partition, SMP2P,
 //      IPCC, AOSS load_state, lcx/lmx proxy votes, PAS init_image/mem_setup/auth_and_reset, then the GLINK handshake. Each first
-//      access is announced as below.
+//      access is announced as above.
+//  32  the AudioReach graph for the primary TDM (Gts8AudioGraph.cpp; opt-in, needs 16, refused with 8): opened, started for 3 s without
+//      data and taken down. The amplifiers stay in reset.
 #include <stdint.h>
 #include <stddef.h>
 #include <IOKit/IOLib.h>
@@ -81,6 +83,7 @@ extern "C" void gts8_audio_announce(const char *what) {
     for (unsigned i = 0; i < 100 && gts8_log_sequence < want; ++i) IOSleep(200);
 }
 extern "C" void gts8_adsp_start(void);   // Gts8Adsp.cpp
+extern "C" void gts8_graph_start(void);  // Gts8AudioGraph.cpp
 namespace {
 void announce(const char *what) {gts8_audio_announce(what);}
 
@@ -326,11 +329,13 @@ void audioThread(void *, wait_result_t) {
     // After the root mount (at most 120 s) and 30 s more, when the boot's own first accesses are over and the log thread runs.
     for (unsigned i = 0; i < 1200 && !rootvnode; ++i) IOSleep(100);
     IOSleep(30000);
-    LOG("start (gts8-aud=%u: 1 amplifier IDs, 2 ADSP state, 4 LPASS read, 8 keep reset released, 16 ADSP boot + GLINK)", gBits);
+    LOG("start (gts8-aud=%u: 1 amplifier IDs, 2 ADSP state, 4 LPASS read, 8 keep reset released, 16 ADSP boot + GLINK, 32 TDM graph)", gBits);
     if (gBits & 2) adspSurvey();
     if (gBits & 1) ampsProbe();
     if (gBits & 4) lpassProbe();
     if (gBits & 16) gts8_adsp_start();   // its own thread; its lines are gts8-audio: adsp:
+    if ((gBits & 32) && (gBits & 16) && !(gBits & 8)) gts8_graph_start();
+    else if (gBits & 32) LOG("graph: bit 32 needs bit 16 and refuses bit 8 (the amplifiers must stay in reset): not started");
     LOG("done; amplifiers %x, ADSP %x", gts8_audio_stats[1], gts8_audio_stats[6]);
     thread_terminate(current_thread());
 }

@@ -10,6 +10,8 @@ kernel link force-loads (configs/gts8wifi_macos_defconfig).
   package/Gts8AdspFirmware.c  adsp.mdt/.bNN read in place from the NON-HLOS partition (FatVolume.c), or a joined file through VFS
   package/FatVolume.c, QcomMdt.c, QcomQmp.c, QcomGlink.c (+ .h), QcomScm.h: from UniXNU-sheng
 
+  package/Gts8AudioGraph.cpp  the primary TDM AudioReach graph (gts8-aud bit 32); Gts8AudioReach.c/.h and ShengGpr.c/.h encode its packets
+
 QcomRpmh.c is linked once, from the USB host's objects (scripts/build-gop-legacy-display-27.py); only its header is used here.
 
 The flags are the kernel's own compile records (IOPlatformExpert.cpo for C++, bsd_init.o for C), as the Wi-Fi builder replays them.
@@ -59,7 +61,8 @@ def replay(rec, src, dst, extra, warnings):
 found = {name: sorted(ROOT.glob(f'kits/*/{name}')) for name in
          ('Gts8Audio.cpp', 'QcomSmem.c', 'QcomSmem.h', 'QcomSmp2p.c', 'QcomSmp2p.h', 'SmmuBypass.h', 'Gts8Adsp.cpp', 'Gts8Adsp.h',
           'Gts8AdspFirmware.c', 'FatVolume.c', 'FatVolume.h', 'QcomMdt.c', 'QcomMdt.h', 'QcomQmp.c', 'QcomQmp.h', 'QcomGlink.c',
-          'QcomGlink.h', 'QcomScm.h', 'QcomRpmh.h')}
+          'QcomGlink.h', 'QcomScm.h', 'QcomRpmh.h', 'Gts8AudioGraph.cpp', 'Gts8AudioReach.c', 'Gts8AudioReach.h', 'ShengGpr.c',
+          'ShengGpr.h')}
 for name, paths in found.items():
     require(len(paths) == 1, f'Expected one device package with {name}, found {paths}')
 board = found['Gts8Audio.cpp'][0].parent
@@ -69,7 +72,8 @@ strict = ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-unnecess
           '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion', '-Wno-missing-designated-field-initializers',
           '-Wno-missing-field-initializers', '-Wno-deprecated-anon-enum-enum-conversion']
 objects = []
-for src in (found[n][0] for n in ('QcomSmem.c', 'QcomSmp2p.c', 'Gts8AdspFirmware.c', 'FatVolume.c', 'QcomMdt.c', 'QcomQmp.c', 'QcomGlink.c')):
+for src in (found[n][0] for n in ('QcomSmem.c', 'QcomSmp2p.c', 'Gts8AdspFirmware.c', 'FatVolume.c', 'QcomMdt.c', 'QcomQmp.c', 'QcomGlink.c',
+                                  'Gts8AudioReach.c', 'ShengGpr.c')):
     obj = OUT / (src.stem + '.o')
     replay(cc, src, obj, includes, ['-Wall', '-Werror', '-Wno-unused-parameter'])
     objects.append(obj)
@@ -78,6 +82,9 @@ replay(cxx, found['Gts8Audio.cpp'][0], obj, includes + ['-mgeneral-regs-only'], 
 objects.append(obj)
 obj = OUT / 'Gts8Adsp.o'
 replay(cxx, found['Gts8Adsp.cpp'][0], obj, includes + ['-mgeneral-regs-only'], strict)
+objects.append(obj)
+obj = OUT / 'Gts8AudioGraph.o'
+replay(cxx, found['Gts8AudioGraph.cpp'][0], obj, includes + ['-mgeneral-regs-only'], strict)
 objects.append(obj)
 
 archive = OUT / 'libGts8Audio.a'
