@@ -1,7 +1,7 @@
 diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
 --- a/osfmk/arm64/cpu.c
 +++ b/osfmk/arm64/cpu.c
-@@ -127,6 +127,72 @@
+@@ -127,6 +127,88 @@ static uint64_t wfi_delay = 0;
  
  #endif /* DEVELOPMENT || DEBUG */
  
@@ -12,13 +12,29 @@ diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
 + * idle core with SIGPdisabled waits in WFI instead, its virtual timer set at most that far ahead, and the idle loop
 + * looks for new work that often: no IPI can tell it sooner. A core waits only once its GIC CPU interface and its
 + * virtual timer are on (ArmCpu initCPU); before that, and with idlepoll=0, it spins as before. A core whose IPIs work
-+ * is not affected. idleflush=1 restores the set/way D-cache flush before WFI that the non-Apple idle path does for
++ * is not affected. gts8_idle_fast() shortens the bound for a while. idleflush=1 restores the set/way D-cache flush before WFI that the non-Apple idle path does for
 + * cores that power down; here WFI keeps the caches and set/way operations trap to the hypervisor. gts8_idle_report()
 + * prints a gts8-ipi: line for the boot log.
 + */
 +static TUNABLE(uint32_t, gts8_idle_poll_us, "idlepoll", 2000);
 +static TUNABLE(bool, gts8_idle_flush, "idleflush", false);
 +static uint64_t gts8_idle_poll_abs;
++/*
++ * gts8_idle_fast(us): while non-zero, an idle core with SIGPdisabled polls at most that far ahead, below idlepoll; 0 ends
++ * it. The USB host driver sets it while an isochronous stream runs: a thread made runnable for another core (the xHCI
++ * completion work loop, coreaudiod's IO thread) waits on that core's next poll, as no IPI can wake it.
++ */
++static uint64_t gts8_idle_fast_abs;
++void gts8_idle_fast(uint32_t us);
++void
++gts8_idle_fast(uint32_t us)
++{
++	uint64_t abs = 0;
++	if (us != 0) {
++		nanoseconds_to_absolutetime((uint64_t)(us < 50 ? 50 : us) * NSEC_PER_USEC, &abs);
++	}
++	os_atomic_store(&gts8_idle_fast_abs, abs, relaxed);
++}
 +struct gts8_idle_core {
 +	uint64_t wfi;           /* WFIs entered (any core) */
 +	uint64_t ticks;         /* timebase ticks spent in them */
@@ -74,7 +90,7 @@ diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
  #define CPUPM_IDLE_WFE 0x5310300
  #define CPUPM_IDLE_TIMER_WFE 0x5310304
  
-@@ -484,11 +550,18 @@
+@@ -484,11 +566,18 @@ cpu_idle(void)
  	processor_t     processor = current_processor();
  	uint64_t        new_idle_timeout_ticks = 0x0ULL, lastPop;
  	bool idle_disallowed = false;
@@ -94,7 +110,7 @@ diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
  	}
  
  	if (__improbable(idle_disallowed)) {
-@@ -585,10 +658,29 @@
+@@ -585,10 +674,30 @@ cpu_idle(void)
  	cpc_cpu_transition(CPC_CPU_IDLE, cpu_data_ptr);
  #endif /* CONFIG_CPU_COUNTERS */
  
@@ -106,7 +122,8 @@ diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
 +			nanoseconds_to_absolutetime((uint64_t)(gts8_idle_poll_us > 100000 ? 100000 : gts8_idle_poll_us) * NSEC_PER_USEC,
 +			    &gts8_idle_poll_abs);
 +		}
-+		const uint64_t poll = mach_absolute_time() + gts8_idle_poll_abs;
++		const uint64_t fast = os_atomic_load(&gts8_idle_fast_abs, relaxed);
++		const uint64_t poll = mach_absolute_time() + (fast != 0 && fast < gts8_idle_poll_abs ? fast : gts8_idle_poll_abs);
 +		if (cpu_data_ptr->rtcPop > poll) {
 +			setPop(poll);
 +		}
@@ -125,7 +142,7 @@ diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
  
  #if HAS_MTE
  		/* Preserve MTE tag generator state across S2R and hibernation */
-@@ -614,6 +706,9 @@
+@@ -614,6 +723,9 @@ cpu_idle(void)
  		__builtin_arm_wfi();
  #endif
  
