@@ -76,6 +76,16 @@ int main(void)
     n = ar_prm_clock_attr(b, sizeof b, 0x2001, 14, AR_CLK_PRI_TDM_IBIT, 0, 1);
     CHECK(n && gpr_decode(b, n, &p) == GprOk && p.opcode == AR_OP_PRM_RELEASE && le32(b + 48) == 8 && le32(b + 60) == 0x200);
 
+    /* The PCM buffer: address | stream index 1 << 32, one period of 480 frames x 4 x 16 bits, and the map and unmap around it. */
+    n = ar_map(b, sizeof b, 0x2001, 15, 0x1d0001000ull, 0x8000);
+    CHECK(n == 60 && gpr_decode(b, n, &p) == GprOk && p.opcode == AR_OP_MEM_MAP && p.dst_port == AR_APM_IID);
+    CHECK(le32(b + 24) == 0x00010003 && le32(b + 32) == 0xd0001000 && le32(b + 36) == 1 && le32(b + 40) == 0x8000);
+    n = ar_write(b, sizeof b, 0x2001, 0x10000, 0x1d0002000ull, 0x55, 3840);
+    CHECK(n == 68 && gpr_decode(b, n, &p) == GprOk && p.token == 0x10000 && p.dst_port == AR_IID_PLAY_SHMEM && p.opcode == AR_OP_WRITE);
+    CHECK(le32(b + 24) == 0xd0002000 && le32(b + 28) == 1 && le32(b + 32) == 0x55 && le32(b + 36) == 3840);
+    n = ar_unmap(b, sizeof b, 0x2001, 16, 0x55);
+    CHECK(n && gpr_decode(b, n, &p) == GprOk && p.opcode == AR_OP_MEM_UNMAP && le32(b + 24) == 0x55);
+
     /* Answers: a refusal keeps its status, a short packet is bad. */
     GprPacket r = {.dst_domain = GPR_DOMAIN_APPS, .src_domain = GPR_DOMAIN_ADSP, .src_port = 1, .dst_port = 0x2001, .token = 5, .opcode = GPR_OP_BASIC_RESULT};
     uint32_t words[2] = {AR_OP_GRAPH_OPEN, 2};

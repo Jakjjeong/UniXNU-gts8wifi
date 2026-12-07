@@ -5,15 +5,29 @@
 //   2  PRM: the primary TDM bit clock, 48 kHz x 4 slots x 32 bits = 6144000 Hz
 //   3  open and configure the device graph (TDM sink) and the stream graph (shared memory endpoint, PCM decoder, converter)
 //   4  prepare and start both, hold them kHoldMs, stop, close, release the clock
-// Silent by construction: no buffer is mapped or sent (the sink has nothing to play), the TDM pins (GPIO126-129) are not switched to the
+// With gts8-aud bit 64 (step 3b, off by default) the hold is replaced by 5 s of silent PCM, so that the DSP's buffer path is seen working:
+//   buffer  the DSP takes addresses below 4 GiB (| stream index 1 << 32, as sheng and Android send them) and every page macOS owns is above
+//           0x840000000. The buffer is a fixed piece of low DRAM, kBufferPa: inside Android's System RAM run a7000000-dfffffff, under no
+//           reserved-memory node of the vendor DT, marked reserved in the UEFI map, so neither the loader nor macOS uses it. It is refused
+//           if the kernel manages any of its pages or if its contents change during one second. It is never unmapped, reused or given back,
+//           whatever happens; only its middle 32 KiB are given to the DSP, between two guard pages.
+//   SMMU    the audio stream 0x1801 (vendor DT qcom,msm-audio-ion) in pass-through, through the bypass bank storage, touch and USB share. No
+//           translation is ever set up for it (that reset the sheng board).
+//   proof   every period must come back once, in order, with its own token and address, and at the pace of the interface: 10 ms each.
+//           A DSP that only acknowledged buffers would return them at once.
+// Silent by construction: every sample is zero (looked at again before each period is sent), the TDM pins (GPIO126-129) are not switched to the
 // interface, no amplifier register is written, and the graphs start only while the amplifiers' shared reset (GPIO18) reads low; bit 8
-// (reset kept released) refuses the whole step. This file reads TLMM and writes no register at all: it only sends messages to the DSP.
+// (reset kept released) refuses the whole step. TLMM is only read; the
+// one register block written is the apps SMMU (bit 64).
 //
 // Every wait has a deadline. A refused command (status not 0) takes down what was opened; a command without an answer, or a DSP that
 // failed, ends the step at once and nothing more is sent. Nothing is retried, except the readiness question (at most kReadyMs).
 #include <stdint.h>
 #include <string.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IODeviceMemory.h>
+#include "SmmuBypass.h"
 #include <kern/thread.h>
 #include <kern/clock.h>
 #include <mach/mach_time.h>
@@ -24,6 +38,7 @@ extern "C" {
 vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 void gts8_audio_announce(const char *what);
 void thread_set_thread_name(thread_t, const char *);
+int pmap_valid_address(uint64_t physical);   // osfmk/arm/pmap.h: the kernel manages this page
 // [0] the step reached (negative: failed or refused there), [1] last status, [2] answers, [3] last opcode, [4] unexpected messages
 volatile int32_t gts8_graph_stats[5];
 }
@@ -37,7 +52,15 @@ constexpr uint32_t kRate = 48000, kBitClock = kRate * AR_TDM_SLOTS * AR_TDM_SLOT
 // The sound node's qcom,tdm-clk-attribute is 1 (couple no). Other SM8450/SM8475 sound drivers send 4 (inverted) whatever the devicetree
 // says: which edge the CS35L45s need is settled when they first listen, not here.
 constexpr uint32_t kClockAttribute = 1;
-constexpr uint64_t kTlmm = 0x0f100000;
+constexpr uint64_t kTlmm = 0x0f100000, kSmmu = 0x15000000;
+constexpr uint16_t kStream = 0x1801;
+// Guard page, 8 periods of one page each (only these are mapped for the DSP), guard page.
+constexpr uint64_t kBufferPa = 0xd0000000;
+constexpr uint32_t kPage = 4096, kSlots = 8, kDataBytes = kSlots * kPage, kBufferBytes = kDataBytes + 2 * kPage;
+constexpr uint32_t kPeriodFrames = 480, kPeriodBytes = kPeriodFrames * AR_TDM_SLOTS * 2, kPeriodUs = 10000;
+constexpr uint32_t kPeriods = 500, kInFlight = 4, kSettle = 20, kTokenBase = 0x10000, kGuard = 0x47545338;
+constexpr uint64_t kDataPa = kBufferPa + kPage, kDspData = kDataPa | 1ull << 32;
+static_assert(kBufferPa + kBufferBytes <= 0x100000000ull && kPeriodBytes <= kPage && kInFlight < kSlots, "the DSP buffer");
 
 IOLock *gLock;
 struct {uint32_t length; uint8_t data[kMessage];} gRing[kRing];
@@ -47,6 +70,14 @@ Gts8AdspChannel *gChannel;
 bool gDead;                                           // no answer or no DSP: send nothing more
 bool gClock, gDevice, gStream, gDeviceOn, gStreamOn;  // what has to be taken down
 
+// The silent PCM run (bit 64).
+bool gPcm, gFilled, gMapped, gDownOk = true;
+volatile uint8_t *gBuffer;      // kBufferPa, normal non-cacheable; set once, never unmapped
+vm_offset_t gSmmu;
+uint32_t gHandle, gSent, gDone, gBad;
+uint64_t gFirstUs, gSettledUs, gLastUs, gMaxGapUs;
+
+uint64_t nowUs() {uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns / 1000;}
 uint64_t nowMs() {uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns / 1000000;}
 
 // DSP thread: copy, nothing else.
@@ -98,6 +129,22 @@ void unexpected(const ArAnswer &a) {
         a.status);
 }
 
+// A period came back: it has to be the oldest one sent, whole and without an error.
+void returned(const ArAnswer &a) {
+    const uint64_t now = nowUs();
+    const uint64_t want = kDspData + (gDone % kSlots) * kPage;
+    if (gDone >= gSent || a.status || a.token != kTokenBase + gDone || a.address != want || a.handle != gHandle) {
+        if (++gBad <= 5) LOG("pcm: BAD return %u: status %x token %x address %llx handle %x (sent %u, expected address %llx)", gDone, a.status,
+                             a.token, (unsigned long long)a.address, a.handle, gSent, (unsigned long long)want);
+        if (gDone >= gSent) return;
+    }
+    if (!gDone) gFirstUs = now;
+    if (gDone == kSettle) gSettledUs = now;
+    if (gDone > kSettle && now - gLastUs > gMaxGapUs) gMaxGapUs = now - gLastUs;
+    gLastUs = now;
+    ++gDone;
+}
+
 // Sends one command and waits for its result. False: refused (gDead clear) or no answer (gDead set).
 bool command(const char *what, uint32_t opcode, const uint8_t *packet, uint32_t length) {
     if (gDead) return false;
@@ -109,6 +156,12 @@ bool command(const char *what, uint32_t opcode, const uint8_t *packet, uint32_t 
     const uint64_t start = nowMs(), end = start + kAnswerMs;
     ArAnswer a;
     while (nextAnswer(a, end)) {
+        if (a.opcode == AR_OP_WRITE_DONE) {returned(a); continue;}
+        if (opcode == AR_OP_MEM_MAP && a.opcode == AR_OP_MEM_MAP_DONE) {
+            gHandle = a.handle;
+            LOG("%s: handle %x after %llu ms", what, a.handle, (unsigned long long)(nowMs() - start));
+            return a.handle != 0;
+        }
         const bool prm = (opcode == AR_OP_PRM_REQUEST && a.opcode == AR_OP_PRM_REQUEST_DONE) ||
                          (opcode == AR_OP_PRM_RELEASE && a.opcode == AR_OP_PRM_RELEASE_DONE);
         if (!prm && !(a.opcode == GPR_OP_BASIC_RESULT && a.result_opcode == opcode)) {unexpected(a); continue;}
@@ -157,7 +210,7 @@ bool ready() {
     return false;
 }
 
-// The amplifiers' reset and the TDM pins as they are (reads only). True while the reset line reads low.
+// The amplifiers' reset and the TDM pins as they are (reads only). True while the reset line reads low. No line without when.
 bool ampsHeld(const char *when) {
     static vm_offset_t reset, tdm;
     if (!reset) reset = ml_io_map(kTlmm + 18 * 0x1000, 0x1000);
@@ -165,19 +218,131 @@ bool ampsHeld(const char *when) {
     if (!reset || !tdm) return false;
     auto rd = [](vm_offset_t at) {return *reinterpret_cast<volatile uint32_t *>(at);};
     const uint32_t ctl = rd(reset), io = rd(reset + 4);
-    LOG("pins %s: reset GPIO18 ctl %x io %x (%s), GPIO126-129 ctl %x %x %x %x", when, ctl, io, io & 1 ? "HIGH" : "low: amplifiers held",
+    if (when) LOG("pins %s: reset GPIO18 ctl %x io %x (%s), GPIO126-129 ctl %x %x %x %x", when, ctl, io, io & 1 ? "HIGH" : "low: amplifiers held",
         rd(tdm), rd(tdm + 0x1000), rd(tdm + 0x2000), rd(tdm + 0x3000));
     return !(io & 1u) && !((ctl & (1u << 9)) && (io & 2u));
 }
 
+uint32_t readWord(uint32_t at) {return *reinterpret_cast<volatile uint32_t *>(gBuffer + at);}
+void writeWord(uint32_t at, uint32_t v) {*reinterpret_cast<volatile uint32_t *>(gBuffer + at) = v;}
+bool allWords(uint32_t from, uint32_t bytes, uint32_t v) {
+    for (uint32_t i = 0; i < bytes; i += 4) if (readWord(from + i) != v) return false;
+    return true;
+}
+uint64_t digest() {
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (uint32_t i = 0; i < kBufferBytes; i += 4) h = (h ^ readWord(i)) * 0x100000001b3ull;
+    return h;
+}
+bool setupBuffer() {
+    for (uint32_t at = 0; at < kBufferBytes; at += kPage)
+        if (pmap_valid_address(kBufferPa + at)) {LOG("pcm: the kernel manages %llx: refused", (unsigned long long)(kBufferPa + at)); return false;}
+    gts8_audio_announce("low DRAM 0xd0000000 + 0xa000 (the DSP's PCM buffer: reads, then writes)");
+    IODeviceMemory *memory = IODeviceMemory::withRange(kBufferPa, kBufferBytes);
+    IOMemoryMap *map = memory ? memory->map(kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
+    if (!map) {LOG("pcm: the buffer is not mapped"); return false;}
+    gBuffer = reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress());   // the map and its memory are kept for good
+    const uint64_t before = digest();
+    IOSleep(1000);
+    const uint64_t after = digest();
+    if (before != after) {LOG("pcm: something writes to %llx (%llx, %llx): refused", (unsigned long long)kBufferPa, (unsigned long long)before,
+                              (unsigned long long)after); return false;}
+    // Lines the firmware may have left in the caches must not land on the buffer later.
+    uint64_t ctr;
+    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+    const uintptr_t line = uintptr_t(4) << ((ctr >> 16) & 15), start = reinterpret_cast<uintptr_t>(gBuffer);
+    for (uintptr_t a = start; a < start + kBufferBytes; a += line) __asm__ volatile("dc civac, %0" :: "r"(a) : "memory");
+    __asm__ volatile("dsb sy" ::: "memory");
+    gFilled = true;
+    for (uint32_t i = 0; i < kBufferBytes; i += 4) writeWord(i, i < kPage || i >= kPage + kDataBytes ? kGuard : 0);
+    __asm__ volatile("dsb sy" ::: "memory");
+    const bool ok = allWords(0, kPage, kGuard) && allWords(kPage, kDataBytes, 0) && allWords(kPage + kDataBytes, kPage, kGuard);
+    LOG("pcm: buffer %llx + %x, data %llx + %x, zeroed, guards %s", (unsigned long long)kBufferPa, kBufferBytes, (unsigned long long)kDataPa,
+        kDataBytes, ok ? "set" : "NOT READ BACK");
+    return ok;
+}
+
+uint32_t smmuRd(void *ctx, unsigned o) {return *reinterpret_cast<volatile uint32_t *>(reinterpret_cast<vm_offset_t>(ctx) + o);}
+void smmuWr(void *ctx, unsigned o, uint32_t v) {
+    *reinterpret_cast<volatile uint32_t *>(reinterpret_cast<vm_offset_t>(ctx) + o) = v;
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+bool setupSmmu() {
+    if (!(gSmmu = ml_io_map(kSmmu, 0xd0000))) {LOG("pcm: the SMMU is not mapped"); return false;}
+    const struct smmu_io io = {reinterpret_cast<void *>(gSmmu), smmuRd, smmuWr};
+    const struct smmu_plan look = smmu_plan_bypass(&io, kStream, kDataPa, kDataBytes);
+    LOG("pcm: SMMU stream %x: %s, slot %u bank %u, %s, bank %s", kStream, look.error ? look.error : "pass-through possible", look.slot, look.bank,
+        look.reuse ? "already there" : "new", look.bank_ready ? "ready" : "NOT ready");
+    // Only join the bypass bank the other drivers already run on; never set a bank up for this stream.
+    if (look.error || !look.bank_ready) return false;
+    gts8_audio_announce("an SMMU stream match for the audio DSP (0x1801, pass-through only)");
+    const struct smmu_plan plan = smmu_plan_bypass(&io, kStream, kDataPa, kDataBytes);   // again: another driver may have taken the slot
+    const char *e = plan.error ? plan.error : !plan.bank_ready ? "the bypass bank changed" : smmu_configure_bypass(&io, &plan, kStream);
+    LOG("pcm: SMMU stream %x slot %u bank %u: %s", kStream, plan.slot, plan.bank, e ? e : "pass-through");
+    return !e;
+}
+bool smmuStill() {
+    const struct smmu_io io = {reinterpret_cast<void *>(gSmmu), smmuRd, smmuWr};
+    const struct smmu_plan p = smmu_plan_bypass(&io, kStream, kDataPa, kDataBytes);
+    return !p.error && p.reuse && p.bank_ready;
+}
+
+bool submit() {
+    const uint32_t slot = gSent % kSlots;
+    if (!allWords(kPage + slot * kPage, kPeriodBytes, 0)) {LOG("pcm: period %u is not silent: not sent", gSent); return false;}
+    uint8_t b[GPR_MAX_PACKET];
+    const uint32_t n = ar_write(b, sizeof b, kPort, kTokenBase + gSent, kDspData + slot * kPage, gHandle, kPeriodBytes);
+    if (!n || gts8_adsp_send(gChannel, b, n)) {LOG("pcm: period %u not sent (queue)", gSent); return false;}
+    ++gSent;
+    return true;
+}
+// Plays kPeriods silent periods. True when all came back in order at the interface's pace.
+bool playSilence() {
+    const uint64_t start = nowMs(), end = start + kPeriods * 10 + 3000;
+    uint64_t moved = start;
+    const char *why = nullptr;
+    while (gDone < kPeriods && !why) {
+        while (gSent < kPeriods && gSent - gDone < kInFlight) if (!submit()) {why = "a period could not be sent"; break;}
+        if (why) break;
+        ArAnswer a;
+        const uint32_t before = gDone;
+        if (nextAnswer(a, nowMs() + 100)) {if (a.opcode == AR_OP_WRITE_DONE) returned(a); else unexpected(a);}
+        if (gDone != before) moved = nowMs();
+        if (dspGone()) {gDead = true; why = "the DSP went away";}
+        else if (gBad) why = "a bad return";
+        else if (nowMs() - moved > 1000) why = "no period came back for 1 s";
+        else if (nowMs() >= end) why = "too slow";
+        else if (gDone != before && gDone % 50 == 0 && !ampsHeld(nullptr)) why = "the amplifier reset went high";
+    }
+    // Periods still out: give the running graph 500 ms to return them before it is stopped.
+    for (const uint64_t drain = nowMs() + 500; !gDead && gDone < gSent && nowMs() < drain;) {
+        ArAnswer a;
+        if (nextAnswer(a, drain)) {if (a.opcode == AR_OP_WRITE_DONE) returned(a); else unexpected(a);}
+    }
+    const uint32_t counted = gDone > kSettle + 1 ? gDone - 1 - kSettle : 0;
+    const uint64_t each = counted ? (gLastUs - gSettledUs) / counted : 0;
+    const bool pace = each > kPeriodUs * 98 / 100 && each < kPeriodUs * 102 / 100;
+    LOG("pcm: %u sent, %u returned, %u bad; %llu us per period over %u periods (expected %u: %s), longest gap %llu us, first %u in %llu us%s%s",
+        gSent, gDone, gBad, (unsigned long long)each, counted, kPeriodUs, pace ? "PACED by the interface" : "WRONG PACE",
+        (unsigned long long)gMaxGapUs, kSettle, (unsigned long long)(gDone > kSettle ? gSettledUs - gFirstUs : 0), why ? "; ended: " : "", why ? why : "");
+    return !why && gDone == kPeriods && !gBad && pace;
+}
+
 void takeDown() {
     uint8_t b[GPR_MAX_PACKET];
-    if (gStreamOn) graph("stop stream", AR_OP_GRAPH_STOP, AR_SG_PLAY);
-    if (gDeviceOn) graph("stop TDM device", AR_OP_GRAPH_STOP, AR_SG_SPEAKER);
-    if (gStream) graph("close stream", AR_OP_GRAPH_CLOSE, AR_SG_PLAY);
-    if (gDevice) graph("close TDM device", AR_OP_GRAPH_CLOSE, AR_SG_SPEAKER);
-    if (gClock) command("release the TDM bit clock", AR_OP_PRM_RELEASE, b,
-                        ar_prm_clock_attr(b, sizeof b, kPort, ++gToken, AR_CLK_PRI_TDM_IBIT, 0, kClockAttribute));
+    if (gStreamOn) gDownOk &= graph("stop stream", AR_OP_GRAPH_STOP, AR_SG_PLAY);
+    if (gDeviceOn) gDownOk &= graph("stop TDM device", AR_OP_GRAPH_STOP, AR_SG_SPEAKER);
+    const bool closed = !gStream || graph("close stream", AR_OP_GRAPH_CLOSE, AR_SG_PLAY);
+    gDownOk &= closed;
+    if (gDevice) gDownOk &= graph("close TDM device", AR_OP_GRAPH_CLOSE, AR_SG_SPEAKER);
+    if (gMapped && closed) gDownOk &= command("unmap the PCM buffer", AR_OP_MEM_UNMAP, b, ar_unmap(b, sizeof b, kPort, ++gToken, gHandle));
+    if (gClock) gDownOk &= command("release the TDM bit clock", AR_OP_PRM_RELEASE, b,
+                                   ar_prm_clock_attr(b, sizeof b, kPort, ++gToken, AR_CLK_PRI_TDM_IBIT, 0, kClockAttribute));
+    if (gFilled) {
+        const bool clean = allWords(0, kPage, kGuard) && allWords(kPage, kDataBytes, 0) && allWords(kPage + kDataBytes, kPage, kGuard);
+        LOG("pcm: buffer after the run: %s; it stays reserved until the restart", clean ? "still zero, guards intact" : "CHANGED");
+        gDownOk &= clean;
+    }
     gStreamOn = gDeviceOn = gStream = gDevice = gClock = false;
 }
 void step(int n) {gts8_graph_stats[0] = n;}
@@ -187,6 +352,7 @@ bool bringUp() {
     const ArFormat f = {kRate, 16, AR_TDM_SLOTS};
     step(3);
     if (!ampsHeld("before")) {LOG("the amplifier reset is not low: refused"); return false;}
+    if (gPcm && (!setupBuffer() || !setupSmmu())) return false;
     gts8_audio_announce("the DSP's LPASS clocks (PRM: primary TDM bit clock 6144000 Hz) and its graph manager");
     if (!(gClock = command("TDM bit clock 6144000 Hz", AR_OP_PRM_REQUEST, b,
                            ar_prm_clock_attr(b, sizeof b, kPort, ++gToken, AR_CLK_PRI_TDM_IBIT, kBitClock, kClockAttribute)))) return false;
@@ -198,13 +364,22 @@ bool bringUp() {
     if (!command("configure stream", AR_OP_SET_CFG, b, ar_config_playback_stream(b, sizeof b, kPort, ++gToken, &f))) return false;
     if (!command("configure shared memory endpoint", AR_OP_SET_CFG, b, ar_config_playback_shmem(b, sizeof b, kPort, ++gToken, &f))) return false;
     step(6);
-    gts8_audio_announce("the LPASS TDM interface (the DSP prepares and starts the graphs)");
+    gts8_audio_announce(gPcm ? "the LPASS TDM interface and the DSP's DMA from the PCM buffer (map, prepare, start, 5 s of zeros)" :
+                               "the LPASS TDM interface (the DSP prepares and starts the graphs)");
+    if (gPcm) {
+        if (!smmuStill()) {LOG("pcm: the SMMU pass-through is gone: not mapped"); return false;}
+        if (!(gMapped = command("map the PCM buffer", AR_OP_MEM_MAP, b, ar_map(b, sizeof b, kPort, ++gToken, kDspData, kDataBytes)))) return false;
+    }
     if (!ampsHeld("at start")) {LOG("the amplifier reset is not low: not started"); return false;}
     if (!graph("prepare TDM device", AR_OP_GRAPH_PREPARE, AR_SG_SPEAKER) || !graph("prepare stream", AR_OP_GRAPH_PREPARE, AR_SG_PLAY)) return false;
     step(7);
     if (!(gDeviceOn = graph("start TDM device", AR_OP_GRAPH_START, AR_SG_SPEAKER))) return false;
     if (!(gStreamOn = graph("start stream", AR_OP_GRAPH_START, AR_SG_PLAY))) return false;
     step(8);
+    if (gPcm) {
+        LOG("RUNNING: primary TDM, 4 slots of 32 bits, 48 kHz, %u periods of 10 ms of zeros", kPeriods);
+        return playSilence();
+    }
     LOG("RUNNING: primary TDM, 4 slots of 32 bits, 48 kHz, no data; held %u ms", kHoldMs);
     ArAnswer a;
     const uint64_t end = nowMs() + kHoldMs;
@@ -227,17 +402,19 @@ void graphThread(void *, wait_result_t) {
     const bool ok = bringUp();
     const int reached = gts8_graph_stats[0];
     takeDown();
-    if (ok && !gDead) step(9); else step(-reached);
-    LOG("%s: step %d, %d answers, %d unexpected, %u dropped%s", ok && !gDead ? "PASS, all taken down" : ok ? "ran, but the take-down FAILED" :
+    const bool down = !gDead && gDownOk;
+    if (ok && down) step(9); else step(-reached);
+    LOG("%s: step %d, %d answers, %d unexpected, %u dropped%s", ok && down ? gPcm ? "PASS (silent PCM), all taken down" : "PASS, all taken down" : ok ? "ran, but the take-down FAILED" :
         "FAILED", reached, gts8_graph_stats[2], gts8_graph_stats[4], gDropped, gDead ? "; the DSP stopped answering, state unknown" : "");
 }
 }  // namespace
 
 // Gts8Audio.cpp calls this right after gts8_adsp_start: the channel has to be registered before the DSP opens it.
-extern "C" void gts8_graph_start(void) {
+extern "C" void gts8_graph_start(bool pcm) {
     static bool started;
     if (started) return;
     started = true;
+    gPcm = pcm;
     gLock = IOLockAlloc();
     static const Gts8AdspClient client = {dspState, dspReceive};
     gChannel = gLock ? gts8_adsp_channel("adsp_apps", kIntentSize, kIntentCount, 0, &client, nullptr) : nullptr;
