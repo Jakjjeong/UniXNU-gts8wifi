@@ -1,0 +1,22 @@
+{
+ "kernelcache_sha256": "d1003b5143ffd88439b4d45b6017f587171cfe6855660bed05370a2ea5db9fe9",
+ "collection_slide": "0x1f000000000",
+ "symbols": {
+  "gts8_usb_configuration": "__ZN18IOUSBHostInterface26getConfigurationDescriptorEv",
+  "gts8_usb_copy_pipe": "__ZN18IOUSBHostInterface8copyPipeEh",
+  "gts8_usb_request": "__ZN18IOUSBHostInterface13deviceRequestERN11StandardUSB13DeviceRequestEPvRjj",
+  "gts8_usb_io": "__ZN13IOUSBHostPipe2ioEP18IOMemoryDescriptorjRjj",
+  "gts8_usb_abort": "__ZN13IOUSBHostPipe5abortEjiP9IOService",
+  "gts8_usb_clear_stall": "__ZN13IOUSBHostPipe10clearStallEb",
+  "gts8_net_input": "__ZN18IONetworkInterface11inputPacketEP6__mbufjjPv"
+ },
+ "bindings": {
+  "gts8_usb_configuration": "0xfffffe000b27cc1c",
+  "gts8_usb_copy_pipe": "0xfffffe000b27d120",
+  "gts8_usb_request": "0xfffffe000b27d95c",
+  "gts8_usb_io": "0xfffffe000b2ae990",
+  "gts8_usb_abort": "0xfffffe000b2ac01c",
+  "gts8_usb_clear_stall": "0xfffffe000b2ad658",
+  "gts8_net_input": "0xfffffe000aca6894"
+ }
+}

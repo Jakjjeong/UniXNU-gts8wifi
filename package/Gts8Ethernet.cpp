@@ -2,7 +2,13 @@
 // macOS (gts8wifi): the board's network interface en0, an IOEthernetController of the original IONetworkingFamily (SDK headers;
 // scripts/build-gop-legacy-display-27.py checks its vtable against the collection's, net-ether-<build>.json). UniXNU-sheng's
 // package/ShengEthernet.cpp without the Wi-Fi module: a plain Ethernet controller whose link is reported up while the interface
-// is enabled and whose transmitted frames are dropped (counted as output drops). Nothing is ever received.
+// is enabled. With an Android phone in USB tethering (Remote NDIS, for which macOS has no driver) behind the USB host, en0's frames go
+// to the phone and the phone's come in; without one, transmitted frames are dropped (counted as output drops) and nothing is received.
+//
+// USB tethering (rndis=0 turns it off): a thread looks every 2 s for an IOUSBHostInterface of the RNDIS control classes and the data
+// interface (class 10) of the same device, opens both, starts RNDIS and then reads bulk transfers until one fails (unplugged, tethering off);
+// a second thread sends. All transfers are synchronous calls of the original IOUSBHostFamily, by address (usb-client-<build>.json: no
+// header of that family is needed). en0's link goes down and up when a phone comes or goes, so that macOS asks for an address again.
 //
 // Why macOS needs it: IOTimeSyncFamily makes the TimeSync clock identifier from the MAC of an IOEthernetInterface or
 // IO80211Interface; without one clocksyncd never gets a clock, and WindowServer (QuartzCore's TimeSync clock,
@@ -15,6 +21,10 @@
 #include <pexpert/pexpert.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <kern/thread.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#include <libkern/c++/OSNumber.h>
+#include <sys/kpi_mbuf.h>
+#include "Gts8Rndis.h"
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-anon-enum-enum-conversion"   // the family's headers mix anonymous enums
 #define __PRIVATE_SPI__   // the shipped family uses IONetworkController's reserved slots 2-5 (outputStart ... networkInterfaceNotification)
@@ -33,7 +43,29 @@ extern "C" void gts8_ethernet_static_init(void) __asm__("__GLOBAL__sub_I_Gts8Eth
 // Result of the probe: 0 not run, 1 started, negative: the step that failed.
 extern "C" volatile int gts8_ethernet_state = 0;
 
+// Functions of the collection, as methods with the object first. Stubs by scripts/build-gop-legacy-display-27.py.
+struct Gts8UsbRequest {uint8_t type, request; uint16_t value, index, length;} __attribute__((packed));
+extern "C" {
+const uint8_t *gts8_usb_configuration(IOService *interface);
+OSObject *gts8_usb_copy_pipe(IOService *interface, uint8_t address);
+IOReturn gts8_usb_request(IOService *interface, Gts8UsbRequest *request, void *data, uint32_t *done, uint32_t timeoutMs);
+IOReturn gts8_usb_io(OSObject *pipe, IOMemoryDescriptor *data, uint32_t length, uint32_t *done, uint32_t timeoutMs);
+IOReturn gts8_usb_abort(OSObject *pipe, IOOptionBits options, IOReturn error, IOService *client);
+IOReturn gts8_usb_clear_stall(OSObject *pipe, bool withRequest);
+UInt32 gts8_net_input(IONetworkInterface *interface, mbuf_t packet, UInt32 length, IOOptionBits options, void *param);
+void thread_set_thread_name(thread_t, const char *);
+}
+#define RLOG(fmt, ...) printf("gts8-rndis: " fmt "\n", ##__VA_ARGS__)
+
 namespace {
+constexpr IOReturn kPipeStalled = IOReturn(0xe000404f);
+constexpr unsigned kQueue = 256;             // frames waiting for the sending thread
+constexpr uint32_t kSendBytes = RNDIS_HEADER + RNDIS_FRAME_MAX + 1;
+
+uint32_t number(IOService *s, const char *key) {
+    OSNumber *n = OSDynamicCast(OSNumber, s->getProperty(key));
+    return n ? n->unsigned32BitValue() : 0xffffffffu;
+}
 
 // FNV-1a of /chosen/unique-chip-id, locally administered, unicast.
 bool boardAddress(uint8_t m[6]) {
@@ -58,7 +90,36 @@ class Gts8Ethernet : public IOEthernetController {
     IOEthernetInterface *interface = nullptr;
     const IONetworkMedium *medium = nullptr;
     uint8_t address[6] = {};
+    // USB tethering. lock guards the queue, live and sending.
+    IOLock *lock = nullptr;
+    mbuf_t queue[kQueue] = {};
+    unsigned head = 0, count = 0;
+    volatile bool enabled = false, live = false, sending = false;
+    OSObject *outPipe = nullptr;
+    uint32_t usbPacket = 0, requestId = 0;
+    IOBufferMemoryDescriptor *inBuffer = nullptr, *outBuffer = nullptr;
+    uint8_t *control = nullptr;
+    uint64_t inFrames = 0, inBytes = 0, outFrames = 0, outBytes = 0, dropped = 0;
+
+    void link(bool up) {
+        if (up) setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive, medium, 1000ULL * 1000 * 1000);
+        else setLinkStatus(kIONetworkLinkValid, nullptr);
+    }
+    void bounceLink() {
+        if (!enabled) return;
+        link(false);
+        IOSleep(1500);
+        if (enabled) link(true);
+    }
+    bool command(IOService *port, uint32_t length, uint32_t type, uint32_t id, uint32_t *answered);
+    bool findPhone(IOService **port, IOService **data);
+    void session(IOService *port, IOService *data);
+    void receive(OSObject *pipe, IOService *data);
+    void send();
+    static void phoneThread(void *self, wait_result_t);
+    static void sendThread(void *self, wait_result_t);
 public:
+    void startTethering();
     bool start(IOService *provider) override;
     void stop(IOService *provider) override;
     // The family's start waits for IOBSD unless the controller says not to; that wait needs IOResources matched, which it is not while
@@ -70,15 +131,28 @@ public:
         return kIOReturnSuccess;
     }
     IOReturn enable(IONetworkInterface *) override {
-        setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive, medium, 1000ULL * 1000 * 1000);
+        enabled = true;
+        link(true);
         return kIOReturnSuccess;
     }
     IOReturn disable(IONetworkInterface *) override {
-        setLinkStatus(kIONetworkLinkValid, nullptr);
+        enabled = false;
+        link(false);
         return kIOReturnSuccess;
     }
-    // No carrier behind the link: every frame is consumed and counted as dropped.
+    // To the sending thread; without a phone (or with a full queue) the frame is consumed and counted as dropped.
     UInt32 outputPacket(mbuf_t packet, void *) override {
+        if (live) {
+            IOLockLock(lock);
+            const bool taken = live && count < kQueue;
+            if (taken) {
+                queue[(head + count++) % kQueue] = packet;
+                IOLockWakeup(lock, &count, true);
+            }
+            IOLockUnlock(lock);
+            if (taken) return kIOReturnOutputSuccess;
+            ++dropped;
+        }
         freePacket(packet);
         return kIOReturnOutputDropped;
     }
@@ -105,6 +179,209 @@ bool Gts8Ethernet::start(IOService *provider)
     return true;
 }
 
+// Sends the message in control and reads until its answer is there. The phone has no answer ready at first and stalls the request.
+bool Gts8Ethernet::command(IOService *port, uint32_t length, uint32_t type, uint32_t id, uint32_t *answered)
+{
+    const uint16_t index = uint16_t(number(port, "bInterfaceNumber"));
+    Gts8UsbRequest out = {0x21, 0, 0, index, uint16_t(length)};
+    uint32_t done = 0;
+    IOReturn e = gts8_usb_request(port, &out, control, &done, 5000);
+    if (e) {RLOG("message %u not sent: %x", type, e); return false;}
+    for (unsigned i = 0; i < 50 && !port->isInactive(); ++i) {
+        IOSleep(i < 5 ? 10 : 40);
+        Gts8UsbRequest in = {0xa1, 1, 0, index, RNDIS_CONTROL_BYTES};
+        done = 0;
+        bzero(control, RNDIS_CONTROL_BYTES);
+        e = gts8_usb_request(port, &in, control, &done, 5000);
+        if (e || !done || done > RNDIS_CONTROL_BYTES) continue;
+        const int r = rndis_answer(control, done, type, id);
+        if (r == 0) {*answered = done; return true;}
+        if (r < 0) {RLOG("message %u refused: %u bytes, type %x status %x", type, done, rndis_get(control), rndis_get(control + 12)); return false;}
+    }
+    RLOG("message %u not answered (last error %x)", type, e);
+    return false;
+}
+
+// Both interfaces of a tethering phone, retained.
+bool Gts8Ethernet::findPhone(IOService **port, IOService **data)
+{
+    *port = *data = nullptr;
+    OSDictionary *match = IOService::serviceMatching("IOUSBHostInterface");
+    OSIterator *all = match ? IOService::getMatchingServices(match) : nullptr;
+    for (unsigned pass = 0; pass < 2 && all; ++pass) {
+        all->reset();
+        while (OSObject *o = all->getNextObject()) {
+            IOService *s = OSDynamicCast(IOService, o);
+            if (!s || s->isInactive()) continue;
+            const uint32_t kind = number(s, "bInterfaceClass") << 16 | number(s, "bInterfaceSubClass") << 8 | number(s, "bInterfaceProtocol");
+            if (!pass && !*port && (kind == 0xe00103 || kind == 0x0202ff || kind == 0xef0401)) {*port = s; s->retain();}
+            if (pass && *port && !*data && kind >> 16 == 10 && s->getProvider() == (*port)->getProvider() &&
+                number(s, "bInterfaceNumber") == number(*port, "bInterfaceNumber") + 1) {*data = s; s->retain();}
+        }
+    }
+    OSSafeReleaseNULL(all);
+    OSSafeReleaseNULL(match);
+    if (*port && *data) return true;
+    OSSafeReleaseNULL(*port);
+    return false;
+}
+
+void Gts8Ethernet::receive(OSObject *pipe, IOService *data)
+{
+    const uint8_t *bytes = static_cast<const uint8_t *>(inBuffer->getBytesNoCopy());
+    unsigned errors = 0, malformed = 0;
+    while (!data->isInactive()) {
+        uint32_t done = 0;
+        const IOReturn e = gts8_usb_io(pipe, inBuffer, RNDIS_TRANSFER, &done, 0);
+        if (e) {
+            if (e != kPipeStalled || ++errors > 5) {RLOG("reading ended: %x", e); return;}
+            gts8_usb_clear_stall(pipe, true);
+            continue;
+        }
+        errors = 0;
+        if (done > RNDIS_TRANSFER) return;
+        uint32_t at = 0, frame = 0, length = 0;
+        int r;
+        while ((r = rndis_next(bytes, done, &at, &frame, &length)) == 1) {
+            mbuf_t m = enabled ? allocatePacket(length + 2) : nullptr;   // two bytes in front align the IP header
+            if (!m) {++dropped; continue;}
+            if (mbuf_copyback(m, 2, length, bytes + frame, MBUF_DONTWAIT)) {freePacket(m); ++dropped; continue;}
+            mbuf_adj(m, 2);
+            ++inFrames;
+            inBytes += length;
+            gts8_net_input(interface, m, 0, 0, nullptr);       // the packet is length bytes already; handed on at once
+        }
+        if (r < 0 && malformed++ < 5) RLOG("a malformed transfer of %u bytes at %u", done, at);
+    }
+}
+
+void Gts8Ethernet::session(IOService *port, IOService *data)
+{
+    const uint8_t *c = gts8_usb_configuration(data);
+    uint8_t in = 0, out = 0;
+    uint16_t packet = 0;
+    const uint8_t n = uint8_t(number(data, "bInterfaceNumber"));
+    if (!c || !rndis_endpoints(c, uint32_t(c[2] | c[3] << 8), n, &in, &out, &packet)) {RLOG("no bulk endpoints in interface %u", n); return;}
+    OSObject *inPipe = gts8_usb_copy_pipe(data, in), *outP = gts8_usb_copy_pipe(data, out);
+    RLOG("phone found: control interface %u, data %u, endpoints %02x %02x of %u bytes%s", number(port, "bInterfaceNumber"), n, in, out, packet,
+         inPipe && outP ? "" : ", NO PIPES");
+    uint32_t got = 0, id = ++requestId;
+    if (inPipe && outP && command(port, rndis_make_initialize(control, id), RNDIS_INITIALIZE, id, &got)) {
+        const uint32_t most = rndis_max_transfer(control, got);
+        id = ++requestId;
+        if (most < kSendBytes) RLOG("the phone takes only %u bytes in a transfer", most);
+        else if (command(port, rndis_make_set(control, id, RNDIS_OID_FILTER, RNDIS_FILTER), RNDIS_SET, id, &got)) {
+            IOLockLock(lock);
+            outPipe = outP;
+            usbPacket = packet;
+            live = true;
+            IOLockUnlock(lock);
+            inFrames = inBytes = outFrames = outBytes = dropped = 0;
+            RLOG("tethering on (the phone takes %u bytes in a transfer)", most);
+            thread_t t = nullptr;                              // the link goes down and up while this thread already reads
+            retain();
+            if (kernel_thread_start([](void *self, wait_result_t) {
+                    static_cast<Gts8Ethernet *>(self)->bounceLink();
+                    static_cast<Gts8Ethernet *>(self)->release();
+                    thread_terminate(current_thread());
+                }, this, &t) == KERN_SUCCESS) thread_deallocate(t);
+            else release();
+            receive(inPipe, data);
+            IOLockLock(lock);
+            live = false;
+            while (count) {freePacket(queue[head]); head = (head + 1) % kQueue; --count;}
+            IOLockUnlock(lock);
+            gts8_usb_abort(outP, 1, kIOReturnAborted, nullptr);
+            for (;;) {                                         // the sending thread is done with the pipe (its transfers end after 5 s at most)
+                IOLockLock(lock);
+                const bool busy = sending;
+                if (!busy) outPipe = nullptr;
+                IOLockUnlock(lock);
+                if (!busy) break;
+                IOSleep(10);
+            }
+            RLOG("tethering off: in %llu frames %llu bytes, out %llu frames %llu bytes, %llu dropped", (unsigned long long)inFrames,
+                 (unsigned long long)inBytes, (unsigned long long)outFrames, (unsigned long long)outBytes, (unsigned long long)dropped);
+            bounceLink();                                      // the phone's address is gone with it
+        }
+    }
+    OSSafeReleaseNULL(inPipe);
+    OSSafeReleaseNULL(outP);
+}
+
+void Gts8Ethernet::phoneThread(void *object, wait_result_t)
+{
+    thread_set_thread_name(current_thread(), "gts8-rndis");
+    Gts8Ethernet *self = static_cast<Gts8Ethernet *>(object);
+    for (;;) {
+        IOSleep(2000);
+        IOService *port = nullptr, *data = nullptr;
+        if (!self->findPhone(&port, &data)) continue;
+        if (!port->open(self)) RLOG("the control interface is in use");
+        else {
+            if (!data->open(self)) RLOG("the data interface is in use");
+            else {
+                self->session(port, data);
+                data->close(self);
+            }
+            port->close(self);
+        }
+        port->release();
+        data->release();
+        IOSleep(3000);
+    }
+}
+
+void Gts8Ethernet::send()
+{
+    uint8_t *bytes = static_cast<uint8_t *>(outBuffer->getBytesNoCopy());
+    unsigned errors = 0;
+    for (;;) {
+        IOLockLock(lock);
+        sending = false;
+        while (!live || !count) IOLockSleep(lock, &count, THREAD_UNINT);
+        mbuf_t m = queue[head];
+        head = (head + 1) % kQueue;
+        --count;
+        sending = true;
+        OSObject *pipe = outPipe;
+        IOLockUnlock(lock);
+        const size_t length = mbuf_pkthdr_len(m);
+        const bool good = length >= RNDIS_FRAME_MIN && length <= RNDIS_FRAME_MAX && !mbuf_copydata(m, 0, length, bytes + RNDIS_HEADER);
+        freePacket(m);
+        if (!good) {++dropped; continue;}
+        uint32_t done = 0;
+        const IOReturn e = gts8_usb_io(pipe, outBuffer, rndis_make_packet(bytes, uint32_t(length), usbPacket), &done, 5000);
+        if (!e) {++outFrames; outBytes += length; errors = 0; continue;}
+        ++dropped;
+        if (errors++ < 5) RLOG("sending failed: %x", e);
+        if (e == kPipeStalled) gts8_usb_clear_stall(pipe, true);
+        else IOSleep(20);
+    }
+}
+void Gts8Ethernet::sendThread(void *self, wait_result_t)
+{
+    thread_set_thread_name(current_thread(), "gts8-rndis-out");
+    static_cast<Gts8Ethernet *>(self)->send();
+}
+
+// Once, after start; the controller lives as long as the system.
+void Gts8Ethernet::startTethering()
+{
+    unsigned on = 1;
+    if (PE_parse_boot_argn("rndis", &on, sizeof on) && !on) return;
+    lock = IOLockAlloc();
+    control = static_cast<uint8_t *>(IOMallocData(RNDIS_CONTROL_BYTES));
+    inBuffer = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, RNDIS_TRANSFER, PAGE_SIZE);
+    outBuffer = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, kSendBytes, PAGE_SIZE);
+    thread_t a = nullptr, b = nullptr;
+    if (!lock || !control || !inBuffer || !outBuffer || kernel_thread_start(sendThread, this, &a) != KERN_SUCCESS) {RLOG("not started: no memory"); return;}
+    thread_deallocate(a);
+    if (kernel_thread_start(phoneThread, this, &b) != KERN_SUCCESS) {RLOG("not started: no thread"); return;}
+    thread_deallocate(b);
+    RLOG("waiting for a phone in USB tethering");
+}
+
 void Gts8Ethernet::stop(IOService *provider)
 {
     if (interface) {detachInterface(interface); OSSafeReleaseNULL(interface);}
@@ -128,7 +405,7 @@ void worker(void *, wait_result_t)
     if (!controller || !controller->init(nullptr) || !parent) gts8_ethernet_state = -4;
     else if (!(attached = controller->attach(parent))) gts8_ethernet_state = -5;
     else if (!controller->start(parent)) gts8_ethernet_state = -6;
-    else {controller->registerService(); controller->retain(); gts8_ethernet_state = 1;}   // kept for the life of the system
+    else {controller->registerService(); controller->retain(); controller->startTethering(); gts8_ethernet_state = 1;}   // kept for the life of the system
     if (gts8_ethernet_state != 1) {
         if (attached) controller->detach(parent);
         IOLog("Gts8Ethernet: not started (%d)\n", gts8_ethernet_state);

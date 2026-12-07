@@ -502,6 +502,12 @@ for name in sorted(eth_used):
     else:
         eth_addresses += f'.globl {name}.original\n.set {name}.original, {va:#x}\n'
         eth_text += f'.globl {name}\n{name}:\n bti c\n b {name}.original\n'
+# USB tethering (Gts8Rndis.h): a few methods of IOUSBHostFamily and the interface's inputPacket, called by address.
+usb_client = json.loads(Path(__file__).resolve().with_name(f'usb-client-{BUILD}.json').read_text())
+require(usb_client['kernelcache_sha256'] == abi['kernelcache_sha256'], 'USB client fixture of the same collection')
+for name, va in usb_client['bindings'].items():
+    eth_addresses += f'.globl _{name}.original\n.set _{name}.original, {int(va, 16) + int(usb_client["collection_slide"], 16):#x}\n'
+    eth_text += f'.globl _{name}\n_{name}:\n bti c\n b _{name}.original\n'
 (ETH_OUT / 'eth-bindings.S').write_text(eth_text)
 (ETH_OUT / 'eth-addresses.S').write_text(eth_addresses)
 for stem in ('eth-bindings', 'eth-addresses'):
