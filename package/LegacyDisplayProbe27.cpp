@@ -640,8 +640,9 @@ void twrpCheck()
 }
 extern "C" volatile int gts8_ap_therm_x10 __attribute__((weak_import));    // Gts8UsbHost.cpp, 0.1 C
 extern "C" volatile int gts8_chg_therm_x10 __attribute__((weak_import));
-extern "C" uint32_t gts8_epss_prestart[3] __attribute__((weak_import));     // XNU gts8-cpu-prestart.patch
 extern "C" void thread_set_thread_name(thread_t, const char *);
+extern "C" volatile uint32_t armcpu_smp_step[8] __attribute__((weak_import));   // ArmCpu.cpp: 7 = running
+extern "C" volatile uint32_t armcpu_smp_mpidr[8] __attribute__((weak_import));
 namespace {
 // CPU frequency and the thermal governor (gts8-freq:, gts8-therm:). EPSS (vendor DT qcom,cpufreq-hw, "qcom,cpufreq-hw-epss") has
 // three frequency domains: 0 cpu@0-300 (Cortex-A510, 0x17d91000), 1 cpu@400-600 (Cortex-A710, 0x17d92000), 2 cpu@700 (Cortex-X2,
@@ -653,8 +654,8 @@ namespace {
 // The governor (thread gts8-therm, every 500 ms; therm=0 turns it off and leaves the boot-time caps) reads ap_therm (Gts8UsbHost.cpp,
 // about every 0.5 s) and the CPU die sensors of TSENS0 (0x0c263000, vendor DT thermal zones: sensors 1-4 cpuss-0..3, the A510
 // cluster; 5-13 cpu-1-0..8, the A710/X2 cores; TM_Sn_STATUS 0xa0 + 4 n: bits 11:0 the temperature in 0.1 C, bit 21 valid) and
-// keeps each domain's vote at or below its ceiling: cpucap=<MHz> (A510, default 1200), bigcap / x2cap (default 1200, the same
-// values XNU voted before the big cores started). Thresholds from thermhot=<C> (default 46 C on ap_therm):
+// keeps each domain's vote at or below its ceiling: cpucap=<MHz> (A510, default 1200), bigcap / x2cap (default 1200; voted as
+// soon as a core of the domain runs). Thresholds from thermhot=<C> (default 46 C on ap_therm):
 //   ap >= hot or big die >= 75 C        hot: every 500 ms one LUT row lower on the big domains, to their lowest row
 //   ap >= hot+4 or die >= 85 C          critical: big domains at their lowest row at once, the A510 at 729 MHz or below
 //   ap >= hot+9 or die >= 95 C          emergency: every domain at its lowest row
@@ -716,9 +717,6 @@ void epssLoad(unsigned i, unsigned capMHz) {
     for (unsigned r = 1; r < d.rows; ++r) if (d.khz[r] < d.khz[d.minRow]) d.minRow = r;
     d.ceiling = best < 0 ? d.minRow : unsigned(best);
     printf("%s | ceiling row %u (%u MHz)\n", line, d.ceiling, d.khz[d.ceiling] / 1000);
-    if (i && &gts8_epss_prestart && gts8_epss_prestart[i])
-        printf("gts8-freq: d%u voted before its cores started: row %d (%u MHz)\n", i, int(gts8_epss_prestart[i] >> 24) - 1,
-               gts8_epss_prestart[i] & 0xffffff);
 }
 void epssVote(unsigned i, unsigned row, const char *why) {
     EpssDomain &d = gDom[i];
@@ -766,26 +764,60 @@ void thermThread(void *, wait_result_t)
     PE_parse_boot_argn("x2cap", &x2MHz, sizeof x2MHz);
     PE_parse_boot_argn("thermhot", &hot, sizeof hot);
     gHotX10 = (hot < 30 || hot > 70 ? 46 : hot) * 10;
+    // v131: the first read of domain 1's window (0x17d92000) with its cores never started came back as an undefined-instruction
+    // exception (the hypervisor's answer to the access) and panicked the boot. Domain 1 and 2 are therefore touched only once
+    // ArmCpu reports one of their cores running (armcpu_smp_step 7), TSENS0 only when big cores are configured (no cpus=, or
+    // cpus>4; tsens=0 never), and with log=1 each first access waits until the line announcing it has reached the log.
+    unsigned cpus = 8, tsensOn = 1, logOn = 0;
+    PE_parse_boot_argn("cpus", &cpus, sizeof cpus);
+    PE_parse_boot_argn("tsens", &tsensOn, sizeof tsensOn);
+    PE_parse_boot_argn("log", &logOn, sizeof logOn);
+    const bool bigWanted = cpus > 4, tsensWanted = bigWanted && tsensOn;
     epssLoad(0, capMHz ? capMHz : 100000);
-    epssLoad(1, bigMHz);
-    epssLoad(2, x2MHz);
-    gTsens = mapRange(kTsens0, 0x1000);
-    {
-        char a[16], b[16];
-        tenths(a, sizeof a, tsensMax(5, 13));
-        tenths(b, sizeof b, tsensMax(1, 4));
-        printf("gts8-therm: governor on: TSENS0 %s (big %s C, A510 %s C), hot at ap %u.%u C, ceilings %u/%u/%u MHz\n",
-               gTsens ? "mapped" : "NOT mapped", a, b, gHotX10 / 10, gHotX10 % 10, gDom[0].va ? gDom[0].khz[gDom[0].ceiling] / 1000 : 0,
-               gDom[1].va ? gDom[1].khz[gDom[1].ceiling] / 1000 : 0, gDom[2].va ? gDom[2].khz[gDom[2].ceiling] / 1000 : 0);
-    }
-    // The A510 ceiling (cpucap=0: left where the boot loader put it), the big domains at their ceilings (as XNU voted them).
+    printf("gts8-therm: governor on: hot at ap %u.%u C, A510 ceiling %u MHz; big cores %s (bigcap %u, x2cap %u MHz), TSENS0 %s\n",
+           gHotX10 / 10, gHotX10 % 10, gDom[0].va ? gDom[0].khz[gDom[0].ceiling] / 1000 : 0,
+           bigWanted ? "configured: their domains are read once a core runs" : "not configured (cpus<=4): domains 1-2 never touched",
+           bigMHz, x2MHz, tsensWanted ? "read once announced" : "not read");
+    // The A510 ceiling (cpucap=0: left where the boot loader put it).
     if (capMHz) epssVote(0, gDom[0].ceiling, "ceiling (cpucap)");
-    epssVote(1, gDom[1].ceiling, "ceiling (bigcap)");
-    epssVote(2, gDom[2].ceiling, "ceiling (x2cap)");
     unsigned tick = 0, coolTicks = 0;
+    uint64_t announcedAt[4] = {};   // log sequence of the announcing line: 0 TSENS, 1-2 domains; 0 = not announced
+    unsigned announcedTick[4] = {};
+    bool done[4] = {};
+    // First accesses (TSENS0, domain 1, domain 2): announced, then made once the announcement is on disk (two log rounds).
+    auto ready = [&](unsigned k, const char *what) -> bool {
+        if (done[k]) return false;
+        if (!announcedAt[k]) {
+            printf("gts8-therm: first access to %s next; if the log ends here, that access stopped the board\n", what);
+            announcedAt[k] = gts8_log_sequence + 1;
+            announcedTick[k] = tick;
+            return !logOn;
+        }
+        // A log that never writes (window refused) must not hold the big cores' ceiling back: 10 s at most.
+        return !logOn || gts8_log_sequence >= announcedAt[k] + 2 || tick - announcedTick[k] >= 20;
+    };
     for (;;) {
         IOSleep(500);
         ++tick;
+        if (tsensWanted && ready(0, "TSENS0 (0x0c263000)")) {
+            done[0] = true;
+            gTsens = mapRange(kTsens0, 0x1000);
+            char x[16], y[16];
+            tenths(x, sizeof x, tsensMax(5, 13));
+            tenths(y, sizeof y, tsensMax(1, 4));
+            printf("gts8-therm: TSENS0 %s: big %s C, A510 %s C\n", gTsens ? "mapped" : "NOT mapped", x, y);
+        }
+        for (unsigned i = 1; i < 3 && bigWanted; ++i) {
+            bool running = false;
+            for (unsigned l = 1; l < 8 && &armcpu_smp_step && &armcpu_smp_mpidr; ++l) {
+                const uint32_t core = (armcpu_smp_mpidr[l] >> 8) & 0xff;
+                if (armcpu_smp_step[l] == 7 && (i == 1 ? core >= 4 && core <= 6 : core == 7)) running = true;
+            }
+            if (!running || !ready(i, i == 1 ? "EPSS domain 1 (A710, 0x17d92000)" : "EPSS domain 2 (X2, 0x17d93000)")) continue;
+            done[i] = true;
+            epssLoad(i, i == 1 ? bigMHz : x2MHz);
+            epssVote(i, gDom[i].ceiling, i == 1 ? "ceiling (bigcap), core running" : "ceiling (x2cap), core running");
+        }
         const int ap = &gts8_ap_therm_x10 ? gts8_ap_therm_x10 : kNoTemp;
         gBigDieX10 = tsensMax(5, 13);
         gLitDieX10 = tsensMax(1, 4);
