@@ -50,6 +50,10 @@
 #include <kern/clock.h>
 #include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
+#include <libkern/c++/OSCollectionIterator.h>
+#include <libkern/c++/OSString.h>
+#include <libkern/c++/OSBoolean.h>
+#include <sys/proc.h>
 
 // [0] stage (1 mapped, 2 boot level written, 3 service published, 4 published as AppleARMBacklight; negative: the failed step),
 // [1] requests taken, [2] level on the panel, [3] packets sent, [4] packets whose DMA-done never came, [5] video-done waits that
@@ -101,6 +105,39 @@ int gDoneLatches = -1, gVideoLatches = -1;
 unsigned gDoneTries, gVideoTries;
 volatile uint32_t gLevel = kMaxLevel;      // the level on the panel (the XBL's until the first write)
 uint32_t gWrites;                          // under gLock
+// Every setProperties call on the service, by kind, for the log and the heartbeat line.
+volatile uint32_t gCalls, gCallsNits, gCallsLevel, gCallsPercent, gCallsIgnored, gCallsRejected;
+volatile uint64_t gLastCallAt;
+char gLastCaller[20];
+uint32_t secondsSinceBoot(uint64_t at) {uint64_t ns = 0; absolutetime_to_nanoseconds(at, &ns); return (uint32_t)(ns / NSEC_PER_SEC);}
+// "key=value ..." of a property dictionary, for the log: numbers in decimal (and 16.16 nits as such), the rest by type.
+void describe(OSDictionary *dictionary, char *out, size_t cap) {
+    size_t used = 0;
+    out[0] = 0;
+    OSCollectionIterator *keys = OSCollectionIterator::withCollection(dictionary);
+    if (!keys) return;
+    while (OSSymbol *key = OSDynamicCast(OSSymbol, keys->getNextObject())) {
+        if (used + 8 >= cap) break;
+        OSObject *value = dictionary->getObject(key);
+        int n;
+        if (OSNumber *number = OSDynamicCast(OSNumber, value))
+            n = snprintf(out + used, cap - used, "%s%s=%lld", used ? " " : "", key->getCStringNoCopy(), (long long)(int64_t)number->unsigned64BitValue());
+        else if (OSBoolean *flag = OSDynamicCast(OSBoolean, value))
+            n = snprintf(out + used, cap - used, "%s%s=%s", used ? " " : "", key->getCStringNoCopy(), flag->isTrue() ? "true" : "false");
+        else if (OSString *text = OSDynamicCast(OSString, value))
+            n = snprintf(out + used, cap - used, "%s%s=\"%.24s\"", used ? " " : "", key->getCStringNoCopy(), text->getCStringNoCopy());
+        else if (OSData *data = OSDynamicCast(OSData, value))
+            n = snprintf(out + used, cap - used, "%s%s=<%u bytes>", used ? " " : "", key->getCStringNoCopy(), data->getLength());
+        else if (OSDictionary *inner = OSDynamicCast(OSDictionary, value))
+            n = snprintf(out + used, cap - used, "%s%s={%u keys}", used ? " " : "", key->getCStringNoCopy(), inner->getCount());
+        else
+            n = snprintf(out + used, cap - used, "%s%s=(%s)", used ? " " : "", key->getCStringNoCopy(),
+                         value ? value->getMetaClass()->getClassName() : "null");
+        if (n < 0) break;
+        used += (size_t)n < cap - used ? (size_t)n : cap - used - 1;
+    }
+    keys->release();
+}
 
 constexpr uint32_t clampLevel(uint32_t level) {return level < kFloorLevel ? kFloorLevel : level > kMaxLevel ? kMaxLevel : level;}
 constexpr uint32_t levelForPercent(uint32_t percent) {
@@ -251,7 +288,7 @@ unsigned snapshot() {
 class Gts8Backlight : public IOService {
     OSDeclareDefaultStructors(Gts8Backlight)
     IOWorkLoop *loop = nullptr;
-    IOTimerEventSource *fade = nullptr, *request = nullptr;
+    IOTimerEventSource *fade = nullptr, *request = nullptr, *heartbeat = nullptr;
     uint32_t from = 0, to = 0;
     uint64_t start = 0, period = 0;
 
@@ -277,6 +314,18 @@ class Gts8Backlight : public IOService {
         self->start = now();
         nanoseconds_to_absolutetime((taken & 0xffff) * NSEC_PER_MSEC, &self->period);
         fadeStep(self, self->fade);
+    }
+    // Every 30 s: whether the service is still registered and what reached it, so a silent slider can be told apart from a lost service.
+    static void heartbeatFired(OSObject *owner, IOTimerEventSource *sender) {
+        Gts8Backlight *self = static_cast<Gts8Backlight *>(owner);   // see impersonate()
+        if (!self) return;
+        const uint64_t last = gLastCallAt;
+        IOLog("gts8-bright: alive: calls %u (nits %u, level %u, percent %u, ignored %u, rejected %u), last from %s at %u s, level %u, "
+              "service %s%s as %s, retain %d\n", gCalls, gCallsNits, gCallsLevel, gCallsPercent, gCallsIgnored, gCallsRejected,
+              last ? gLastCaller : "-", last ? secondsSinceBoot(last) : 0, gLevel, self->isInactive() ? "INACTIVE" : "active",
+              self->getProperty("backlight-control") ? ", backlight-control" : ", NO backlight-control", self->getMetaClass()->getClassName(),
+              self->getRetainCount());
+        sender->setTimeoutMS(30000);
     }
     void publish(uint32_t level) {
         OSDictionary *brightness = OSDictionary::withCapacity(3), *milliNits = OSDictionary::withCapacity(3), *parameters = OSDictionary::withCapacity(2);
@@ -347,7 +396,9 @@ public:
         loop = IOWorkLoop::workLoop();
         fade = IOTimerEventSource::timerEventSource(this, &Gts8Backlight::fadeStep);
         request = IOTimerEventSource::timerEventSource(this, &Gts8Backlight::requestFired);
-        if (!loop || !fade || !request || loop->addEventSource(fade) || loop->addEventSource(request)) return false;
+        heartbeat = IOTimerEventSource::timerEventSource(this, &Gts8Backlight::heartbeatFired);
+        if (!loop || !fade || !request || !heartbeat || loop->addEventSource(fade) || loop->addEventSource(request) ||
+            loop->addEventSource(heartbeat)) return false;
         // backlight-control without the AppleARMBacklight conformance stopped the libEDR server and froze the screen on sheng
         // (int-236): both or neither. backlight-control=0 (sheng's argument) leaves both out.
         uint32_t control = 1;
@@ -366,6 +417,7 @@ public:
         gRequestTimer = request;
         gService = this;
         registerService();
+        heartbeat->setTimeoutMS(30000);
         gts8_bright_stats[0] = impersonated ? 4 : 3;
         IOLog("gts8-bright: service published%s, %u..%u cd/m2 (levels %u..%u), level now %u\n",
               impersonated ? " as AppleARMBacklight (backlight-control)" : " WITHOUT AppleARMBacklight conformance (no slider)",
@@ -379,26 +431,51 @@ public:
         if (IOTimerEventSource *timer = gRequestTimer) timer->setTimeoutUS(1);
         if (Gts8Backlight *service = gService) service->publish(clampLevel(level));
     }
+    // Every call is logged (the first 200, then one in 25; every ignored or rejected one up to 200 of each), with the caller and
+    // the keys it sent, so a request in a form this file does not take shows up instead of vanishing.
     IOReturn setProperties(OSObject *properties) override {
+        const uint32_t call = __atomic_add_fetch(&gCalls, 1u, __ATOMIC_RELAXED);
+        char who[sizeof gLastCaller] = {};
+        proc_selfname(who, (int)sizeof who);
+        memcpy(gLastCaller, who, sizeof gLastCaller);
+        gLastCallAt = now();
         OSDictionary *dictionary = OSDynamicCast(OSDictionary, properties);
-        if (!dictionary) return kIOReturnBadArgument;
-        static uint32_t logged;
+        if (!dictionary) {
+            const uint32_t n = __atomic_add_fetch(&gCallsRejected, 1u, __ATOMIC_RELAXED);
+            if (n <= 200) IOLog("gts8-bright: call %u from %s REJECTED: not a dictionary (%s)\n", call, who,
+                                properties ? properties->getMetaClass()->getClassName() : "null");
+            return kIOReturnBadArgument;
+        }
+        char keys[160];
+        describe(dictionary, keys, sizeof keys);
+        const char *taken = "ignored (no brightness-nits, brightness or gts8-bright number)";
+        uint32_t level = 0;
         if (OSNumber *nits = OSDynamicCast(OSNumber, dictionary->getObject("brightness-nits"))) {
             // Signed 16.16 nits; zero or less (the display going dark) stays at the floor.
             const int32_t fixed = (int32_t)nits->unsigned32BitValue();
-            const uint32_t level = fixed <= 0 ? kFloorLevel : levelForMilliNits(((uint64_t)fixed * 1000) >> 16);
-            if (++logged <= 20) IOLog("gts8-bright: CoreBrightness brightness-nits %d.%03u -> level %u\n", fixed >> 16,
-                                      (uint32_t)(((uint64_t)(fixed & 0xffff) * 1000) >> 16), level);
+            level = fixed <= 0 ? kFloorLevel : levelForMilliNits(((uint64_t)fixed * 1000) >> 16);
+            __atomic_add_fetch(&gCallsNits, 1u, __ATOMIC_RELAXED);
+            taken = "brightness-nits";
             post(level, 0);
         } else if (OSNumber *brightness = OSDynamicCast(OSNumber, dictionary->getObject("brightness"))) {
             OSNumber *fadePeriod = OSDynamicCast(OSNumber, dictionary->getObject("FadePeriod"));
             const int32_t requested = (int32_t)brightness->unsigned32BitValue();
-            const uint32_t level = requested <= 0 ? kFloorLevel : (uint32_t)requested;
+            level = clampLevel(requested <= 0 ? kFloorLevel : (uint32_t)requested);
             const uint32_t milliseconds = fadePeriod ? (uint32_t)(((uint64_t)fadePeriod->unsigned32BitValue() * 1000) >> 16) : 0;
-            if (++logged <= 20) IOLog("gts8-bright: brightness %d fade %u ms -> level %u\n", requested, milliseconds, clampLevel(level));
+            __atomic_add_fetch(&gCallsLevel, 1u, __ATOMIC_RELAXED);
+            taken = "brightness";
             post(level, milliseconds);
         } else if (OSNumber *percent = OSDynamicCast(OSNumber, dictionary->getObject("gts8-bright"))) {
-            post(levelForPercent(percent->unsigned32BitValue()), 0);
+            level = levelForPercent(percent->unsigned32BitValue());
+            __atomic_add_fetch(&gCallsPercent, 1u, __ATOMIC_RELAXED);
+            taken = "gts8-bright";
+            post(level, 0);
+        }
+        if (!level) {
+            const uint32_t n = __atomic_add_fetch(&gCallsIgnored, 1u, __ATOMIC_RELAXED);
+            if (n <= 200) IOLog("gts8-bright: call %u from %s %s: {%s}\n", call, who, taken, keys);
+        } else if (call <= 200 || call % 25 == 0) {
+            IOLog("gts8-bright: call %u from %s: {%s} -> %s, level %u\n", call, who, keys, taken, level);
         }
         return kIOReturnSuccess;
     }
