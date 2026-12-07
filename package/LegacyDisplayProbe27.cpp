@@ -669,6 +669,10 @@ namespace {
 //   ap >= hot+4 or die >= 85 C          critical: big domains at their lowest row at once, the A510 at 729 MHz or below
 //   ap >= hot+9 or die >= 95 C          emergency: every domain at its lowest row
 //   ap < hot-2 and die < 70 C           cool: every 5 s one row higher, back up to the ceiling
+// The A510 alone also moves between 729 MHz and its ceiling below critical (a510Step; thermback=0 turns this off): it used to come back only
+// below hot-2, which the board never reached after a drop (v149 to v153a), so it stayed at 729 MHz for the rest of the boot.
+//   ap < hot+2 for 30 s and die < 70 C  one row higher, at most one every 30 s
+//   ap >= hot+3                         every 10 s one row lower, not below 729 MHz
 // An unreadable ap_therm and die counts as hot. Every change of a vote and of the state is logged, and a summary every 30 s.
 constexpr uint64_t kEpssBase = 0x17d91000, kTsens0 = 0x0c263000;
 constexpr uint32_t kEpssXoKHz = 19200;
@@ -757,6 +761,15 @@ unsigned rowStep(const EpssDomain &d, int from, int dir, unsigned limit) {
     }
     return unsigned(r);
 }
+// The A510 below critical, called every 500 ms: +1 one row higher, -1 one row lower, 0 stay. hot and the temperatures in 0.1 C.
+int a510Step(int ap, int die, int hot, int state, unsigned &coolFor, unsigned &warmFor) {
+    const bool valid = ap > 0 && ap < 900;
+    coolFor = state < 2 && valid && ap < hot + 20 && die < 700 ? coolFor + 1 : 0;   // an unread die (kNoTemp) does not count against it
+    warmFor = state < 2 && valid && ap >= hot + 30 ? warmFor + 1 : 0;
+    if (coolFor >= 60) {coolFor = 0; return 1;}
+    if (warmFor >= 20) {warmFor = 0; return -1;}
+    return 0;
+}
 int tsensMax(unsigned first, unsigned last) {
     int best = kNoTemp;
     for (unsigned s = first; s <= last && gTsens; ++s) {
@@ -823,7 +836,8 @@ void thermThread(void *, wait_result_t)
            bigMHz, x2MHz, tsensWanted ? "read once announced (tsens=1)" : "not read (tsens=1 to try)");
     // The A510 ceiling (cpucap=0: left where the boot loader put it).
     if (capMHz) epssVote(0, gDom[0].ceiling, "ceiling (cpucap)");
-    unsigned tick = 0, coolTicks = 0;
+    unsigned tick = 0, coolTicks = 0, backTicks = 0, warmTicks = 0, thermBack = 1;
+    PE_parse_boot_argn("thermback", &thermBack, sizeof thermBack);
     unsigned bigOnC = 42, bigOffC = 45, parkAll = 0, x2on = 0;
     PE_parse_boot_argn("bigon", &bigOnC, sizeof bigOnC);
     PE_parse_boot_argn("bigoff", &bigOffC, sizeof bigOffC);
@@ -917,6 +931,15 @@ void thermThread(void *, wait_result_t)
         } else if (state == 1) {
             for (unsigned i = 1; i < 3; ++i)
                 if (gDom[i].va) epssVote(i, rowStep(gDom[i], gDom[i].voted, -1, gDom[i].ceiling), "hot");
+        }
+        if (thermBack && capMHz && gDom[0].va && gDom[0].voted >= 0) {
+            EpssDomain &d0 = gDom[0];
+            const int step = a510Step(ap, die, h, state, backTicks, warmTicks);
+            if (step > 0 && d0.khz[d0.voted] < d0.khz[d0.ceiling]) epssVote(0, rowStep(d0, d0.voted, +1, d0.ceiling), "below hot+2 for 30 s");
+            if (step < 0) {
+                const unsigned r = rowStep(d0, d0.voted, -1, d0.ceiling);
+                if (d0.khz[d0.voted] > 729600 && d0.khz[r] >= 729000) epssVote(0, r, "hot+3 or more for 10 s");
+            }
         }
         coolTicks = cool ? coolTicks + 1 : 0;
         if (cool && coolTicks % 10 == 0) {
