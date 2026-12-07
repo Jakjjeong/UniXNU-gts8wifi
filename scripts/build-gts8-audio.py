@@ -6,6 +6,11 @@ kernel link force-loads (configs/gts8wifi_macos_defconfig).
   package/QcomSmem.c/.h       SMEM partitions and items, from UniXNU-sheng
   package/QcomSmp2p.c/.h      the SMP2P item layout, from UniXNU-sheng
   package/SmmuBypass.h        the apps SMMU pass-through for the QUP wrapper's stream
+  package/Gts8Adsp.cpp/.h     the audio DSP boot and GLINK (gts8-aud bit 16), from UniXNU-sheng's AdspProbe.cpp
+  package/Gts8AdspFirmware.c  adsp.mdt/.bNN read in place from the NON-HLOS partition (FatVolume.c), or a joined file through VFS
+  package/FatVolume.c, QcomMdt.c, QcomQmp.c, QcomGlink.c (+ .h), QcomScm.h: from UniXNU-sheng
+
+QcomRpmh.c is linked once, from the USB host's objects (scripts/build-gop-legacy-display-27.py); only its header is used here.
 
 The flags are the kernel's own compile records (IOPlatformExpert.cpo for C++, bsd_init.o for C), as the Wi-Fi builder replays them.
 No firmware is read or packed here.
@@ -52,7 +57,9 @@ def replay(rec, src, dst, extra, warnings):
 
 # The device package is linked into the tree as kits/<kit> (board.toml [board] kit).
 found = {name: sorted(ROOT.glob(f'kits/*/{name}')) for name in
-         ('Gts8Audio.cpp', 'QcomSmem.c', 'QcomSmem.h', 'QcomSmp2p.c', 'QcomSmp2p.h', 'SmmuBypass.h')}
+         ('Gts8Audio.cpp', 'QcomSmem.c', 'QcomSmem.h', 'QcomSmp2p.c', 'QcomSmp2p.h', 'SmmuBypass.h', 'Gts8Adsp.cpp', 'Gts8Adsp.h',
+          'Gts8AdspFirmware.c', 'FatVolume.c', 'FatVolume.h', 'QcomMdt.c', 'QcomMdt.h', 'QcomQmp.c', 'QcomQmp.h', 'QcomGlink.c',
+          'QcomGlink.h', 'QcomScm.h', 'QcomRpmh.h')}
 for name, paths in found.items():
     require(len(paths) == 1, f'Expected one device package with {name}, found {paths}')
 board = found['Gts8Audio.cpp'][0].parent
@@ -62,12 +69,15 @@ strict = ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-unnecess
           '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion', '-Wno-missing-designated-field-initializers',
           '-Wno-missing-field-initializers', '-Wno-deprecated-anon-enum-enum-conversion']
 objects = []
-for src in (found['QcomSmem.c'][0], found['QcomSmp2p.c'][0]):
+for src in (found[n][0] for n in ('QcomSmem.c', 'QcomSmp2p.c', 'Gts8AdspFirmware.c', 'FatVolume.c', 'QcomMdt.c', 'QcomQmp.c', 'QcomGlink.c')):
     obj = OUT / (src.stem + '.o')
     replay(cc, src, obj, includes, ['-Wall', '-Werror', '-Wno-unused-parameter'])
     objects.append(obj)
 obj = OUT / 'Gts8Audio.o'
 replay(cxx, found['Gts8Audio.cpp'][0], obj, includes + ['-mgeneral-regs-only'], strict)
+objects.append(obj)
+obj = OUT / 'Gts8Adsp.o'
+replay(cxx, found['Gts8Adsp.cpp'][0], obj, includes + ['-mgeneral-regs-only'], strict)
 objects.append(obj)
 
 archive = OUT / 'libGts8Audio.a'

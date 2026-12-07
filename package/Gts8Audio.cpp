@@ -22,6 +22,9 @@
 //   4  LPASS (opt-in, first access): one read of the LPASS LPI pin controller at 0x3440000. With the DSP off the LPASS core is expected
 //      to be power-collapsed, and such a read may stall the core (as the A710 EPSS domain did): only with a TWRP timer armed.
 //   8  keep the amplifier reset released after the reads (default: restored to what the boot left).
+//  16  boot the audio DSP and bring GLINK up (Gts8Adsp.cpp; opt-in): the firmware read in place from the NON-HLOS partition, SMP2P,
+//      IPCC, AOSS load_state, lcx/lmx proxy votes, PAS init_image/mem_setup/auth_and_reset, then the GLINK handshake. Each first
+//      access is announced as below.
 #include <stdint.h>
 #include <stddef.h>
 #include <IOKit/IOLib.h>
@@ -71,11 +74,15 @@ inline void wr(vm_offset_t base, uint32_t off, uint32_t value) {
 unsigned gBits = 3;
 
 // Announces a first access and returns once the announcement has been written out (three log rounds, at most 20 s).
-void announce(const char *what) {
-    LOG("first access to %s next; if the log ends here, that access stopped the board (gts8-aud=0 skips it)", what);
+}  // namespace
+extern "C" void gts8_audio_announce(const char *what) {
+    LOG("first access to %s next; if the log ends here, that access stopped the board (clear its gts8-aud bit to skip it)", what);
     const uint64_t want = gts8_log_sequence + 3;
     for (unsigned i = 0; i < 100 && gts8_log_sequence < want; ++i) IOSleep(200);
 }
+extern "C" void gts8_adsp_start(void);   // Gts8Adsp.cpp
+namespace {
+void announce(const char *what) {gts8_audio_announce(what);}
 
 // ---- ADSP state from SMEM (read only) ----
 void adspSurvey() {
@@ -319,10 +326,11 @@ void audioThread(void *, wait_result_t) {
     // After the root mount (at most 120 s) and 30 s more, when the boot's own first accesses are over and the log thread runs.
     for (unsigned i = 0; i < 1200 && !rootvnode; ++i) IOSleep(100);
     IOSleep(30000);
-    LOG("start (gts8-aud=%u: 1 amplifier IDs, 2 ADSP state, 4 LPASS read, 8 keep reset released)", gBits);
+    LOG("start (gts8-aud=%u: 1 amplifier IDs, 2 ADSP state, 4 LPASS read, 8 keep reset released, 16 ADSP boot + GLINK)", gBits);
     if (gBits & 2) adspSurvey();
     if (gBits & 1) ampsProbe();
     if (gBits & 4) lpassProbe();
+    if (gBits & 16) gts8_adsp_start();   // its own thread; its lines are gts8-audio: adsp:
     LOG("done; amplifiers %x, ADSP %x", gts8_audio_stats[1], gts8_audio_stats[6]);
     thread_terminate(current_thread());
 }
