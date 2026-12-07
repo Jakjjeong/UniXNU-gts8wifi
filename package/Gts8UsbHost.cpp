@@ -617,6 +617,9 @@ void boost(bool on) {
 // cc_SOURCE. AttachSrcErr comes only from a sink (Rd); a source (Rp, a charger) gives cc_SINK. Never while VBUS is already above
 // 4.5 V (VBADC >= 2) or CHGIN is valid, never with CCStat = SINK.
 uint8_t gPendingInts[4];
+// An AttachSrcErr (CC_INT bit 5) that vbusPoll's read cleared before sourceWatch saw it (v138r: the start-up vbusPoll read CC_INT
+// 0x28 with the hub attached at power-on, and the boost never came).
+bool gSrcErrMissed;
 bool gSourceSeen;
 void sourceWatch() {
     uint8_t reg = 0x02, b[9] = {};
@@ -624,7 +627,30 @@ void sourceWatch() {
     for (unsigned i = 0; i < 4; ++i) gPendingInts[i] |= b[i];
     const uint8_t st1 = b[4], cc = b[8];
     const unsigned vbadc = st1 >> 4, ccstat = cc & 7;
-    const bool srcErr = b[1] & 0x20;
+    bool srcErr = b[1] & 0x20;
+    if (gSrcErrMissed) {
+        gSrcErrMissed = false;
+        if (!srcErr) LOG("cc: AttachSrcErr seen by the port log's interrupt read (CC_STATUS0 %02x): handled here", cc);
+        srcErr = true;
+    }
+    // A partner on the cable from power-on: CC_STATUS0 CCPinStat (bits 7:6) names a CC pin while CCStat (bits 2:0) stays 0, "no
+    // connection" (v138r: 0x40 for 6 minutes, the firmware never moved on). Held for 5 s with the boost off it counts as one
+    // AttachSrcErr, so the same checks below decide (no boost while VBUS or CHGIN is there). Once per such state.
+    {
+        static uint64_t pinSince;
+        static bool tried;
+        const bool pinOnly = (cc & 0xc0) && !(cc & 7);
+        uint64_t nowNs = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+        const uint64_t nowMs = nowNs / 1000000;
+        if (!pinOnly || gVbusOn) {pinSince = 0; tried = false;}
+        else if (!pinSince) pinSince = nowMs;
+        else if (!tried && nowMs - pinSince >= 5000) {
+            tried = true;
+            LOG("cc: CC pin %u attached (CC_STATUS0 %02x) with no CC state for 5 s: taken as an AttachSrcErr", cc >> 6, cc);
+            srcErr = true;
+        }
+    }
     if (srcErr) {
         gts8_usb_stats[41] = gts8_usb_stats[41] + 1;
         LOG("cc: AttachSrcErr (%u): CC_STATUS0 %02x USBC_STATUS1 %02x BC %02x CC_INT %02x, boost %s", gts8_usb_stats[41], cc, st1, b[6],
@@ -656,6 +682,7 @@ void vbusPoll() {
         // registers (cleared by the read; nothing else reads them), CHGIN.
         uint8_t reg = 0x02, ints[4] = {}, st[12] = {};
         const bool gotInts = i2cXfer(kUsbc, &reg, 1, ints, 4);
+        if (gotInts && (ints[1] & 0x20)) gSrcErrMissed = true;
         for (unsigned i = 0; i < 4; ++i) {ints[i] |= gPendingInts[i]; gPendingInts[i] = 0;}
         reg = 0x06;
         const bool gotSt = i2cXfer(kUsbc, &reg, 1, st, 8);   // 0x06..0x0d
