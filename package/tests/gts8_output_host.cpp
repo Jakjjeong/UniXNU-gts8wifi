@@ -206,10 +206,10 @@ static void play(uint64_t duration) {
     }
     gts8_spk_stop();
 }
-// Samples in which the left side (slots 1 and 3 with gts8-rotate=1) is not the sine it should be, once it has begun.
+// Samples in which the left side (slots 0 and 1 with gts8-rotate=1) is not the sine it should be, once it has begun.
 static unsigned broken(size_t from, size_t to, size_t *length) {
     unsigned bad = 0; size_t begin = 0, last = 0;
-    for (size_t i = from; i + 4 <= to; i += 4) {CHECK(!played[i] && !played[i + 2] && played[i + 1] == played[i + 3]); if (abs(played[i + 1]) > 100) {if (!begin) begin = i; last = i;}}
+    for (size_t i = from; i + 4 <= to; i += 4) {CHECK(!played[i + 2] && !played[i + 3] && played[i] == played[i + 1]); if (abs(played[i + 1]) > 100) {if (!begin) begin = i; last = i;}}
     for (size_t i = begin + 4 * 4800; i + 4 * 48 < last; i += 4) if (abs(played[i + 1] - played[i + 1 + 4 * 48]) > 60) ++bad;   // one period later it is the same
     *length = begin ? (last - begin) / 4 : 0;
     return bad;

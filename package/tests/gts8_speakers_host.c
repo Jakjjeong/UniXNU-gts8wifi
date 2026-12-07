@@ -57,7 +57,7 @@ int main(void)
     for (int i = 0; i < 20; ++i) CHECK(abs(out[4 * i]) < SPK_PEAK / 10);
 
     /* Sides: every rotation has two speakers a side, and 1 and 3 are opposites. */
-    CHECK(spk_left_slots(1) == 0xa && spk_left_slots(3) == 0x5 && spk_left_slots(0) == 0x3);
+    CHECK(spk_left_slots(1) == 0x3 && spk_left_slots(3) == 0xc && spk_left_slots(0) == 0x5);
     printf("PASS gts8 speakers: %u checks\n", checks);
     return 0;
 }

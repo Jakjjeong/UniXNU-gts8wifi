@@ -15,7 +15,7 @@ extern "C" {
 #define SPK_PEAK 3276
 /* Low cut: Butterworth, fourth order, 200 Hz at -3 dB (about -24 dB at 100 Hz, -48 dB at 50 Hz). */
 #define SPK_LOW_CUT_HZ 200u
-/* Which side of the turned display the tablet's top edge is on, if it ever turns out the other way round: 1 swaps left and right. */
+/* 1 swaps left and right, if the two sides ever turn out the other way round (spk_left_slots). */
 #define SPK_SWAP_SIDES 0u
 
 #define SPK_RATE 48000u

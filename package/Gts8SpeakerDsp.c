@@ -32,9 +32,11 @@ uint32_t spk_volume(int value) {return kVolume[value < 0 ? 0 : value > SPK_VOLUM
 
 unsigned spk_left_slots(unsigned rotate)
 {
-    /* Slots: 1 and 3 sit at the top edge of the tablet held upright, 1 and 0 on its left. Turned by gts8-rotate=1 the display's left edge is the
-     * panel's first row (frame x = panel y, Gts8TouchProbe.cpp), its top edge; with 3 it is the bottom edge. */
-    const unsigned left = rotate == 1 ? 1u << 1 | 1u << 3 : rotate == 3 ? 1u << 0 | 1u << 2 : 1u << 1 | 1u << 0;
+    /* The names are those of the tablet held wide (v153a: with front-left and front-right as one channel it came from both sides). Slots 1
+     * (front-left) and 0 (rear-left) share one short edge, 3 and 2 the other. With gts8-rotate=1 the first pair is taken to be on the
+     * display's left (v152a: the user heard front-left, front-right, rear-left, rear-right in that order); 3 is the other way up. Upright
+     * (0) is derived from that: the rear pair is on the left. */
+    const unsigned left = rotate == 1 ? 1u << 1 | 1u << 0 : rotate == 3 ? 1u << 3 | 1u << 2 : 1u << 0 | 1u << 2;
     return SPK_SWAP_SIDES ? ~left & 0xfu : left;
 }
 
