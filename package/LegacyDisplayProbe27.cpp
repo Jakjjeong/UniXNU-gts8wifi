@@ -1017,9 +1017,11 @@ namespace {
 // gts8-ipi=1 (off by default; it may reset the board, as armcpu-self-ipi did): one self-SGI probe 30 s after boot with
 // interrupts masked (ArmCpu armcpu_sgi_selfprobe: SGI 0 through ICC_SGI1R_EL1, then ICC_HPPIR1 polled; g1=1 means it arrived
 // and was taken there, g1=0 that it never became pending). The line before it is written to the log first.
+void gts8SpiProbe();   // below
 void gts8IpiReport()
 {
     if (gts8_idle_report) gts8_idle_report();
+    gts8SpiProbe();
     static bool shown;
     if (!shown && &armcpu_gic_boot && armcpu_gic_boot[3] != 0) {
         shown = true;
@@ -1046,6 +1048,84 @@ void gts8IpiReport()
         printf("gts8-ipi: self-SGI probe mpidr=%llx g1=%llx g0=%llx pmr=%llx igrpen1=%llx sre=%llx ctlr=%llx rpr=%llx write=%llu ticks\n",
                o[0], o[1], o[2], o[3], o[4], o[5], o[6], o[7], o[8]);
     }
+}
+// gts8-ipi=2 (off by default): can a software-pended SPI interrupt another core here? USB audio's timer pends the USB controller's own SPI 133
+// in the distributor and it arrives (v128 on), on the boot core. v119 reset with armcpu-spi-ipi=1 (INTIDs 1008-1015, which no device of this
+// board's devicetree has) and armcpu-self-ipi=1 together. This takes one SPI of the devicetree that nothing uses (354, i2c@a84000, disabled), pends
+// it for the boot core, then routed to core 1, then to the others, one step in every 10 s, each step written to the log before it is
+// done. The handler only notes the core and the time; XNU's own cross-core signals are not touched.
+extern "C" IOReturn armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
+extern "C" IOReturn armcpu_spi_mask(uint32_t, bool) __attribute__((weak_import));
+constexpr uint32_t kProbeIntid = 32 + 354;
+volatile uint64_t gProbeAt, gProbeCore, gProbeCount;
+void gts8ProbeIrq(void *) {
+    uint64_t core;
+    __asm__ volatile("mrs %0, mpidr_el1" : "=r"(core));
+    gProbeAt = mach_absolute_time();
+    gProbeCore = core >> 8 & 0xff;
+    __atomic_fetch_add(&gProbeCount, 1, __ATOMIC_RELEASE);
+}
+// One load or store with the address in a register: all the hypervisor decodes.
+uint32_t gicRd(uintptr_t at) {uint32_t v; __asm__ volatile("ldr %w0, [%1]" : "=r"(v) : "r"(at) : "memory"); return v;}
+void gicWr(uintptr_t at, uint32_t v) {__asm__ volatile("str %w0, [%1]\n\tdsb sy" :: "r"(v), "r"(at) : "memory");}
+void gts8SpiProbe() {
+    static int step = -1;
+    static uintptr_t gicd;
+    static uint64_t boot;
+    if (step == -1) {
+        unsigned want = 0;
+        step = PE_parse_boot_argn("gts8-ipi", &want, sizeof want) && want == 2 && &armcpu_spi_attach && &armcpu_spi_mask ? 0 : 100;
+    }
+    if (step >= 100 || (step == 0 && gts8_log_sequence < 45)) return;   // about 90 s after the log started
+    const uint32_t word = kProbeIntid / 32 * 4, bit = 1u << kProbeIntid % 32;
+    if (step == 0) {
+        printf("gts8-ipi: spi: next: INTID %u attached (boot core); if the log ends at a \"next\" line, that step stopped the board\n", kProbeIntid);
+    } else if (step == 1) {
+        uint32_t readback = 0;
+        gicd = mapRange(0x17100000, 0x10000);
+        const IOReturn e = gicd ? armcpu_spi_attach(kProbeIntid, false, gts8ProbeIrq, nullptr, &readback, &boot) : kIOReturnNoMemory;
+        printf("gts8-ipi: spi: attached: %x, readback %x router %llx, pending %u, count %llu\n", e, readback, (unsigned long long)boot,
+               gicd && gicRd(gicd + 0x200 + word) & bit ? 1 : 0, (unsigned long long)gProbeCount);
+        if (e) {step = 100; return;}
+        printf("gts8-ipi: spi: next: pend it for the boot core\n");
+    } else {
+        const unsigned core = unsigned(step - 2);              // 0 the route as attached, then 1 .. 6
+        uint64_t route = boot, back = 0;
+        if (core) {
+            route = (boot & ~0xff00ull) | uint64_t(core) << 8;
+            armcpu_spi_mask(kProbeIntid, true);
+            __asm__ volatile("str %0, [%1]\n\tdsb sy" :: "r"(route), "r"(gicd + 0x6000 + 8 * kProbeIntid) : "memory");
+            armcpu_spi_mask(kProbeIntid, false);
+        }
+        __asm__ volatile("ldr %0, [%1]" : "=r"(back) : "r"(gicd + 0x6000 + 8 * kProbeIntid) : "memory");
+        unsigned arrived = 0, right = 0;
+        uint64_t worst = 0, sum = 0, last = 0;
+        for (unsigned i = 0; i < 20; ++i) {
+            const uint64_t before = gProbeCount, at = mach_absolute_time();
+            gicWr(gicd + 0x200 + word, bit);
+            for (unsigned w = 0; w < 200 && __atomic_load_n(&gProbeCount, __ATOMIC_ACQUIRE) == before; ++w) IODelay(100);
+            if (__atomic_load_n(&gProbeCount, __ATOMIC_ACQUIRE) == before) {gicWr(gicd + 0x280 + word, bit); break;}
+            uint64_t ns = 0;
+            absolutetime_to_nanoseconds(gProbeAt > at ? gProbeAt - at : 0, &ns);
+            ++arrived;
+            last = gProbeCore;
+            right += last == (route >> 8 & 0xff);
+            sum += ns;
+            if (ns > worst) worst = ns;
+            IOSleep(5);
+        }
+        printf("gts8-ipi: spi: core %u (route %llx, reads %llx): %u of 20 arrived, %u on that core (last on %llu), mean %llu us, worst %llu us\n", core,
+               (unsigned long long)route, (unsigned long long)back, arrived, right, (unsigned long long)last,
+               (unsigned long long)(arrived ? sum / arrived / 1000 : 0), (unsigned long long)worst / 1000);
+        if (arrived < 20 || core == 6) {
+            armcpu_spi_mask(kProbeIntid, true);
+            printf("gts8-ipi: spi: %s, line masked\n", arrived < 20 ? "STOPPED" : "DONE");
+            step = 100;
+            return;
+        }
+        printf("gts8-ipi: spi: next: route it to core %u and pend it\n", core + 1);
+    }
+    ++step;
 }
 // After each gts8-cpu report: the user stacks of the user threads that used a tenth of a core or more in it, three shots 150 ms apart
 // (what a busy daemon calls; a shot is the thread's last kernel entry). At most 4 rounds for each process name and 12 names, so a
