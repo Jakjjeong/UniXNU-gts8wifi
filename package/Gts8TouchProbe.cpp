@@ -27,6 +27,7 @@ extern "C" volatile int gts8_hid_obs_last[8];
 extern "C" volatile uint32_t native_hid_stage, native_hid_touch_status, native_touch_edge_stats[4], native_touch_hid_multi[3];
 
 // The finger state the HID publisher (ShengHidInput) reads, and the hooks LegacyDisplayProbe reports.
+extern "C" void thread_set_thread_name(thread_t, const char *);
 extern "C" {
 volatile unsigned native_touch_app_id, native_touch_crc_expected, native_touch_crc_received, native_touch_data0,
     native_touch_data1, native_touch_data2, native_touch_hdr0, native_touch_hdr1, native_touch_hdr2, native_touch_hdr3,
@@ -165,6 +166,7 @@ unsigned gDiag;
 // x = panel y, frame y = 1599 - panel x (2560 x 1600); 3: frame x = 2559 - panel y, frame y = panel x; 0: the panel's own portrait frame.
 unsigned gRotate;
 void touchThread(void *, wait_result_t) {
+  thread_set_thread_name(current_thread(), "gts8-touch");
   static const uint8_t reg0[1] = {0x00};
   uint8_t ev[66];
   unsigned lastCount = 0, errors = 0, okReads = 0, fingerFrames = 0, changed = 0;

@@ -1058,6 +1058,7 @@ void gts8HotSample()
 struct Gts8MsgBuf { int magic, size, bufx, bufr; char *bufc; };
 void gts8LogThread(void *, wait_result_t)
 {
+    thread_set_thread_name(current_thread(), "gts8-log");
     uint64_t first = 0, blocks = 0;
     const char *why = "absent";
     bool open = false;

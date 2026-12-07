@@ -215,9 +215,17 @@ void waitUntil(void *, uint64_t deadline) {
   const uint64_t t = nowNs(nullptr);
   if (deadline <= t) return;
   // While the controller starts, commands and the firmware download are paced as at M0: spin for short waits.
-  // btpoll=<ms> (default 1): the poll while bluetoothd has the device open and no interrupt is attached.
-  static uint64_t activeNs = 0;
-  if (!activeNs) {unsigned v = 1; PE_parse_boot_argn("btpoll", &v, sizeof v); activeNs = uint64_t(v < 1 ? 1 : v > 20 ? 20 : v) * 1000000ull;}
+  // The poll while bluetoothd has the device open and no interrupt is attached: 1 ms while bytes move and for 250 ms after, else 8 ms
+  // (v144: 2 to 4 events a second against 1000 polls). A host write wakes the worker at once; received bytes wait in the armed
+  // 2 KiB DMA buffer, and past it the serial engine's RTS holds the controller. btpoll=<ms> (1..20) is that interval always.
+  static uint64_t fixedNs = UINT64_MAX, lastMoved, movedAt;
+  if (fixedNs == UINT64_MAX) {
+    unsigned v = 0;
+    fixedNs = PE_parse_boot_argn("btpoll", &v, sizeof v) && v ? uint64_t(v > 20 ? 20 : v) * 1000000ull : 0;
+  }
+  const uint64_t moved = geni.stats.rx_bytes + geni.stats.tx_bytes;
+  if (moved != lastMoved || geni.tx_busy) {lastMoved = moved; movedAt = t;}
+  const uint64_t activeNs = fixedNs ? fixedNs : t - movedAt < 250000000ull ? 1000000ull : 8000000ull;
   const uint64_t poll = gBooting ? 1000000ull : gServiceActive && !gIrqAttached ? activeNs : gIrqAttached ? 20000000ull : gPollNs;
   if (deadline - t < 1000000ull) {
     IODelay(unsigned(deadline - t > 100000 ? 100 : (deadline - t) / 1000 + 1));

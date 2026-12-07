@@ -3050,11 +3050,12 @@ void portThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "gts8-usb-port");
     unsigned u0 = 1;
     PE_parse_boot_argn("gts8-usb-u0", &u0, sizeof u0);
-    LOG("port: watch every 1 ms, U3 resume %s (gts8-usb-u0), xHCI log bits %u (gts8-usb-v: 1 events of interrupters 1-2, 2 interrupter 0 "
+    LOG("port: watch every 1 ms (20 ms while nothing is connected; usbwatch=<ms> fixes it), U3 resume %s (gts8-usb-u0), xHCI log bits %u (gts8-usb-v: 1 events of interrupters 1-2, 2 interrupter 0 "
         "in full, 4 successful transfers)", u0 ? "on" : "off", gVerbose);
     uint32_t last[2] = {0xffffffffu, 0xffffffffu};
     uint64_t lastResume[2] = {};
     unsigned lines = 0;
+    uint64_t busyAt = msNow();   // the last round with something connected, a device, or a port change
     for (;;) {
         const uint32_t cap = rd(xhciRegs, 0);
         const vm_offset_t op = xhciRegs + (cap & 0xffu);
@@ -3067,6 +3068,7 @@ void portThread(void *, wait_result_t) {
                     msNow(), v, v & 1u, (v >> 1) & 1u, (v >> 4) & 1u, (v >> 5) & 15u, (v >> 9) & 1u, (v >> 10) & 15u, (v >> 17) & 1u, (v >> 18) & 1u,
                     (v >> 21) & 1u, (v >> 22) & 1u, rd(reg, 4), rd(reg, 8));
             }
+            if (v != last[p] || (v & 1u) || gts8_usb_stats[13]) busyAt = msNow();
             last[p] = v;
             // Only while nothing on the bus has been enumerated yet (no IOUSBHostDevice): v97 forced a hub that Apple had put into
             // selective suspend (no devices behind it) back to U0; Apple, believing it suspended, no longer polled its status-change
@@ -3158,10 +3160,12 @@ void portThread(void *, wait_result_t) {
             const uint64_t now = msNow();
             if (now - lastSummary >= 10000) {lastSummary = now; epSummary(now);}
         }
-        // usbwatch=<ms> (default 1): the port watch and interrupter 1-3 service interval; while an isochronous stream runs,
-        // isoFast() gives the interval in us instead.
-        static unsigned watchMs = 0;
-        if (!watchMs) {unsigned v = 1; PE_parse_boot_argn("usbwatch", &v, sizeof v); watchMs = v < 1 ? 1 : v > 100 ? 100 : v;}
+        // The port watch and interrupter 1-3 service interval: 1 ms, or 20 ms once both ports have been empty and unchanged for 5 s
+        // (v144: 1000 rounds a second for 40 minutes with nothing connected). usbwatch=<ms> is that interval always. While an
+        // isochronous stream runs, isoFast() gives the interval in us instead.
+        static unsigned fixedMs = ~0u;
+        if (fixedMs == ~0u) {unsigned v = 0; fixedMs = PE_parse_boot_argn("usbwatch", &v, sizeof v) && v ? (v > 100 ? 100 : v) : 0;}
+        const unsigned watchMs = fixedMs ? fixedMs : msNow() - busyAt < 5000 ? 1 : 20;
         const unsigned fastUs = isoFast(watchMs);
         if (fastUs) {
             static char wake;
