@@ -22,7 +22,8 @@ extern "C" void native_hid_input_observed(unsigned,int);
 extern "C" void native_hid_live_checkpoint(IORegistryEntry *);
 extern "C" bool native_hid_input_requested(void);
 extern "C" void native_touch_set_sink(void (*)(void *), void *) __attribute__((weak_import));
-// Optional hardware buttons fed by the board button driver: a mask of report 2 bits, sent on every change.
+// Optional hardware buttons fed by the board button driver: a mask of report 2 bits, sent on every change. With bit 31 set the
+// mask is a keyboard report instead (report 1): modifiers in bits 15:8, one key usage in bits 23:16 (0 releases every key).
 extern "C" void native_buttons_set_sink(void (*)(void *, uint32_t), void *) __attribute__((weak_import));
 // Optional touch digitizer fed by the board touch probe (kits/sheng/TouchProbe.cpp): finger set published with a seqlock.
 extern "C" {
@@ -41,6 +42,14 @@ static const unsigned char descriptor[]={
     0x19,0x00,0x29,0x65,0x15,0x00,0x25,0x65,
     0x75,0x08,0x95,0x06,0x81,0x00,
     0x85,0x02,0x05,0x0c,0x09,0x40,0x09,0x30,0x09,0xe9,0x09,0xea,0x15,0x00,0x25,0x01,
+    0x75,0x01,0x95,0x04,0x81,0x02,
+    0x75,0x04,0x95,0x01,0x81,0x03,0xc0
+};
+// gts8wifi buttons device without the lock shortcut: report 2 alone, in a Consumer Control collection, so macOS sees no new keyboard
+// (no Keyboard Setup Assistant) and the volume keys still arrive.
+static const unsigned char consumerDescriptor[]={
+    0x05,0x0c,0x09,0x01,0xa1,0x01,0x85,0x02,
+    0x09,0x40,0x09,0x30,0x09,0xe9,0x09,0xea,0x15,0x00,0x25,0x01,
     0x75,0x01,0x95,0x04,0x81,0x02,
     0x75,0x04,0x95,0x01,0x81,0x03,0xc0
 };
@@ -335,6 +344,9 @@ class NativeHidInput : public IOHIDDevice {
     // The digitizer is a separate service from the keyboard: backboardd matches digitizers by primary usage page/usage
     // (Digitizer/Touch Screen) and the Built-In flag, which a combined keyboard-first descriptor would not provide.
     bool touchOnly=false;
+    // gts8wifi macOS (Gts8Keys.cpp): a second device with only the keyboard and consumer collections, for the hardware buttons,
+    // because the touch-pointer device describes nothing but its mice. It registers the buttons sink; the pointer device does not.
+    bool buttonsOnly=false,buttonsSink=false,buttonsKeyboard=false;
     bool eventDriverFound=false;
     // touch-pointer=1: one contact is button 1 at its position; two or more scroll (vertical motion of the first contact, wheel
     // units), and the press is not made again until every finger has lifted. No digitizer reports are sent then: a system that handles
@@ -497,9 +509,20 @@ class NativeHidInput : public IOHIDDevice {
     }
     static IOReturn buttonsAction(OSObject *owner,void *mask,void *,void *,void *) {
         NativeHidInput *self=OSDynamicCast(NativeHidInput,owner);if(!self)return kIOReturnSuccess;
-        self->buttons=static_cast<uint8_t>(uintptr_t(mask)&0xe);
+        const uint32_t bits=static_cast<uint32_t>(uintptr_t(mask));
         if(self->pointerMode)return kIOReturnSuccess;   // the pointer-only device has no consumer collection
         if(!self->hasEventDriverCached())return kIOReturnSuccess;
+        if(bits>>31) {
+            if(self->buttonsOnly && !self->buttonsKeyboard)return kIOReturnSuccess;   // no report 1 in the consumer-only descriptor
+            // Report 1, the boot keyboard: modifiers, reserved, six keys.
+            const unsigned char keys[]={1,static_cast<unsigned char>(bits>>8),0,static_cast<unsigned char>(bits>>16),0,0,0,0,0};
+            IOBufferMemoryDescriptor *buffer=IOBufferMemoryDescriptor::withBytes(keys,sizeof(keys),kIODirectionNone);
+            IOReturn result=buffer?self->submitReport(buffer):kIOReturnNoMemory;
+            OSSafeReleaseNULL(buffer);
+            native_hid_input_observed(4,result);
+            return kIOReturnSuccess;
+        }
+        self->buttons=static_cast<uint8_t>(bits&0xe);
         unsigned char report[]={2,static_cast<unsigned char>((self->down?1:0)|self->buttons)};
         IOBufferMemoryDescriptor *buffer=IOBufferMemoryDescriptor::withBytes(report,sizeof(report),kIODirectionNone);
         IOReturn result=buffer?self->submitReport(buffer):kIOReturnNoMemory;
@@ -547,6 +570,8 @@ class NativeHidInput : public IOHIDDevice {
         NativeHidInput *self=OSDynamicCast(NativeHidInput,owner);if(!self)return;
         /* backboardd classifies a digitizer by properties on the event service it opened, not on
          * the device below it, so the checkpoint needs the driver, not this device. */
+        // The buttons device is no digitizer: no checkpoint (it would publish the digitizer pair on it) and no Home presses.
+        if(self->buttonsOnly){self->hasEventDriverCached();source->setTimeoutMS(1000);return;}
         IORegistryEntry *driver=eventDriver(self,4);
         native_hid_live_checkpoint(driver?driver:self);
         if(self->touchOnly || self->pointerMode){source->setTimeoutMS(1000);return;}   // no report 2 in either
@@ -569,15 +594,23 @@ class NativeHidInput : public IOHIDDevice {
     }
 public:
     void setTouchOnly() {touchOnly=true;}
+    // gts8-keys-lock=1: the buttons device also carries the boot keyboard (report 1) for the Control-Command-Q lock shortcut.
+    void setButtonsOnly() {buttonsOnly=true;unsigned lock=0;buttonsKeyboard=PE_parse_boot_argn("gts8-keys-lock",&lock,sizeof(lock)) && lock==1;}
     IOWorkLoop *getWorkLoop() const override {return inputLoop;}
     OSString *newTransportString() const override {return OSString::withCString(touchOnly?"SPI":"Virtual");}
-    OSString *newProductString() const override {return OSString::withCString(touchOnly?"Offline touch digitizer":"Offline HID input probe");}
+    OSString *newProductString() const override {
+        return OSString::withCString(touchOnly?"Offline touch digitizer":buttonsOnly?"Built-in buttons":"Offline HID input probe");
+    }
     IOReturn newReportDescriptor(IOMemoryDescriptor **out) const override {
         if(!out)return kIOReturnBadArgument;
         unsigned char combined[sizeof(descriptor)+sizeof(touchDescriptor)];
         size_t size;
         if(touchOnly){size=sizeof(touchDescriptor);memcpy(combined,touchDescriptor,size);}
-        else if(pointerMode) {
+        else if(buttonsOnly && !buttonsKeyboard) {
+            *out=IOBufferMemoryDescriptor::withBytes(consumerDescriptor,sizeof(consumerDescriptor),kIODirectionNone);
+            return *out?kIOReturnSuccess:kIOReturnNoMemory;
+        }
+        else if(pointerMode && !buttonsOnly) {
             *out=IOBufferMemoryDescriptor::withBytes(pointerDescriptor,sizeof(pointerDescriptor),kIODirectionNone);
             return *out?kIOReturnSuccess:kIOReturnNoMemory;
         }
@@ -596,7 +629,7 @@ public:
         // keyboard. This is a matching property, not a client entitlement.
         if(!setProperty("HIDDefaultBehavior",true))return false;
         unsigned touch=0;
-        touchEnabled=PE_parse_boot_argn("touch-hid",&touch,sizeof(touch)) && touch==1;
+        touchEnabled=!buttonsOnly && PE_parse_boot_argn("touch-hid",&touch,sizeof(touch)) && touch==1;
         {unsigned pointer=0;pointerMode=!touchOnly && touchEnabled && PE_parse_boot_argn("touch-pointer",&pointer,sizeof(pointer)) && pointer==1;}
         if(pointerMode)setProperty("TouchPointer",true);
         // DigitizerCollectionDispatch: IOHIDEventDriver (setDigitizerProperties) reads it up the service plane and then sends each
@@ -612,14 +645,16 @@ public:
         if(touchOnly||touchEnabled) {
             if(&native_touch_set_sink)native_touch_set_sink(&NativeHidInput::touchNotify,this);
         }
-        if(!touchOnly && &native_buttons_set_sink)native_buttons_set_sink(&NativeHidInput::buttonsNotify,this);
+        // The buttons sink: the buttons device, or the combined device when it has the consumer collection (not the pointer device).
+        buttonsSink=!touchOnly && (buttonsOnly || !pointerMode) && &native_buttons_set_sink;
+        if(buttonsSink)native_buttons_set_sink(&NativeHidInput::buttonsNotify,this);
         setProperty("OfflineInputProbe",true);
         native_hid_input_observed(2,0);
         timer->setTimeoutMS(1000);return true;
     }
     void stop(IOService *provider) override {
         if((touchOnly||touchEnabled) && &native_touch_set_sink)native_touch_set_sink(nullptr,nullptr);
-        if(!touchOnly && &native_buttons_set_sink)native_buttons_set_sink(nullptr,nullptr);
+        if(buttonsSink)native_buttons_set_sink(nullptr,nullptr);
         if(timer){timer->cancelTimeout();inputLoop->removeEventSource(timer);OSSafeReleaseNULL(timer);}
         IOHIDDevice::stop(provider);
     }
@@ -628,3 +663,4 @@ public:
 OSDefineMetaClassAndStructors(NativeHidInput,IOHIDDevice)
 extern "C" IOService *native_hid_input_allocate(void) {return new NativeHidInput;}
 extern "C" IOService *native_hid_touch_allocate(void) {NativeHidInput *device=new NativeHidInput;if(device)device->setTouchOnly();return device;}
+extern "C" IOService *native_hid_buttons_allocate(void) {NativeHidInput *device=new NativeHidInput;if(device)device->setButtonsOnly();return device;}

@@ -32,6 +32,10 @@
 //                     2 registers logged only (no write, no service); 3 the service and the sysctl without any DSI write (dry run).
 //   gts8-bright=<p>   the level at boot in percent of the range, 0..100 (default 60); 0 is the floor, never dark.
 //   gts8-bl-path=<b>  bit 0 DSI0, bit 1 DSI1 (default 3, both), bit 2 send in low power mode instead of high speed.
+//   gts8-bl-sleep=<b> display sleep (default 15, 0 off): the panel goes dark (0x51 = gts8-bl-dark, default 0) on 1 a blank frame held
+//                     2 s, 2 CoreBrightness zero nits, 4 the framebuffer's power state 0, and lights again with the picture, positive nits,
+//                     power state 1, a touch, a button, or (bit 8) HIDIdleTime going down. The power key (Gts8Keys.cpp) toggles it too.
+//   gts8-bl-dark=<n>  the level written while dark, 0..10 (default 0, backlight off).
 // Log lines start with "gts8-bright:".
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
@@ -103,7 +107,7 @@ unsigned gMode = 1, gPath = 3, gPercent = kDefaultPercent;
 // -1 not known yet, 0 the status never latched in three tries (stop waiting for it), 1 it latches.
 int gDoneLatches = -1, gVideoLatches = -1;
 unsigned gDoneTries, gVideoTries;
-volatile uint32_t gLevel = kMaxLevel;      // the level on the panel (the XBL's until the first write)
+volatile uint32_t gLevel = kMaxLevel;      // the user's level (shown unless dark); the XBL's until the first write
 uint32_t gWrites;                          // under gLock
 // Every setProperties call on the service, by kind, for the log and the heartbeat line.
 volatile uint32_t gCalls, gCallsNits, gCallsLevel, gCallsPercent, gCallsIgnored, gCallsRejected;
@@ -233,28 +237,50 @@ int sendPacket(const Link &l, const uint32_t *words, unsigned count, bool lowPow
     return done ? 0 : 1;
 }
 
+// Why the panel is dark (0x51 = gDarkLevel instead of the user's level), one bit per reason; any input clears them all.
+enum : uint32_t {kDarkBlank = 1, kDarkNits = 2, kDarkPower = 4, kDarkKey = 8};
+volatile uint32_t gDark;
+uint32_t gShown = kMaxLevel;             // what the panel shows now (the XBL's 0xFF until the first write), under gLock
+uint32_t gDarkLevel = 0;                 // gts8-bl-dark=<n>: the level written while dark (0 = backlight off)
+const char *darkNames(uint32_t mask) {
+    static const char *const names[16] = {"lit", "blank frame", "zero nits", "blank frame+zero nits", "display power off",
+        "blank+power", "nits+power", "blank+nits+power", "power key", "blank+key", "nits+key", "blank+nits+key", "power+key",
+        "blank+power+key", "nits+power+key", "all"};
+    return names[mask & 15];
+}
+
 // DCS 0x51 with the level as two bytes, high byte first (the XBL's "39 51 00 FF"). Header: word count 3, data type 0x39, flags
 // payload (bit 6) and last command (bit 7) in the top byte; the payload's fourth byte is the pad.
-// Called with gLock held (or before the service exists); logs what each link did.
-void writeLevel(uint32_t level, const char *why) {
-    level = clampLevel(level);
-    const uint32_t words[2] = {0xC0000000u | (0x39u << 16) | 3u, 0x51u | ((level >> 8) & 0xffu) << 8 | (level & 0xffu) << 16 | 0xffu << 24};
+// Brings the panel to the user's level, or to gDarkLevel while a dark reason holds. Called with gLock held (or before the service
+// exists); logs what each link did.
+void applyPanel(const char *why) {
+    const uint32_t dark = gDark;
+    const uint32_t target = dark ? gDarkLevel : gLevel;
+    if (target == gShown) return;
+    const uint32_t words[2] = {0xC0000000u | (0x39u << 16) | 3u, 0x51u | ((target >> 8) & 0xffu) << 8 | (target & 0xffu) << 16 | 0xffu << 24};
     int rc[2] = {-2, -2};
     const uint64_t began = now();
     if (gMode != 3)
         for (unsigned i = 0; i < 2; ++i) if (gPath & (1u << i)) rc[i] = sendPacket(gLink[i], words, 2, (gPath & 4) != 0);
     const uint32_t us = usSince(began);
-    const uint32_t previous = gLevel;
-    gLevel = level;
-    gts8_bright_stats[2] = (int32_t)level;
+    const uint32_t previous = gShown;
+    gShown = target;
+    gts8_bright_stats[2] = (int32_t)target;
     const uint32_t n = ++gWrites;
-    // Every write for the first 40, then one in 25: a slider drag sends many.
-    if (n <= 40 || n % 25 == 0) {
+    // Every write for the first 40, then one in 25 (a slider drag sends many); every dark/lit change.
+    const bool change = (previous == gDarkLevel) != (target == gDarkLevel);
+    if (n <= 40 || n % 25 == 0 || change) {
         static const char *const what[] = {"skipped", "not usable", "done", "sent (no done status)"};
-        IOLog("gts8-bright: level %u -> %u (%u%%, %u.%u cd/m2) by %s, dsi0 %s, dsi1 %s, %u us, write %u%s\n", previous, level,
-              percentForLevel(level), milliNitsForLevel(level) / 1000, milliNitsForLevel(level) / 100 % 10, why, what[rc[0] + 2],
-              what[rc[1] + 2], us, n, gMode == 3 ? " (dry run, nothing sent)" : "");
+        IOLog("gts8-bright: level %u -> %u (%s%u%%, %u.%u cd/m2) by %s, dsi0 %s, dsi1 %s, %u us, write %u%s\n", previous, target,
+              dark ? "DARK: " : "", dark ? 0 : percentForLevel(target), dark ? 0 : milliNitsForLevel(target) / 1000,
+              dark ? 0 : milliNitsForLevel(target) / 100 % 10, dark ? darkNames(dark) : why, what[rc[0] + 2], what[rc[1] + 2], us, n,
+              gMode == 3 ? " (dry run, nothing sent)" : "");
     }
+}
+// The user's level (CoreBrightness, the sysctl, the boot default): shown at once unless the panel is dark.
+void writeLevel(uint32_t level, const char *why) {
+    gLevel = clampLevel(level);
+    applyPanel(why);
 }
 
 // Reads only: what the boot loader left in both controllers. A link is usable only as a live 6G controller in video mode.
@@ -281,6 +307,50 @@ unsigned snapshot() {
 }
 }  // namespace
 
+// ---- Display sleep: the backlight goes dark while the screen shows nothing, and comes back with the picture or any input.
+// gts8-bl-sleep=<bits> (default 15; 0 off): 1 a blank frame (the compositor's all-layers-disabled swap) held for 2 s, 2 CoreBrightness
+// asking for zero nits or less, 4 the framebuffer's power state 0, 8 HIDIdleTime (any HID input) wakes it. Touch frames always wake it.
+extern "C" volatile uint64_t (*native_legacy_ring)[2] __attribute__((weak_import));
+extern "C" volatile uint32_t native_legacy_ring_cap __attribute__((weak_import));
+extern "C" volatile uint32_t native_legacy_ring_count __attribute__((weak_import));
+extern "C" volatile uint32_t native_touch_seq __attribute__((weak_import));
+namespace {
+unsigned gSleepBits = 15;
+volatile uint64_t gIgnoreInputUntil;     // our own key reports (Gts8Keys.cpp) do not count as input
+IOTimerEventSource *volatile gMonitorTimer;
+constexpr uint32_t kBlankHoldMs = 2000, kMonitorMs = 100;
+uint64_t msToAbs(uint64_t ms) {uint64_t abs = 0; nanoseconds_to_absolutetime(ms * NSEC_PER_MSEC, &abs); return abs;}
+// What the newest swap put on the screen: 2 a blank frame (event 8) with no swap validated after it, 1 a newer swap validated more
+// than 100 ms ago (a picture), 0 not known (no ring, no blank frame in the window, or a swap still in flight).
+unsigned screenKind() {
+    if (!&native_legacy_ring || !native_legacy_ring || !native_legacy_ring_cap) return 0;
+    const uint32_t n = native_legacy_ring_count, mask = native_legacy_ring_cap - 1;
+    uint64_t newestValidated = 0;
+    for (uint32_t i = 0; i < 256 && i < n && i <= mask; ++i) {
+        volatile uint64_t *at = native_legacy_ring[(n - 1 - i) & mask];
+        const unsigned event = (unsigned)(at[1] >> 56);
+        if (event == 8) {
+            if (!newestValidated) return 2;
+            uint64_t ns = 0;
+            absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+            return ns / 1000 > newestValidated + 100000 ? 1 : 0;
+        }
+        if (event == 1 && !newestValidated) newestValidated = at[0];
+    }
+    return newestValidated ? 1 : 0;
+}
+void darkChange(uint32_t set, uint32_t clear, const char *why) {
+    uint32_t old = gDark, next;
+    do {next = (old | set) & ~clear;} while (!__atomic_compare_exchange_n(&gDark, &old, next, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
+    if (old == next) return;
+    IOLog("gts8-bright: dark %s -> %s (%s)\n", darkNames(old), darkNames(next), why);
+    if (IOTimerEventSource *timer = gMonitorTimer) {timer->setTimeoutUS(1); return;}
+    // No service: apply on the caller's thread.
+    if (gts8_bright_stats[0] >= 2) {IOLockLock(gLock); applyPanel(why); IOLockUnlock(gLock);}
+}
+
+}  // namespace
+
 // The service CoreBrightness drives (corebrightnessd and WindowServer on macOS), shaped after UniXNU-sheng's AppleARMBacklight.cpp:
 // IODisplayParameters with brightness (levels) and BrightnessMilliNits, the marketing table and calibration CoreBrightness needs,
 // backlight-control and force-brightness-control, and the AppleARMBacklight conformance. setProperties takes brightness-nits
@@ -288,7 +358,11 @@ unsigned snapshot() {
 class Gts8Backlight : public IOService {
     OSDeclareDefaultStructors(Gts8Backlight)
     IOWorkLoop *loop = nullptr;
-    IOTimerEventSource *fade = nullptr, *request = nullptr, *heartbeat = nullptr;
+    IOTimerEventSource *fade = nullptr, *request = nullptr, *heartbeat = nullptr, *monitor = nullptr;
+    uint64_t blankSince = 0, nextHidLookup = 0, lastIdleNs = 0;
+    uint32_t lastTouchSeq = 0;
+    bool touchKnown = false, idleKnown = false;
+    IOService *hidSystem = nullptr;
     uint32_t from = 0, to = 0;
     uint64_t start = 0, period = 0;
 
@@ -326,6 +400,55 @@ class Gts8Backlight : public IOService {
               self->getProperty("backlight-control") ? ", backlight-control" : ", NO backlight-control", self->getMetaClass()->getClassName(),
               self->getRetainCount());
         sender->setTimeoutMS(30000);
+    }
+    // Input since the last look: a touch frame, or HIDIdleTime going down (IOHIDSystem, any HID event; bit 8 of gts8-bl-sleep).
+    bool inputSeen() {
+        bool seen = false;
+        if (&native_touch_seq) {
+            const uint32_t seq = native_touch_seq;
+            if (touchKnown && seq != lastTouchSeq) seen = true;
+            lastTouchSeq = seq; touchKnown = true;
+        }
+        if (gSleepBits & 8) {
+            const uint64_t t = now();
+            if (!hidSystem && t >= nextHidLookup) {
+                nextHidLookup = t + msToAbs(5000);
+                if (OSDictionary *match = IOService::serviceMatching("IOHIDSystem")) {
+                    hidSystem = IOService::copyMatchingService(match);
+                    match->release();
+                    if (hidSystem) IOLog("gts8-bright: IOHIDSystem found, HIDIdleTime wakes the panel\n");
+                }
+            }
+            if (hidSystem) {
+                OSObject *value = hidSystem->copyProperty("HIDIdleTime");
+                if (OSNumber *idle = OSDynamicCast(OSNumber, value)) {
+                    const uint64_t ns = idle->unsigned64BitValue();
+                    if (idleKnown && ns + 50000000ull < lastIdleNs) seen = true;
+                    lastIdleNs = ns; idleKnown = true;
+                }
+                OSSafeReleaseNULL(value);
+            }
+        }
+        return seen && now() >= gIgnoreInputUntil;
+    }
+    static void monitorFired(OSObject *owner, IOTimerEventSource *sender) {
+        Gts8Backlight *self = static_cast<Gts8Backlight *>(owner);   // see impersonate()
+        if (!self) return;
+        if (self->inputSeen() && gDark) darkChange(0, ~0u, "input");
+        if (gSleepBits & 1) {
+            const unsigned kind = screenKind();
+            if (kind == 2) {
+                if (!self->blankSince) self->blankSince = now();
+                else if (!(gDark & kDarkBlank) && now() - self->blankSince >= msToAbs(kBlankHoldMs)) darkChange(kDarkBlank, 0, "blank frame 2 s");
+            } else if (kind == 1) {
+                self->blankSince = 0;
+                if (gDark & kDarkBlank) darkChange(0, kDarkBlank, "picture again");
+            }
+        }
+        IOLockLock(gLock);
+        applyPanel("lit again");
+        IOLockUnlock(gLock);
+        sender->setTimeoutMS(kMonitorMs);
     }
     void publish(uint32_t level) {
         OSDictionary *brightness = OSDictionary::withCapacity(3), *milliNits = OSDictionary::withCapacity(3), *parameters = OSDictionary::withCapacity(2);
@@ -397,8 +520,9 @@ public:
         fade = IOTimerEventSource::timerEventSource(this, &Gts8Backlight::fadeStep);
         request = IOTimerEventSource::timerEventSource(this, &Gts8Backlight::requestFired);
         heartbeat = IOTimerEventSource::timerEventSource(this, &Gts8Backlight::heartbeatFired);
-        if (!loop || !fade || !request || !heartbeat || loop->addEventSource(fade) || loop->addEventSource(request) ||
-            loop->addEventSource(heartbeat)) return false;
+        monitor = IOTimerEventSource::timerEventSource(this, &Gts8Backlight::monitorFired);
+        if (!loop || !fade || !request || !heartbeat || !monitor || loop->addEventSource(fade) || loop->addEventSource(request) ||
+            loop->addEventSource(heartbeat) || loop->addEventSource(monitor)) return false;
         // backlight-control without the AppleARMBacklight conformance stopped the libEDR server and froze the screen on sheng
         // (int-236): both or neither. backlight-control=0 (sheng's argument) leaves both out.
         uint32_t control = 1;
@@ -418,6 +542,11 @@ public:
         gService = this;
         registerService();
         heartbeat->setTimeoutMS(30000);
+        gMonitorTimer = monitor;
+        monitor->setTimeoutMS(kMonitorMs);
+        IOLog("gts8-bright: display sleep follows%s%s%s%s (gts8-bl-sleep=%u), dark level %u, touch wakes it\n", (gSleepBits & 1) ? " blank frames" : "",
+              (gSleepBits & 2) ? " zero nits" : "", (gSleepBits & 4) ? " framebuffer power" : "", (gSleepBits & 8) ? ", HID input wakes it" : "",
+              gSleepBits, gDarkLevel);
         gts8_bright_stats[0] = impersonated ? 4 : 3;
         IOLog("gts8-bright: service published%s, %u..%u cd/m2 (levels %u..%u), level now %u\n",
               impersonated ? " as AppleARMBacklight (backlight-control)" : " WITHOUT AppleARMBacklight conformance (no slider)",
@@ -453,10 +582,18 @@ public:
         if (OSNumber *nits = OSDynamicCast(OSNumber, dictionary->getObject("brightness-nits"))) {
             // Signed 16.16 nits; zero or less (the display going dark) stays at the floor.
             const int32_t fixed = (int32_t)nits->unsigned32BitValue();
-            level = fixed <= 0 ? kFloorLevel : levelForMilliNits(((uint64_t)fixed * 1000) >> 16);
             __atomic_add_fetch(&gCallsNits, 1u, __ATOMIC_RELAXED);
-            taken = "brightness-nits";
-            post(level, 0);
+            if (fixed <= 0) {
+                // The display going dark: with gts8-bl-sleep bit 2 the backlight goes off and the user's level is kept.
+                level = gLevel;
+                taken = (gSleepBits & 2) ? "brightness-nits <= 0: dark" : "brightness-nits <= 0: kept at the user's level";
+                if (gSleepBits & 2) darkChange(kDarkNits, 0, "zero nits");
+            } else {
+                level = levelForMilliNits(((uint64_t)fixed * 1000) >> 16);
+                taken = "brightness-nits";
+                if (gDark & kDarkNits) darkChange(0, kDarkNits, "nits again");
+                post(level, 0);
+            }
         } else if (OSNumber *brightness = OSDynamicCast(OSNumber, dictionary->getObject("brightness"))) {
             OSNumber *fadePeriod = OSDynamicCast(OSNumber, dictionary->getObject("FadePeriod"));
             const int32_t requested = (int32_t)brightness->unsigned32BitValue();
@@ -516,6 +653,28 @@ extern "C" int gts8_backlight_set_percent(int percent) {
     return 0;
 }
 
+// The framebuffer's power state (NativeLegacyDisplay::setPowerState): 0 dark, 1 lit again (gts8-bl-sleep bit 4).
+extern "C" void gts8_backlight_display_power(unsigned long ordinal) {
+    IOLog("gts8-bright: framebuffer power state %lu%s\n", ordinal, (gSleepBits & 4) ? "" : " (not followed, gts8-bl-sleep bit 4 off)");
+    if (!(gSleepBits & 4)) return;
+    if (ordinal == 0) darkChange(kDarkPower, 0, "framebuffer power 0");
+    else darkChange(0, kDarkPower, "framebuffer power on");
+}
+// The power key's short press (Gts8Keys.cpp): dark when lit, lit when dark (any reason). Returns true when it made the panel dark.
+extern "C" bool gts8_backlight_power_key(void) {
+    if (gDark) {darkChange(0, ~0u, "power key"); return false;}
+    darkChange(kDarkKey, 0, "power key");
+    return true;
+}
+// Any other button (Gts8Keys.cpp): input, so the panel lights again.
+extern "C" void gts8_backlight_input(void) {
+    if (gDark) darkChange(0, ~0u, "button");
+}
+// Input the keys driver makes itself (the lock shortcut) is not taken as the user's for this long.
+extern "C" void gts8_backlight_ignore_input_ms(unsigned ms) {
+    gIgnoreInputUntil = now() + msToAbs(ms);
+}
+
 namespace {
 void fail(int step, const char *what) {
     gts8_bright_stats[0] = -step;
@@ -566,8 +725,10 @@ void backlightThread(void *, wait_result_t) {
 }  // namespace
 
 // Called once from the late display probe (LegacyDisplayProbe27.cpp).
+extern "C" void gts8_keys_start(void);
 extern "C" void gts8_backlight_start(void) {
     static bool started;
+    gts8_keys_start();
     gts8_bright_stats[0] = gts8_backlight_sysctl_anchor();
     if (started) return;
     started = true;
@@ -576,6 +737,9 @@ extern "C" void gts8_backlight_start(void) {
     PE_parse_boot_argn("gts8-bright", &gPercent, sizeof gPercent);
     if (gPercent > 100) gPercent = 100;
     PE_parse_boot_argn("gts8-bl-path", &gPath, sizeof gPath);
+    PE_parse_boot_argn("gts8-bl-sleep", &gSleepBits, sizeof gSleepBits);
+    PE_parse_boot_argn("gts8-bl-dark", &gDarkLevel, sizeof gDarkLevel);
+    if (gDarkLevel > kFloorLevel) gDarkLevel = kFloorLevel;
     gLock = IOLockAlloc();
     if (!gLock) {fail(1, "no lock"); return;}
     thread_t thread = THREAD_NULL;

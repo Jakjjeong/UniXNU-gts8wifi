@@ -20,6 +20,7 @@ bound at its fileset address plus the collection slide; no original instruction 
                                                            MAX77705's VBUS boost, the DWC3 and its USB 2 PHY
   package/Gts8Backlight.cpp, Gts8BacklightSysctl.c       panel brightness (gts8-bl): DCS 0x51 over DSI, the AppleARMBacklight service
                                                            for CoreBrightness, sysctl kern.gts8_bright
+  package/Gts8Keys.cpp                                     volume and power keys (gts8-keys) over SPMI, into NativeHidInput's buttons device
 
 sheng's keyboard, USB device mode, Wi-Fi, sheng's Bluetooth, video, audio DSP, battery, backlight, GPU power and AES objects are
 not built. The key store (KeyStoreProbe.cpp, NativeKeyStoreEvents) stays in scripts/build-macos-stubs.py, whose KeyStoreProbe.cpp
@@ -792,14 +793,16 @@ print(f'USB host: {len(xhci_bindings)} original AppleUSBXHCI bindings, {xhci_vt}
 # is registered late (its static initializer leaves __mod_init_func); the late probe starts it (gts8_backlight_start).
 BL_OUT = OUT / 'backlight'
 BL_OUT.mkdir(exist_ok=True)
-bl_sources = {stem: sorted(ROOT.glob(f'kits/*/{stem}')) for stem in ('Gts8Backlight.cpp', 'Gts8BacklightSysctl.c')}
+bl_sources = {stem: sorted(ROOT.glob(f'kits/*/{stem}')) for stem in ('Gts8Backlight.cpp', 'Gts8BacklightSysctl.c', 'Gts8Keys.cpp')}
 for stem, found in bl_sources.items():
     require(len(found) == 1, f'Expected one device package with {stem}, found {found}')
 compile_cpp(bl_sources['Gts8Backlight.cpp'][0], BL_OUT / 'Gts8Backlight.o', ('-mgeneral-regs-only',))
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_Gts8Backlight.cpp',
      BL_OUT / 'Gts8Backlight.o', BL_OUT / 'Gts8Backlight.late.o'])
 compile_c(bl_sources['Gts8BacklightSysctl.c'][0], BL_OUT / 'Gts8BacklightSysctl.o')
-bl_objects = [BL_OUT / 'Gts8Backlight.late.o', BL_OUT / 'Gts8BacklightSysctl.o']
+# The hardware buttons (gts8-keys): PMIC PON and GPIO 6 read over SPMI, sent through NativeHidInput's buttons-only device.
+compile_cpp(bl_sources['Gts8Keys.cpp'][0], BL_OUT / 'Gts8Keys.o', ('-mgeneral-regs-only',))
+bl_objects = [BL_OUT / 'Gts8Backlight.late.o', BL_OUT / 'Gts8BacklightSysctl.o', BL_OUT / 'Gts8Keys.o']
 
 archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
@@ -812,7 +815,7 @@ sources += [source, ROOT / 'scripts' / ABI_PATH.name, eth_source, eth_abi_path]
 sources += [hid_device_source, hid_abi_path, *touch_sources['Gts8TouchProbe'], *touch_sources['HidInputProbe27']]
 sources += [*bt_sources['Gts8BluetoothProbe.cpp'], *bt_sources['Gts8QbtBoot.c'], *bt_sources['Gts8QbtBoot.h'], *bt_c_sources[:4]]
 sources += [*usb_sources['Gts8UsbHost.cpp'], *usb_sources['QcomRpmh.c'], *usb_sources['QcomRpmh.h'], xhci_abi_path]
-sources += [*bl_sources['Gts8Backlight.cpp'], *bl_sources['Gts8BacklightSysctl.c']]
+sources += [*bl_sources['Gts8Backlight.cpp'], *bl_sources['Gts8BacklightSysctl.c'], *bl_sources['Gts8Keys.cpp']]
 
 
 def source_name(path):

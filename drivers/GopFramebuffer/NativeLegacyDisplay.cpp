@@ -38,6 +38,8 @@ extern "C" void native_legacy_swap_stage(unsigned);
 extern "C" void native_legacy_client_enter(task_t,uint32_t);
 extern "C" void native_legacy_client_observed(IOReturn,IOUserClient *);
 extern "C" void native_legacy_pm_observed(unsigned,IOReturn,unsigned long);
+// gts8wifi (package/Gts8Backlight.cpp): the panel backlight follows the display's power state (0 off, 1 on).
+extern "C" void gts8_backlight_display_power(unsigned long) __attribute__((weak_import));
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
 extern "C" void vc_progress_set(boolean_t enable,uint32_t vc_delay);   // osfmk/console/video_console.h
 #endif
@@ -1548,6 +1550,7 @@ public:
         if(ordinal>1 || !bootMapping){native_legacy_pm_observed(3,kIOReturnUnsupported,ordinal);return kIOReturnUnsupported;}
         native_legacy_pm_observed(3,kIOReturnSuccess,ordinal);
         IOReturn status=IOMobileFramebufferLegacy::setPowerState(ordinal,device);
+        if(primary && &gts8_backlight_display_power)gts8_backlight_display_power(ordinal);
         native_legacy_pm_observed(4,status,ordinal);return status;
     }
     // The explicit offline system-client experiment publishes only the real

@@ -22,6 +22,7 @@
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void native_hid_static_init(void) __asm__("__GLOBAL__sub_I_NativeHidInput.cpp");
 extern "C" IOService *native_hid_input_allocate(void);
+extern "C" IOService *native_hid_buttons_allocate(void);
 extern "C" {
 extern kern_return_t OSKextLoadKextWithIdentifier(const char *);
 volatile uint32_t native_hid_stage, native_hid_resource_found;
@@ -201,6 +202,21 @@ int native_hid_input_probe(void) {
                         if (kernel_thread_start(digitizerPairGuard, device, &guard) == KERN_SUCCESS) thread_deallocate(guard);
                         else device->release();
                         result = 0;
+                    }
+                    // The hardware buttons (Gts8Keys.cpp, gts8-keys=0 turns them off): their own keyboard + consumer device, because the
+                    // touch-pointer device above has no consumer collection.
+                    unsigned keys = 1;
+                    PE_parse_boot_argn("gts8-keys", &keys, sizeof(keys));
+                    if (keys) {
+                        IOService *buttons = native_hid_buttons_allocate();
+                        const bool valid = buttons && buttons->init();
+                        const bool attached = valid && buttons->attach(resource);
+                        const bool started = attached && buttons->start(resource);
+                        if (!started) {
+                            if (attached) buttons->detach(resource);
+                            OSSafeReleaseNULL(buttons);
+                        }
+                        IOLog("gts8-keys: buttons HID device (consumer keys; + keyboard with gts8-keys-lock=1) %s\n", started ? "started" : valid ? "NOT started" : "NOT created");
                     }
                 } else result = 3;
             }
