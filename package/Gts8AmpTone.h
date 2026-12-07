@@ -10,6 +10,10 @@ extern "C" {
 /* Gts8Audio.cpp: one register of an amplifier over I2C; 0 on success. Only the speaker test's thread calls them, after the ID probe. */
 int gts8_amp_read(uint8_t address, uint32_t reg, uint32_t *value);
 int gts8_amp_write(uint8_t address, uint32_t reg, uint32_t value);
+/* 400 kHz instead of the ID probe's 100 kHz (the vendor runs this bus at 1 MHz). 0 on success. */
+int gts8_amp_bus_fast(void);
+/* While waiting for a transfer: 1 sleep a millisecond at a time, 0 spin (shorter, for the power-up). */
+void gts8_amp_bus_yield(int yield);
 
 /* The board sensor is readable and not above the limit. */
 int gts8_tone_cool(int *tenths);

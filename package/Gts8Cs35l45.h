@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* The Galaxy Tab S8's CS35L45/CS35L46 amplifiers for one quiet test tone, and the tone itself. Pure logic over register callbacks: no
+/* The Galaxy Tab S8's CS35L45/CS35L46 amplifiers for the speaker test and the speaker output, and the test's tone. Pure logic over register callbacks: no
  * hardware, no allocation, the same code in the kernel (Gts8AmpTone.cpp) and in the host test (tests/gts8_tone_host.c).
  *
  * The limits are constants here, not parameters: analogue gain 10 dBV (the lowest step), digital volume -20 dB, boost off, and a tone of at
@@ -50,10 +50,14 @@ typedef struct {
 /* With every amplifier just out of reset: all four are muted with their global enable off and the three others' output stages disabled;
  * the target (0..3) is configured for its own TDM slot (the same number) and every setting is read back. Still muted and off. */
 int cs45_prepare(const Cs45Bus *bus, unsigned target, Cs45Report *r);
+/* The same for several amplifiers at once (a bit each): every one in its own slot, with the same limits. */
+int cs45_prepare_set(const Cs45Bus *bus, unsigned targets, Cs45Report *r);
 /* Powers the target up muted, waits for its PLL, checks gain, volume, boost and faults again, then unmutes. */
 int cs45_enable(const Cs45Bus *bus, unsigned target, Cs45Report *r);
 /* Reads the latched fault bits; Cs45Fault when one is set. */
 int cs45_check(const Cs45Bus *bus, unsigned target, Cs45Report *r);
+/* Clears the latched status bits that are not faults (the power-up leaves several), so that one set later is news. */
+int cs45_settle(const Cs45Bus *bus, unsigned target, Cs45Report *r);
 /* Mutes and powers down; carries on over errors and returns the first. The caller puts the reset low whatever it returns. */
 int cs45_disable(const Cs45Bus *bus, unsigned target, Cs45Report *r);
 

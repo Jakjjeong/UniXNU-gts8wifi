@@ -96,21 +96,10 @@ static void begin(Cs45Report *r, unsigned amp)
     r->reg = r->want = r->got = 0;
 }
 
-int cs45_prepare(const Cs45Bus *b, unsigned target, Cs45Report *r)
+/* One amplifier, still muted and off. */
+static int configure(const Cs45Bus *b, unsigned target, Cs45Report *r)
 {
     int e = Cs45Ok;
-    *r = (Cs45Report){0};
-    if (target >= CS45_AMPS) return Cs45WrongChip;
-    for (unsigned amp = 0; amp < CS45_AMPS; ++amp) {
-        uint32_t id = 0, boot = 0;
-        begin(r, amp);
-        if ((e = rd(b, r, EINT_4, &boot))) return e;
-        if (!(boot & 2u)) {r->got = boot; return Cs45NotReady;}
-        if ((e = rd(b, r, DEVID, &id))) return e;
-        if (id != 0x35a450 && id != 0x35a460) {r->got = id; return Cs45WrongChip;}
-        if ((e = set(b, r, GLOBAL_ENABLES, 1, 0)) || (e = set(b, r, AMP_OUTPUT_MUTE, 1, 1))) return e;
-        if (amp != target && ((e = set(b, r, BLOCK_ENABLES, BST_MASK | AMP_EN, 0)) || (e = set(b, r, DACPCM1_INPUT, 0x7f, 0)))) return e;
-    }
     begin(r, target);
     for (unsigned i = 0; i < sizeof kPatch / sizeof kPatch[0]; ++i) if ((e = wr(b, r, kPatch[i].reg, kPatch[i].value))) return e;
     /* Boost off, speaker mode, forced low-voltage operation, no dynamic range enhancement. Both drivers use boost off with forced low
@@ -131,6 +120,26 @@ int cs45_prepare(const Cs45Bus *b, unsigned target, Cs45Report *r)
     if ((e = expect(b, r, REFCLK_INPUT, 1u << 16 | 1u << 11 | 0x7e0u | 0x10u | 0x7u, 0x28u << 5 | 0x10u, &r->refclk))) return e;
     return limits(b, r, BST_FET_OFF);
 }
+
+int cs45_prepare_set(const Cs45Bus *b, unsigned targets, Cs45Report *r)
+{
+    int e = Cs45Ok;
+    *r = (Cs45Report){0};
+    if (!targets || targets >> CS45_AMPS) return Cs45WrongChip;
+    for (unsigned amp = 0; amp < CS45_AMPS; ++amp) {
+        uint32_t id = 0, boot = 0;
+        begin(r, amp);
+        if ((e = rd(b, r, EINT_4, &boot))) return e;
+        if (!(boot & 2u)) {r->got = boot; return Cs45NotReady;}
+        if ((e = rd(b, r, DEVID, &id))) return e;
+        if (id != 0x35a450 && id != 0x35a460) {r->got = id; return Cs45WrongChip;}
+        if ((e = set(b, r, GLOBAL_ENABLES, 1, 0)) || (e = set(b, r, AMP_OUTPUT_MUTE, 1, 1))) return e;
+        if (!(targets >> amp & 1) && ((e = set(b, r, BLOCK_ENABLES, BST_MASK | AMP_EN, 0)) || (e = set(b, r, DACPCM1_INPUT, 0x7f, 0)))) return e;
+    }
+    for (unsigned amp = 0; amp < CS45_AMPS; ++amp) if ((targets >> amp & 1) && (e = configure(b, amp, r))) return e;
+    return Cs45Ok;
+}
+int cs45_prepare(const Cs45Bus *b, unsigned target, Cs45Report *r) {return cs45_prepare_set(b, target < CS45_AMPS ? 1u << target : 0, r);}
 
 int cs45_enable(const Cs45Bus *b, unsigned target, Cs45Report *r)
 {
@@ -160,6 +169,15 @@ int cs45_check(const Cs45Bus *b, unsigned target, Cs45Report *r)
 {
     begin(r, target);
     return faults(b, r, FAULT_3 | PLL_UNLOCK);
+}
+
+int cs45_settle(const Cs45Bus *b, unsigned target, Cs45Report *r)
+{
+    begin(r, target);
+    int e = wr(b, r, EINT_1, ~FAULT_1);
+    if (!e) e = wr(b, r, EINT_3, ~(FAULT_3 | PLL_UNLOCK));
+    if (!e) e = wr(b, r, EINT_18, ~FAULT_18);
+    return e;
 }
 
 int cs45_disable(const Cs45Bus *b, unsigned target, Cs45Report *r)

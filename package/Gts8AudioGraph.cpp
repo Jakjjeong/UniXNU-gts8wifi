@@ -18,7 +18,8 @@
 // With bit 128 (step 4, off by default) the same PCM loop carries the speaker test's tone instead of zeros only: Gts8AmpTone.cpp owns the
 // amplifiers, the TDM pins, the reset and the cutoff; this file only asks it what each period carries and checks the result against the
 // limit before it is sent. When the loop fails or ends it puts the reset low before anything else.
-// Without bit 128, silent by construction: every sample is zero (looked at again before each period is sent), the TDM pins (GPIO126-129) are not switched to the
+// With bit 256 (the speaker output, off by default) the graphs are opened once and serve the macOS device: serveOutput() below.
+// Without bits 128 and 256, silent by construction: every sample is zero (looked at again before each period is sent), the TDM pins (GPIO126-129) are not switched to the
 // interface, no amplifier register is written, and the graphs start only while the amplifiers' shared reset (GPIO18) reads low; bit 8
 // (reset kept released) refuses the whole step. TLMM is only read; the
 // one register block written is the apps SMMU (bit 64).
@@ -34,11 +35,14 @@
 #include <kern/thread.h>
 #include <kern/clock.h>
 #include <mach/mach_time.h>
+#include <pexpert/pexpert.h>
 extern "C" {
 #include "Gts8Adsp.h"
 #include "Gts8AmpTone.h"
 #include "Gts8AudioReach.h"
 #include "Gts8Cs35l45.h"
+#include "Gts8SpeakerDsp.h"
+#include "Gts8Speakers.h"
 #include "ShengGpr.h"
 vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 void gts8_audio_announce(const char *what);
@@ -78,7 +82,7 @@ bool gClock, gDevice, gStream, gDeviceOn, gStreamOn;  // what has to be taken do
 // The silent PCM run (bit 64).
 constexpr uint32_t kTonePeriods = 6000, kToneAfter = 50, kCoolMs = 240000;   // at most 60 s of PCM; the test starts after 0.5 s of it
 static_assert(AR_TDM_SLOTS == CS45_AMPS && kRate == CS45_TONE_RATE, "the tone's format");
-bool gTone, gPcm, gFilled, gMapped, gDownOk = true;
+bool gOut, gTone, gPcm, gFilled, gMapped, gDownOk = true;
 volatile uint8_t *gBuffer;      // kBufferPa, normal non-cacheable; set once, never unmapped
 vm_offset_t gSmmu;
 uint32_t gHandle, gSent, gDone, gBad;
@@ -94,6 +98,7 @@ void dspState(void *, int up) {
 }
 void dspReceive(void *, const uint8_t *data, uint32_t length) {
     IOLockLock(gLock);
+    IOLockWakeup(gLock, &gCount, true);
     if (gCount < kRing) {
         auto &slot = gRing[(gHead + gCount) % kRing];
         slot.length = length < kMessage ? length : kMessage;
@@ -125,8 +130,14 @@ bool nextAnswer(ArAnswer &a, uint64_t end) {
             gts8_graph_stats[3] = int32_t(a.opcode);
             return true;
         }
-        if (dspGone() || nowMs() >= end) return false;
-        IOSleep(5);
+        const uint64_t now = nowMs();
+        if (dspGone() || now >= end) return false;
+        // Until the next message; at most 100 ms, to look at the DSP's state.
+        uint64_t deadline;
+        clock_interval_to_deadline((uint32_t)(end - now < 100 ? end - now : 100), kMillisecondScale, &deadline);
+        IOLockLock(gLock);
+        if (!gCount) IOLockSleepDeadline(gLock, &gCount, deadline, THREAD_UNINT);
+        IOLockUnlock(gLock);
     }
 }
 void unexpected(const ArAnswer &a) {
@@ -356,6 +367,159 @@ bool play() {
     return !why && (gTone ? toneOn && gts8_tone_state() == 1 && gDone == gSent : gDone == kPeriods) && !gBad && pace;
 }
 
+volatile bool gHoldStart;
+// ---- the speaker output (bit 256): the graphs stay open, and run only while macOS plays ----
+constexpr uint32_t kOutFlight = 6, kIdleMs = 8000, kStartMs = 4000, kAmpsMs = 2500;
+static_assert(SPK_PERIOD == kPeriodFrames && SPK_RATE == kRate && SPK_SPEAKERS == AR_TDM_SLOTS && kOutFlight < kSlots && kOutFlight < 8, "the output's format");
+int32_t *gRingOut;
+IOLock *gSpkLock;
+// gEngine: 0 stopped, 1 asked to start, 2 running. Changed under gSpkLock; the device's calls wait on it.
+volatile int gEngine;
+volatile uint32_t gRingPos, gVolume = 65536, gMuted;
+Gts8SpkStamp gStamp;
+void *gStampContext;
+SpkState gSpk;
+unsigned gLeft;
+uint64_t gLine, gPeriodTicks;                     // the time line of the periods: smooth, where the DSP's answers are not
+uint32_t gUnderruns, gResyncs, gBroken;
+
+void engineState(int s) {IOLockLock(gSpkLock); gEngine = s; IOLockWakeup(gSpkLock, (void *)&gEngine, false); IOLockUnlock(gSpkLock);}
+// A start that still waits is answered; one that gave up in the meantime stays stopped.
+void engineStarted() {IOLockLock(gSpkLock); if (gEngine == 1) gEngine = 2; IOLockWakeup(gSpkLock, (void *)&gEngine, false); IOLockUnlock(gSpkLock);}
+
+// Takes one period out of the ring (or silence) at time now, and gives macOS the time stamps of frame 0.
+void takePeriod(int32_t *to, uint64_t now) {
+    const int64_t late = (int64_t)(now - gLine);
+    const int64_t far = (int64_t)(6 * gPeriodTicks);
+    if (late > far || late < -far) {gLine = now; ++gResyncs;}   // the sound stopped for a while: a new line
+    else gLine += late / 64;                                     // a slow follow: the interface's clock against the host's
+    if (gEngine == 1 && !gHoldStart) {
+        gRingPos = 0;
+        bzero(gRingOut, SPK_RING * 2 * sizeof(int32_t));
+        gStamp(gStampContext, 0, gLine);
+        engineStarted();
+    }
+    if (gEngine == 2) {
+        int32_t *from = gRingOut + 2 * gRingPos;
+        memcpy(to, from, SPK_PERIOD * 2 * sizeof(int32_t));
+        bzero(from, SPK_PERIOD * 2 * sizeof(int32_t));          // what is not written again is silence, never the old sound
+        const uint32_t next = gRingPos + SPK_PERIOD;
+        gRingPos = next == SPK_RING ? 0 : next;
+        if (next == SPK_RING) gStamp(gStampContext, 1, gLine + gPeriodTicks);
+    } else {
+        bzero(to, SPK_PERIOD * 2 * sizeof(int32_t));
+    }
+    gLine += gPeriodTicks;
+}
+
+bool sendPeriod(uint64_t now) {
+    static int32_t in[SPK_PERIOD * 2];             // only this thread
+    static int16_t period[SPK_PERIOD * SPK_SPEAKERS];
+    takePeriod(in, now);
+    // Until the amplifiers have settled nothing but silence goes out.
+    spk_process(&gSpk, in, period, SPK_PERIOD, gMuted || gts8_spk_amps_state() != Gts8AmpsOn ? 0 : gVolume, gLeft);
+    const uint32_t slot = gSent % kSlots;
+    volatile int16_t *to = reinterpret_cast<volatile int16_t *>(gBuffer + kPage + slot * kPage);
+    for (uint32_t i = 0; i < SPK_PERIOD * SPK_SPEAKERS; ++i) to[i] = period[i];
+    __asm__ volatile("dsb sy" ::: "memory");
+    if (!spk_within_cap(to, SPK_PERIOD)) {LOG("out: period %u is above the cap: not sent", gSent); return false;}
+    uint8_t b[GPR_MAX_PACKET];
+    const uint32_t n = ar_write(b, sizeof b, kPort, kTokenBase + gSent, kDspData + slot * kPage, gHandle, kPeriodBytes);
+    if (!n || gts8_adsp_send(gChannel, b, n)) {LOG("out: period %u not sent (queue)", gSent); return false;}
+    ++gSent;
+    return true;
+}
+
+// Clock, graphs and amplifiers up; periods until macOS has been silent for kIdleMs; all down again. False: the DSP cannot be used any more.
+bool playOutput() {
+    uint8_t b[GPR_MAX_PACKET];
+    if (!smmuStill()) {LOG("out: the SMMU pass-through is gone"); return false;}
+    if (!(gClock = command("out: TDM bit clock", AR_OP_PRM_REQUEST, b, ar_prm_clock_attr(b, sizeof b, kPort, ++gToken, AR_CLK_PRI_TDM_IBIT, kBitClock, kClockAttribute))) ||
+        !graph("out: prepare TDM device", AR_OP_GRAPH_PREPARE, AR_SG_SPEAKER) || !graph("out: prepare stream", AR_OP_GRAPH_PREPARE, AR_SG_PLAY) ||
+        !(gDeviceOn = graph("out: start TDM device", AR_OP_GRAPH_START, AR_SG_SPEAKER)) || !(gStreamOn = graph("out: start stream", AR_OP_GRAPH_START, AR_SG_PLAY)))
+        return false;
+    gSent = gDone = gBad = gUnderruns = gResyncs = 0;
+    gMaxGapUs = 0;
+    spk_reset(&gSpk);
+    const uint64_t start = nowMs();
+    uint64_t moved = start, lastUse = start;
+    const char *why = nullptr;
+    gts8_spk_beat();
+    bool asked = false;
+    gLine = mach_absolute_time();
+    while (!why) {
+        // A start request waits here until the amplifiers have settled, so that the first sound is heard whole.
+        const int amps = gts8_spk_amps_state();
+        if (gDone < kSettle) gLine = mach_absolute_time();       // the DSP fills its own queue first: the pace comes after that
+        const bool settled = gDone >= kSettle && (amps == Gts8AmpsOn || amps == Gts8AmpsFault || amps == Gts8AmpsHot || nowMs() - start > kAmpsMs);
+        gHoldStart = !settled;
+        if (gSent && gSent == gDone) ++gUnderruns;
+        while (gSent - gDone < kOutFlight && !why) if (!sendPeriod(mach_absolute_time())) why = "a period could not be sent";
+        if (why) break;
+        if (!asked && gDone >= 10) {asked = true; gts8_spk_amps_want(1);}   // 100 ms of periods have come back: the clock runs
+        ArAnswer a;
+        const uint32_t before = gDone;
+        if (nextAnswer(a, nowMs() + 100)) {if (a.opcode == AR_OP_WRITE_DONE) returned(a); else unexpected(a);}
+        if (gDone != before) {moved = nowMs(); gts8_spk_beat();}
+        if (gEngine > 0) lastUse = nowMs();
+        if (dspGone()) {gDead = true; why = "the DSP went away";}
+        else if (gBad) why = "a bad return";
+        else if (nowMs() - moved > 1000) why = "no period came back for 1 s";
+        else if (nowMs() - lastUse > kIdleMs) break;
+    }
+    gHoldStart = true;                                // a start that comes now is taken up by the next run
+    // The amplifiers first; the watchdog has them off if this takes too long, because no more periods come back.
+    gts8_spk_amps_want(0);
+    for (const uint64_t end = nowMs() + 1500; nowMs() < end;) {
+        const int s = gts8_spk_amps_state();
+        if (s != Gts8AmpsOn && s != Gts8AmpsStarting) break;
+        if (why) {IOSleep(10); continue;}
+        while (gSent - gDone < kOutFlight) if (!sendPeriod(mach_absolute_time())) {why = "a period could not be sent"; break;}
+        ArAnswer a;
+        if (nextAnswer(a, nowMs() + 20) && a.opcode == AR_OP_WRITE_DONE) {returned(a); gts8_spk_beat();}
+    }
+    for (const uint64_t drain = nowMs() + 500; !gDead && gDone < gSent && nowMs() < drain;) {
+        ArAnswer a;
+        if (nextAnswer(a, drain)) {if (a.opcode == AR_OP_WRITE_DONE) returned(a); else unexpected(a);}
+    }
+    LOG("out: %llu ms, %u periods, %u returned, %u bad, %u underruns, %u resyncs, longest gap %llu us, peak %d of %d, %u clipped%s%s",
+        (unsigned long long)(nowMs() - start), gSent, gDone, gBad, gUnderruns, gResyncs, (unsigned long long)gMaxGapUs, gSpk.peak, SPK_PEAK, gSpk.clipped,
+        why ? "; ended: " : "", why ? why : "");
+    bool ok = !why && !gDead;
+    if (gStreamOn) ok &= graph("out: stop stream", AR_OP_GRAPH_STOP, AR_SG_PLAY);
+    if (gDeviceOn) ok &= graph("out: stop TDM device", AR_OP_GRAPH_STOP, AR_SG_SPEAKER);
+    ok &= command("out: release the TDM bit clock", AR_OP_PRM_RELEASE, b, ar_prm_clock_attr(b, sizeof b, kPort, ++gToken, AR_CLK_PRI_TDM_IBIT, 0, kClockAttribute));
+    gStreamOn = gDeviceOn = gClock = false;
+    return ok;
+}
+
+// The DSP is gone: macOS keeps a device that takes its samples in time and plays nothing, so that no program waits for it for ever.
+void playNothing() {
+    static int32_t in[SPK_PERIOD * 2];
+    gHoldStart = false;
+    gLine = mach_absolute_time();
+    while (gEngine > 0) {
+        while ((int64_t)(mach_absolute_time() - gLine) >= 0) takePeriod(in, gLine);
+        IOSleep(10);
+    }
+}
+
+// The path has been opened and tried (bringUp): the device goes to macOS, and this thread serves it. Idle, it sleeps without a deadline.
+void serveOutput() {
+    gts8_spk_publish();
+    for (;;) {
+        IOLockLock(gSpkLock);
+        while (gEngine <= 0) IOLockSleep(gSpkLock, (void *)&gEngine, THREAD_UNINT);
+        IOLockUnlock(gSpkLock);
+        if (!gBroken && !playOutput()) {
+            gBroken = 1;
+            gts8_spk_amps_want(0);
+            LOG("out: the sound path is broken until the restart; the device stays, silent");
+        }
+        if (gBroken) playNothing();
+    }
+}
+
 void takeDown() {
     uint8_t b[GPR_MAX_PACKET];
     if (gStreamOn) gDownOk &= graph("stop stream", AR_OP_GRAPH_STOP, AR_SG_PLAY);
@@ -430,6 +594,38 @@ bool bringUp() {
     return true;
 }
 
+// Everything the output needs, once: the buffer, the SMMU, the two graphs, the buffer's map, the amplifiers' thread. Nothing plays.
+bool openOutput() {
+    uint8_t b[GPR_MAX_PACKET];
+    const ArFormat f = {kRate, 16, AR_TDM_SLOTS};
+    step(3);
+    unsigned rotate = 0;
+    PE_parse_boot_argn("gts8-rotate", &rotate, sizeof rotate);
+    gLeft = spk_left_slots(rotate);
+    nanoseconds_to_absolutetime(kPeriodUs * 1000ull, &gPeriodTicks);
+    gRingOut = static_cast<int32_t *>(IOMallocData(SPK_RING * 2 * sizeof(int32_t)));
+    gSpkLock = IOLockAlloc();
+    if (!gRingOut || !gSpkLock || !gPeriodTicks) return false;
+    bzero(gRingOut, SPK_RING * 2 * sizeof(int32_t));
+    if (gts8_spk_amps_init()) {LOG("out: the amplifiers' thread did not start"); return false;}
+    if (!setupBuffer() || !setupSmmu()) return false;
+    step(4);
+    gts8_audio_announce("the speaker output's graphs (opened once; the amplifiers stay in reset until something plays)");
+    if (!(gClock = command("out: TDM bit clock", AR_OP_PRM_REQUEST, b, ar_prm_clock_attr(b, sizeof b, kPort, ++gToken, AR_CLK_PRI_TDM_IBIT, kBitClock, kClockAttribute))) ||
+        !(gDevice = command("out: open TDM device", AR_OP_GRAPH_OPEN, b, ar_open_speaker_device(b, sizeof b, kPort, ++gToken))) ||
+        !command("out: configure TDM device", AR_OP_SET_CFG, b, ar_config_speaker_device(b, sizeof b, kPort, ++gToken, &f)) ||
+        !(gStream = command("out: open stream", AR_OP_GRAPH_OPEN, b, ar_open_playback_stream(b, sizeof b, kPort, ++gToken))) ||
+        !command("out: configure stream", AR_OP_SET_CFG, b, ar_config_playback_stream(b, sizeof b, kPort, ++gToken, &f)) ||
+        !command("out: configure shared memory endpoint", AR_OP_SET_CFG, b, ar_config_playback_shmem(b, sizeof b, kPort, ++gToken, &f)) ||
+        !(gMapped = command("out: map the PCM buffer", AR_OP_MEM_MAP, b, ar_map(b, sizeof b, kPort, ++gToken, kDspData, kDataBytes))) ||
+        !command("out: release the TDM bit clock", AR_OP_PRM_RELEASE, b, ar_prm_clock_attr(b, sizeof b, kPort, ++gToken, AR_CLK_PRI_TDM_IBIT, 0, kClockAttribute)))
+        return false;
+    gClock = false;
+    step(9);
+    LOG("out: open; left plays in slots %x, cap %d of 32768, low cut %u Hz, %u periods in flight", gLeft, SPK_PEAK, SPK_LOW_CUT_HZ, kOutFlight);
+    return true;
+}
+
 void graphThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "gts8-graph");
     step(1);
@@ -441,6 +637,13 @@ void graphThread(void *, wait_result_t) {
     step(2);
     gts8_audio_announce("the DSP's packet router (GPR on adsp_apps: a readiness question)");
     if (!ready()) {step(-2); LOG("ended before any graph command"); return;}
+    if (gOut) {
+        if (openOutput()) {serveOutput();}
+        LOG("out: the speaker output could not be opened: no device");
+        takeDown();
+        step(-gts8_graph_stats[0]);
+        return;
+    }
     const bool ok = bringUp();
     const int reached = gts8_graph_stats[0];
     takeDown();
@@ -452,11 +655,12 @@ void graphThread(void *, wait_result_t) {
 }  // namespace
 
 // Gts8Audio.cpp calls this right after gts8_adsp_start: the channel has to be registered before the DSP opens it.
-extern "C" void gts8_graph_start(bool pcm, bool tone) {
+extern "C" void gts8_graph_start(bool pcm, bool tone, bool out) {
     static bool started;
     if (started) return;
     started = true;
-    gTone = pcm && tone;
+    gOut = out;
+    gTone = pcm && tone && !out;
     gPcm = pcm;
     gLock = IOLockAlloc();
     static const Gts8AdspClient client = {dspState, dspReceive};
@@ -465,3 +669,25 @@ extern "C" void gts8_graph_start(bool pcm, bool tone) {
     if (!gChannel || kernel_thread_start(graphThread, nullptr, &thread) != KERN_SUCCESS) {step(-1); LOG("no channel or thread"); return;}
     thread_deallocate(thread);
 }
+
+// ---- the device's side of the speaker output (Gts8SpeakerDevice.cpp) ----
+extern "C" int32_t *gts8_spk_ring(void) {return gRingOut;}
+extern "C" uint32_t gts8_spk_position(void) {return gRingPos;}
+extern "C" void gts8_spk_volume(int value) {gVolume = spk_volume(value);}
+extern "C" void gts8_spk_mute(int muted) {gMuted = muted ? 1 : 0;}
+extern "C" int gts8_spk_start(Gts8SpkStamp stamp, void *context) {
+    uint64_t deadline;
+    clock_interval_to_deadline(kStartMs, kMillisecondScale, &deadline);
+    IOLockLock(gSpkLock);
+    gStamp = stamp;
+    gStampContext = context;
+    gEngine = 1;
+    IOLockWakeup(gSpkLock, (void *)&gEngine, false);
+    while (gEngine == 1 && IOLockSleepDeadline(gSpkLock, (void *)&gEngine, deadline, THREAD_UNINT) == THREAD_AWAKENED) {}
+    const bool ok = gEngine == 2;
+    if (!ok) gEngine = 0;
+    IOLockUnlock(gSpkLock);
+    if (!ok) LOG("out: macOS's start was not answered in %u ms", kStartMs);
+    return ok ? 0 : -1;
+}
+extern "C" void gts8_spk_stop(void) {engineState(0);}

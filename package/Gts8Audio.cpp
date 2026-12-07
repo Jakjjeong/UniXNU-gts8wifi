@@ -29,6 +29,7 @@
 //      data and taken down. The amplifiers stay in reset.
 //  64  with 32: 5 s of silent PCM through that graph from a fixed low DRAM buffer, SMMU stream 0x1801 in pass-through (opt-in).
 // 128  with 1, 16, 32 and 64: the speaker test (Gts8AmpTone.cpp; opt-in, AUDIBLE): one quiet 0.3 s tone per speaker, one at a time.
+// 256  with 1 and 16: the speakers as a macOS output device (Gts8SpeakerDevice.cpp; opt-in, AUDIBLE); bits 32, 64 and 128 are then not run.
 #include <stdint.h>
 #include <stddef.h>
 #include <IOKit/IOLib.h>
@@ -86,7 +87,7 @@ extern "C" void gts8_audio_announce(const char *what) {
     for (unsigned i = 0; i < 100 && gts8_log_sequence < want; ++i) IOSleep(200);
 }
 extern "C" void gts8_adsp_start(void);   // Gts8Adsp.cpp
-extern "C" void gts8_graph_start(bool pcm, bool tone);  // Gts8AudioGraph.cpp
+extern "C" void gts8_graph_start(bool pcm, bool tone, bool out);  // Gts8AudioGraph.cpp
 namespace {
 void announce(const char *what) {gts8_audio_announce(what);}
 
@@ -146,14 +147,17 @@ void smmuWr(void *ctx, unsigned o, uint32_t v) {wr(reinterpret_cast<vm_offset_t>
 
 // M_IRQ status | DMA status << 24, bit 23 on timeout (200 ms). Good: bit 0 (M_CMD_DONE) and no error bit.
 constexpr uint32_t kErrBits = (1u << 23) | (1u << 1) | (1u << 2) | (1u << 3) | (1u << 5) | (1u << 10) | (1u << 11) | (1u << 12);
+bool gYield;
 uint32_t waitXfer(uint32_t dmaStat, uint32_t dmaClr) {
     uint32_t m = 0, d = 0;
-    for (unsigned i = 0; i < 20000; ++i) {
+    const unsigned limit = gYield ? 200 : 20000;
+    for (unsigned i = 0; i < limit; ++i) {
+        if (gYield) IOSleep(1);
         m |= rd(se, M_IRQ_STATUS);
         d |= rd(se, dmaStat);
         if ((m & ((1u << 1) | (1u << 2) | (1u << 3) | (1u << 5))) || ((m & 1u) && (d & 1u))) break;
-        if (i == 19999) m |= 1u << 23;
-        IODelay(10);
+        if (i == limit - 1) m |= 1u << 23;
+        if (!gYield) IODelay(10);
     }
     wr(se, M_IRQ_CLEAR, 0xffffffff);
     wr(se, dmaClr, 0xffffffff);
@@ -345,14 +349,18 @@ void audioThread(void *, wait_result_t) {
     // After the root mount (at most 120 s) and 30 s more, when the boot's own first accesses are over and the log thread runs.
     for (unsigned i = 0; i < 1200 && !rootvnode; ++i) IOSleep(100);
     IOSleep(30000);
-    LOG("start (gts8-aud=%u: 1 amplifier IDs, 2 ADSP state, 4 LPASS read, 8 keep reset released, 16 ADSP boot + GLINK, 32 TDM graph, 64 silent PCM, 128 speaker test)", gBits);
+    LOG("start (gts8-aud=%u: 1 amplifier IDs, 2 ADSP state, 4 LPASS read, 8 keep reset released, 16 ADSP boot + GLINK, 32 TDM graph, 64 silent PCM, 128 speaker test, 256 speaker output)", gBits);
     if (gBits & 2) adspSurvey();
     if (gBits & 1) ampsProbe();
     if (gBits & 4) lpassProbe();
     if (gBits & 16) gts8_adsp_start();   // its own thread; its lines are gts8-audio: adsp:
-    if ((gBits & 128) && ((gBits & (1 | 8 | 16 | 32 | 64)) != (1 | 16 | 32 | 64) || gts8_audio_stats[1] != 0xf)) {
+    if (gBits & 256) {
+        if ((gBits & (1 | 8 | 16)) != (1 | 16) || gts8_audio_stats[1] != 0xf)
+            LOG("out: bit 256 needs bits 1 and 16, refuses 8, and needs all four amplifiers to have answered (%x): nothing is started", gts8_audio_stats[1]);
+        else gts8_graph_start(true, false, true);
+    } else if ((gBits & 128) && ((gBits & (1 | 8 | 16 | 32 | 64)) != (1 | 16 | 32 | 64) || gts8_audio_stats[1] != 0xf)) {
         LOG("tone: bit 128 needs bits 1, 16, 32 and 64, refuses 8, and needs all four amplifiers to have answered (%x): nothing is started", gts8_audio_stats[1]);
-    } else if ((gBits & 32) && (gBits & 16) && !(gBits & 8)) gts8_graph_start(gBits & 64, gBits & 128);
+    } else if ((gBits & 32) && (gBits & 16) && !(gBits & 8)) gts8_graph_start(gBits & 64, gBits & 128, false);
     else if (gBits & (32 | 64)) LOG("graph: bit 32 needs bit 16, bit 64 needs both, and bit 8 is refused (the amplifiers must stay in reset): not started");
     LOG("done; amplifiers %x, ADSP %x", gts8_audio_stats[1], gts8_audio_stats[6]);
     thread_terminate(current_thread());
@@ -365,6 +373,13 @@ extern "C" int gts8_amp_read(uint8_t address, uint32_t reg, uint32_t *value) {
     return dmaVirt && se && ampRead(address, reg, value, &status) ? 0 : -1;
 }
 extern "C" int gts8_amp_write(uint8_t address, uint32_t reg, uint32_t value) {return dmaVirt && se && ampWrite(address, reg, value) ? 0 : -1;}
+
+extern "C" void gts8_amp_bus_yield(int yield) {gYield = yield != 0;}
+extern "C" int gts8_amp_bus_fast(void) {
+    if (!dmaVirt || !se) return -1;
+    wr(se, M_CLK_CFG, (2u << 4) | 1); wr(se, SCL_CNT, (5u << 20) | (11u << 10) | 22u);   // i2c-qcom-geni.c, 19.2 MHz; as Gts8TouchProbe.cpp
+    return 0;
+}
 
 // The late display probe (LegacyDisplayProbe27.cpp) calls this; the work runs on its own thread.
 extern "C" void gts8_audio_start(void) {

@@ -15,7 +15,7 @@ enum {FakeRegs = 64};
 typedef struct {uint32_t reg[FakeRegs], value[FakeRegs]; unsigned count;} FakeAmp;
 static FakeAmp fake[4];
 static unsigned fakeOps, fakeAudible;             /* operations; a bit per amplifier that was ever unmuted and on */
-static int fakeFailAt = -1, fakeNoLock;           /* the operation that fails; a PLL that never locks */
+static int fakeFailAt = -1, fakeNoLock, fakeMany;           /* the operation that fails; a PLL that never locks; several amplifiers may be on */
 static uint32_t fakeStuckReg = 0xffffffff, fakeStuckValue;
 
 static uint32_t *fakeReg(unsigned amp, uint32_t reg)
@@ -47,7 +47,7 @@ static void fakeInvariants(void)
         }
         if (fakeOn(a)) {++on; fakeAudible |= 1u << a; CHECK((*fakeReg(a, 0x4820) & 0x3f) == a && (*fakeReg(a, 0x4c00) & 0x7f) == 8);}
     }
-    CHECK(on <= 1 && powered <= 1);
+    CHECK(fakeMany || (on <= 1 && powered <= 1));
 }
 static int fakeRead(void *c, uint8_t address, uint32_t reg, uint32_t *value)
 {
