@@ -1684,6 +1684,10 @@ void Gts8Battery::publish(const BattSnap &s) {
     setBatteryInstalled(true);
     setExternalConnected(s.input);
     setExternalChargeCapable(s.input);
+    // powerd lets the percentage rise only while AppleRawExternalConnected is true (or within 60 s of its change); without the key it
+    // keeps the lower old value, so macOS followed the battery down but not up (v149: registry 27 -> 35 %, the user saw no change).
+    // Read in the iOS 27.2 powerd (0x10000a1b0); the macOS 27.3 powerd is not on disk here. ExternalConnected does not stand in for it.
+    flag("AppleRawExternalConnected", s.input);
     setIsCharging(s.charging);
     setAtWarnLevel(false);
     setAtCriticalLevel(false);
