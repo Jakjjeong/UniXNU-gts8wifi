@@ -18,6 +18,10 @@ int main(void) {
     CHECK(rndis_next(b, 513, &at, &f, &l) == 1 && l == 468 && rndis_next(b, 513, &at, &f, &l) == 0);
     static const uint8_t c[] = {9,2,62,0,2,1,0,0x80,50, 9,4,0,0,1,224,1,3,0, 5,0x24,0,0x10,1, 7,5,0x82,3,8,0,9, 9,4,1,0,2,10,0,0,0, 7,5,0x81,2,0,2,0, 7,5,1,2,0,2,0};
     CHECK(rndis_endpoints(c, sizeof c, 1, &in, &out, &p) && in == 0x81 && out == 1 && p == 512 && !rndis_endpoints(c, sizeof c, 0, &in, &out, &p));
+    CHECK(rndis_notify(c, sizeof c, 0, &p) == 0x82 && p == 8 && !rndis_notify(c, sizeof c, 1, &p));
+    uint8_t mac[6]; CHECK(rndis_make_query(b, 9, RNDIS_OID_ADDRESS) == 28);
+    memset(b, 0, 30); rndis_put(b + 16, 6); rndis_put(b + 20, 16); memcpy(b + 24, "\x02\x11\x22\x33\x44\x55", 6);
+    CHECK(rndis_address(b, 30, mac) && mac[5] == 0x55 && !rndis_address(b, 29, mac)); b[24] = 3; CHECK(!rndis_address(b, 30, mac));
     srand(1);
     for (int r = 0; r < 2000000; ++r) {                        /* anything from the phone: no read outside the transfer */
         uint32_t size = (uint32_t)rand() % 200; uint8_t *x = malloc(size ? size : 1);
@@ -25,7 +29,7 @@ int main(void) {
         if (size >= 60) {rndis_put(x, 1); rndis_put(x + 4, 44 + (uint32_t)rand() % 160); rndis_put(x + 8, (uint32_t)rand() % 60); rndis_put(x + 12, (uint32_t)rand() % 160); if (!(rand() % 9)) rndis_put(x + 8 + 4 * (rand() % 2), 0xfffffff0u + (uint32_t)rand() % 16);}
         at = 0; int steps = 0;
         while (rndis_next(x, size, &at, &f, &l) == 1) {CHECK(f <= size && l <= size - f && l >= 14 && ++steps < 100); volatile uint8_t sum = 0; for (uint32_t i = 0; i < l; ++i) sum = (uint8_t)(sum + x[f + i]);}
-        rndis_endpoints(x, size, 1, &in, &out, &p); rndis_answer(x, size, 2, 1); rndis_max_transfer(x, size);
+        rndis_endpoints(x, size, 1, &in, &out, &p); rndis_answer(x, size, 2, 1); rndis_max_transfer(x, size); rndis_notify(x, size, 0, &p); rndis_address(x, size, mac);
         free(x);
     }
     puts("PASS gts8 rndis");

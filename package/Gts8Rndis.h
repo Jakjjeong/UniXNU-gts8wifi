@@ -9,11 +9,13 @@
 
 #define RNDIS_PACKET 1u
 #define RNDIS_INITIALIZE 2u
+#define RNDIS_QUERY 4u
 #define RNDIS_SET 5u
 #define RNDIS_INDICATE 7u
 #define RNDIS_KEEPALIVE 8u
 #define RNDIS_COMPLETE 0x80000000u
 #define RNDIS_OID_FILTER 0x0001010eu
+#define RNDIS_OID_ADDRESS 0x01010101u /* 802.3 permanent address: the one the phone gives its host */
 #define RNDIS_FILTER 0x0fu            /* directed, multicast, all multicast, broadcast */
 #define RNDIS_HEADER 44u
 #define RNDIS_FRAME_MIN 14u
@@ -33,6 +35,20 @@ static inline uint32_t rndis_make_set(uint8_t *b, uint32_t id, uint32_t oid, uin
     const uint32_t w[8] = {RNDIS_SET, 32, id, oid, 4, 20, 0, value};   /* the offset counts from the request id */
     for (unsigned i = 0; i < 8; ++i) rndis_put(b + 4 * i, w[i]);
     return 32;
+}
+static inline uint32_t rndis_make_query(uint8_t *b, uint32_t id, uint32_t oid) {
+    const uint32_t w[7] = {RNDIS_QUERY, 28, id, oid, 0, 20, 0};
+    for (unsigned i = 0; i < 7; ++i) rndis_put(b + 4 * i, w[i]);
+    return 28;
+}
+/* From a good query answer: a usable unicast Ethernet address. */
+static inline int rndis_address(const uint8_t *b, uint32_t n, uint8_t out[6]) {
+    if (n < 24 || rndis_get(b + 16) < 6) return 0;
+    const uint32_t offset = rndis_get(b + 20);
+    if (offset > n - 8 || n - 8 - offset < 6) return 0;
+    const uint8_t *a = b + 8 + offset;
+    memcpy(out, a, 6);
+    return !(a[0] & 1) && (a[0] | a[1] | a[2] | a[3] | a[4] | a[5]);
 }
 /* The answer to request type/id: 0 ok, 1 another message (read on), -1 refused or malformed. */
 static inline int rndis_answer(const uint8_t *b, uint32_t n, uint32_t type, uint32_t id) {
@@ -70,6 +86,18 @@ static inline int rndis_next(const uint8_t *b, uint32_t n, uint32_t *at, uint32_
         *length = bytes;
         *at += size;
         if (bytes >= RNDIS_FRAME_MIN && bytes <= RNDIS_FRAME_MAX) return 1;
+    }
+    return 0;
+}
+/* The interrupt-in endpoint of interface number, setting 0; 0 when there is none. */
+static inline uint8_t rndis_notify(const uint8_t *c, uint32_t total, uint8_t number, uint16_t *packet) {
+    int here = 0;
+    for (uint32_t i = 0; i + 2 <= total && c[i] >= 2 && c[i] <= total - i; i += c[i]) {
+        if (c[i + 1] == 4 && c[i] >= 9) here = c[i + 2] == number && c[i + 3] == 0;
+        else if (here && c[i + 1] == 5 && c[i] >= 7 && (c[i + 3] & 3) == 3 && c[i + 2] & 0x80) {
+            *packet = (uint16_t)((c[i + 4] | c[i + 5] << 8) & 0x7ff);
+            return c[i + 2];
+        }
     }
     return 0;
 }
