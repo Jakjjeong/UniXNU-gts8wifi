@@ -93,6 +93,12 @@ platform seed `UNIXNU_UNIQUE_CHIP_ID` and a Data seed:
 scripts/package.sh --os ios-27.0.1-24A446 --uefi ../uefi-sheng
 ```
 
+## macOS account (Galaxy Tab S8)
+
+The macOS account (short name, full name, password), the screen lock and the language are chosen by whoever builds the
+image: set the `UNIXNU_ACCOUNT_PASSWORD` secret, then run `.github/workflows/macos-roots.yml` with your inputs. See
+[docs/macos-data-seed.md](docs/macos-data-seed.md).
+
 ## CI
 
 `.github/workflows/macos.yml` runs resolve + `build kernel` + prelink on a
