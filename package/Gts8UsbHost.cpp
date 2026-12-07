@@ -884,6 +884,9 @@ void vbusPoll() {
 //                   0 normal 5 V charging as above (1500 mA, also stepped down by heat); 2 as 1 plus the 9 V fixed PDO while the
 //                   heat step is 1000 mA or more (CHGIN_ILIM for the battery plus 5 W, <= 1650 mA). Fast only while the battery temperature
 //                   is validated (below) and 15-38 C; otherwise normal.
+//  gts8-chg-warm=1  (default 0) a warmer board below the 1500 mA step only: 1500 mA kept until ap 50.5 / chg 73 C, 1000 mA until
+//                   ap 52 / chg 75 C, 500 mA from there, back up 1.0 C (not 1.5 C) below. Every other limit is the same (v143b: 9 V
+//                   sat at the 1000 mA step with ap 48.7 C, just above the normal profile's 47.5 C return).
 // Heat steps (v114: CHG_CC 2500 / ILIM 3000 at 5 V gave +1.6 A but chg_thm 65 -> 71 C and ap_therm 44 -> 50 C with the battery at
 // 32 C: the heat is the charger IC's and the board's). The allowed CHG_CC follows ap_therm and chg_thm: 2500 mA up to ap 42 /
 // chg 64 C, falling linearly to 1500 mA at ap 46 / chg 68 C; 1500 mA (v113's comfortable charge, ap 44-47 / chg 61-65 C) is the
@@ -914,7 +917,7 @@ struct BattSnap {
 BattSnap gBatt;                 // written by battTick under gBattLock, read by battThread
 IOLock *gBattLock;
 volatile bool gStaticDone;      // the late static initialisers ran (Gts8Battery's metaclass exists)
-unsigned gBattOn = 1, gChgMode = 1, gGuardOn = 1, gNormalOn = 1;
+unsigned gBattOn = 1, gChgMode = 1, gGuardOn = 1, gNormalOn = 1, gWarm;
 
 // ---- PMK8350 ADC7 over SPMI ----
 constexpr uint64_t kSpmiCnfgPa = 0x0c42d000, kSpmiChnlsPa = 0x0c500000;
@@ -1159,7 +1162,8 @@ int heatCapOne(int t, int full, int norm, int low, int min) {
 }
 int heatCap(int ap, int chg) {
     const bool apOk = ap != kNoTemp && ap > 0 && ap < 1000, chgOk = chg != kNoTemp && chg > 0 && chg < 1000;
-    int a = apOk ? heatCapOne(ap, 420, 460, 490, 510) : 1500, c = chgOk ? heatCapOne(chg, 640, 680, 720, 750) : 1500;
+    int a = apOk ? heatCapOne(ap, 420, 460, gWarm ? 505 : 490, gWarm ? 520 : 510) : 1500,
+        c = chgOk ? heatCapOne(chg, 640, 680, gWarm ? 730 : 720, 750) : 1500;
     if (!apOk && !chgOk) a = c = 1500;
     const int v = a < c ? a : c;
     return v / 250 * 250;
@@ -1367,7 +1371,8 @@ void battTick() {
             // Heat step: down at once to what the readings allow, up one 250 mA step per 30 s if 1.5 C cooler readings allow it.
             const int ap = gts8_ap_therm_x10, chg = n.chgX10;
             const int top = gFast ? kFastCcMa : kNormalCcMa;
-            const int down = heatCap(ap, chg), up = heatCap(ap == kNoTemp ? ap : ap + 15, chg == kNoTemp ? chg : chg + 15);
+            const int down = heatCap(ap, chg), back = gWarm && gHeatCc + 250 <= kNormalCcMa ? 10 : 15,
+                      up = heatCap(ap == kNoTemp ? ap : ap + back, chg == kNoTemp ? chg : chg + back);
             const int before = gHeatCc;
             const char *why = nullptr;
             gHeatCool = gHeatCc && gThmAp.fresh && gThmChg.fresh && gThmBat.fresh && up >= gHeatCc + 250 ? gHeatCool + 1 : 0;
@@ -3319,10 +3324,13 @@ void usbThread(void *, wait_result_t) {
     PE_parse_boot_argn("gts8-chg", &gChgMode, sizeof gChgMode);
     PE_parse_boot_argn("gts8-chg-guard", &gGuardOn, sizeof gGuardOn);
     PE_parse_boot_argn("gts8-chg-normal", &gNormalOn, sizeof gNormalOn);
+    PE_parse_boot_argn("gts8-chg-warm", &gWarm, sizeof gWarm);
+    if (gWarm != 1) gWarm = 0;
     if (gChgMode > 2) gChgMode = 1;
     if (i2c == 1 && gBattOn && (gBattLock = IOLockAlloc())) {
         const bool adc = adcInit();
-        BLOG("start: gts8-chg=%u (0 normal 5 V, 1 adaptive fast 5 V, 2 also 9 V PD), gts8-chg-normal=%u, gts8-chg-guard=%u, thermistors %s", gChgMode, gNormalOn, gGuardOn,
+        BLOG("start: gts8-chg=%u (0 normal 5 V, 1 adaptive fast 5 V, 2 also 9 V PD), gts8-chg-normal=%u, gts8-chg-guard=%u, heat profile %s, thermistors %s", gChgMode, gNormalOn, gGuardOn,
+             gWarm ? "WARM (gts8-chg-warm=1: 1500 mA to ap 50.5 / chg 73 C, 1000 mA to 52 / 75 C)" : "normal (1500 mA to ap 49 / chg 72 C, 1000 mA to 51 / 75 C)",
              adc ? "on the PMK8350 ADC" : "NOT readable (no guard, no faster charging)");
         thread_t bt = THREAD_NULL;
         if (kernel_thread_start(battThread, nullptr, &bt) == KERN_SUCCESS) thread_deallocate(bt);
