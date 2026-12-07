@@ -10,29 +10,14 @@
 #include <libkern/OSKextLib.h>
 #include <libkern/c++/OSMetaClass.h>
 #include <kern/thread.h>
-#ifndef TARGET_OS_OSX
-#define TARGET_OS_OSX 1
-#endif
-#ifndef TARGET_CPU_ARM64
-#define TARGET_CPU_ARM64 1                  // the family's last virtual method exists on ARM Macs only
-#endif
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 #pragma clang diagnostic ignored "-Wextra"
 #pragma clang diagnostic ignored "-W#warnings"          // the family is marked deprecated; the system still ships and uses it
 #pragma clang diagnostic ignored "-Winconsistent-missing-override"
-#include <IOKit/audio/IOAudioDevice.h>
-#include <IOKit/audio/IOAudioEngine.h>
-#include <IOKit/audio/IOAudioStream.h>
-#include <IOKit/audio/IOAudioLevelControl.h>
-#include <IOKit/audio/IOAudioToggleControl.h>
-#include <IOKit/audio/IOAudioDefines.h>
+#include "Gts8IOAudio.h"
 #include "Gts8SpeakerDsp.h"
 #include "Gts8Speakers.h"
-
-static_assert(sizeof(IOAudioDevice) == GTS8_IOAUDIO_DEVICE_SIZE && sizeof(IOAudioEngine) == GTS8_IOAUDIO_ENGINE_SIZE &&
-              sizeof(IOAudioStream) == GTS8_IOAUDIO_STREAM_SIZE && sizeof(IOAudioLevelControl) == GTS8_IOAUDIO_LEVEL_SIZE &&
-              sizeof(IOAudioToggleControl) == GTS8_IOAUDIO_TOGGLE_SIZE, "IOAudioFamily as the collection has it");
 
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void gts8_speaker_static_init(void) __asm__("__GLOBAL__sub_I_Gts8SpeakerDevice.cpp");

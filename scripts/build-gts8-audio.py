@@ -72,7 +72,7 @@ found = {name: sorted(ROOT.glob(f'kits/*/{name}')) for name in
           'Gts8AdspFirmware.c', 'FatVolume.c', 'FatVolume.h', 'QcomMdt.c', 'QcomMdt.h', 'QcomQmp.c', 'QcomQmp.h', 'QcomGlink.c',
           'QcomGlink.h', 'QcomScm.h', 'QcomRpmh.h', 'Gts8AudioGraph.cpp', 'Gts8AudioReach.c', 'Gts8AudioReach.h', 'ShengGpr.c',
           'ShengGpr.h', 'Gts8AmpTone.cpp', 'Gts8AmpTone.h', 'Gts8Cs35l45.c', 'Gts8Cs35l45.h', 'Gts8Speakers.h',
-          'Gts8SpeakerDsp.c', 'Gts8SpeakerDsp.h', 'Gts8SpeakerAmps.cpp', 'Gts8SpeakerDevice.cpp')}
+          'Gts8SpeakerDsp.c', 'Gts8SpeakerDsp.h', 'Gts8SpeakerAmps.cpp', 'Gts8SpeakerDevice.cpp', 'Gts8IOAudio.h')}
 for name, paths in found.items():
     require(len(paths) == 1, f'Expected one device package with {name}, found {paths}')
 board = found['Gts8Audio.cpp'][0].parent
@@ -120,10 +120,12 @@ require(head == FAMILY_PIN[1], f'IOAudioFamily source is {head}, not the pin {FA
 if not (OUT / 'include/IOKit/audio').exists():
     (OUT / 'include/IOKit/audio').symlink_to(family)
 sizes = {'DEVICE': 'IOAudioDevice', 'ENGINE': 'IOAudioEngine', 'STREAM': 'IOAudioStream', 'LEVEL': 'IOAudioLevelControl', 'TOGGLE': 'IOAudioToggleControl'}
-device = OUT / 'Gts8SpeakerDevice.o'
-replay(cxx, found['Gts8SpeakerDevice.cpp'][0], device,
-       includes + ['-I', str(OUT / 'include'), '-mgeneral-regs-only'] +
-       [f'-DGTS8_IOAUDIO_{k}_SIZE={classes[c]["instance_size"]}' for k, c in sizes.items()], strict)
+device, probe = OUT / 'Gts8SpeakerDevice.o', OUT / 'Gts8IOAudioProbe.o'
+family_flags = includes + ['-I', str(OUT / 'include'), '-mgeneral-regs-only'] + [f'-DGTS8_IOAUDIO_{k}_SIZE={classes[c]["instance_size"]}' for k, c in sizes.items()]
+probe.with_suffix('.cpp').write_text(gts8_bindings.probe_source(abi))
+replay(cxx, probe.with_suffix('.cpp'), probe, family_flags, strict)      # compiled and checked, not linked
+gts8_bindings.check_called(probe.read_bytes(), abi)
+replay(cxx, found['Gts8SpeakerDevice.cpp'][0], device, family_flags, strict)
 bindings = gts8_bindings.bind(device.read_bytes(), {'Gts8SpeakerDevice': 'IOAudioDevice', 'Gts8SpeakerEngine': 'IOAudioEngine'}, abi)
 text, addresses = gts8_bindings.assembly(bindings)
 (OUT / 'speaker-bindings.S').write_text(text)

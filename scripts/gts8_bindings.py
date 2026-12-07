@@ -75,6 +75,32 @@ def bind(raw, subclasses, abi):
     return {n: bindings[n] for n in sorted(needed)}
 
 
+PROBE = '''// Generated: an empty subclass of each family class the device only creates and calls, so that the compiler writes out its vtable.
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#pragma clang diagnostic ignored "-Wextra"
+#pragma clang diagnostic ignored "-W#warnings"
+#pragma clang diagnostic ignored "-Winconsistent-missing-override"
+#include "Gts8IOAudio.h"
+#define PROBE(base) class Probe##base : public base {OSDeclareDefaultStructors(Probe##base)}; OSDefineMetaClassAndStructors(Probe##base, base)
+'''
+
+
+def probe_source(abi):
+    return PROBE + ''.join(f'PROBE({c})\n' for c, v in abi['classes'].items() if 'diversities' in v)
+
+
+def check_called(raw, abi):
+    """Calls go by slot number: each class of probe_source must have exactly the collection's slots, each with its diversity."""
+    symbols, pointers = read_object(raw)
+    for base in (c for c, v in abi['classes'].items() if 'diversities' in v):
+        cls, want = 'Probe' + base, [int(d, 16) for d in abi['classes'][base]['diversities']]
+        start = next(va for n, va, k in symbols if n == f'__ZTV{len(cls)}{cls}' and k != 1) + 16
+        entries = [pointers.get(start + 8 * i) for i in range(len(want) + 1)]
+        require(all(entries[:-1]) and not entries[-1], f'{base}: the headers give exactly its {len(want)} slots')
+        for i, (name, word) in enumerate(entries[:-1]):
+            require(word >> 32 & 0xffff == want[i], f'{base} slot {i} ({name}) has the original diversity {want[i]:#x}')
+
+
 def assembly(bindings):
     """(stubs, absolute addresses): functions are reached through stubs in kernel text, data by its address."""
     text, addresses = '.text\n.p2align 2\n', ''

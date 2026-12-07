@@ -392,7 +392,7 @@ void takePeriod(int32_t *to, uint64_t now) {
     const int64_t late = (int64_t)(now - gLine);
     const int64_t far = (int64_t)(6 * gPeriodTicks);
     if (late > far || late < -far) {gLine = now; ++gResyncs;}   // the sound stopped for a while: a new line
-    else gLine += late / 64;                                     // a slow follow: the interface's clock against the host's
+    else gLine += (uint64_t)(late / 64);                                    // a slow follow: the interface's clock against the host's
     if (gEngine == 1 && !gHoldStart) {
         gRingPos = 0;
         bzero(gRingOut, SPK_RING * 2 * sizeof(int32_t));
