@@ -675,6 +675,10 @@ EpssDomain gDom[3];
 uintptr_t gTsens;
 unsigned gHotX10 = 460;
 volatile int gThermState;                    // 0 normal, 1 hot, 2 critical, 3 emergency
+// The governor's heartbeat and what it is doing, for the log thread's watchdog (gts8ThermWatch): a first access that never returns
+// (v133: the log stopped 4 s after TSENS0 and EPSS domain 1 were both announced) shows up as a stage that stays.
+volatile uint64_t gThermBeat;
+const char *volatile gThermStage = "not started";
 volatile int gBigDieX10 = kNoTemp, gLitDieX10 = kNoTemp;
 const char *const kThermStateName[4] = {"normal", "hot", "critical", "EMERGENCY"};
 uint32_t mmioRd(uintptr_t va, uint32_t reg) {return *reinterpret_cast<volatile uint32_t *>(va + reg);}
@@ -787,6 +791,8 @@ void thermThread(void *, wait_result_t)
     // First accesses (TSENS0, domain 1, domain 2): announced, then made once the announcement is on disk (two log rounds).
     auto ready = [&](unsigned k, const char *what) -> bool {
         if (done[k]) return false;
+        for (unsigned o = 0; o < 4; ++o)
+            if (o != k && announcedAt[o] && !done[o]) return false;   // one first access at a time
         if (!announcedAt[k]) {
             printf("gts8-therm: first access to %s next; if the log ends here, that access stopped the board\n", what);
             announcedAt[k] = gts8_log_sequence + 1;
@@ -797,10 +803,13 @@ void thermThread(void *, wait_result_t)
         return !logOn || gts8_log_sequence >= announcedAt[k] + 2 || tick - announcedTick[k] >= 20;
     };
     for (;;) {
+        gThermStage = "sleeping";
         IOSleep(500);
         ++tick;
+        gThermBeat = tick;
         if (tsensWanted && ready(0, "TSENS0 (0x0c263000)")) {
             done[0] = true;
+            gThermStage = "TSENS0 first read";
             gTsens = mapRange(kTsens0, 0x1000);
             char x[16], y[16];
             tenths(x, sizeof x, tsensMax(5, 13));
@@ -815,9 +824,11 @@ void thermThread(void *, wait_result_t)
             }
             if (!running || !ready(i, i == 1 ? "EPSS domain 1 (A710, 0x17d92000)" : "EPSS domain 2 (X2, 0x17d93000)")) continue;
             done[i] = true;
+            gThermStage = i == 1 ? "EPSS domain 1 first read" : "EPSS domain 2 first read";
             epssLoad(i, i == 1 ? bigMHz : x2MHz);
             epssVote(i, gDom[i].ceiling, i == 1 ? "ceiling (bigcap), core running" : "ceiling (x2cap), core running");
         }
+        gThermStage = "governing";
         const int ap = &gts8_ap_therm_x10 ? gts8_ap_therm_x10 : kNoTemp;
         gBigDieX10 = tsensMax(5, 13);
         gLitDieX10 = tsensMax(1, 4);
@@ -871,6 +882,23 @@ void thermThread(void *, wait_result_t)
                    kThermStateName[state], a, b, l, gDom[0].va ? epssNowKHz(gDom[0]) / 1000 : 0, gDom[0].voted,
                    gDom[1].va ? epssNowKHz(gDom[1]) / 1000 : 0, gDom[1].voted, gDom[2].va ? epssNowKHz(gDom[2]) / 1000 : 0, gDom[2].voted);
         }
+    }
+}
+// Called by the log thread every 10 s: says so when the governor has not ticked for 5 s or more, with the stage it is in.
+void gts8ThermWatch()
+{
+    static uint64_t lastBeat, sameSince;
+    static bool said;
+    const uint64_t beat = gThermBeat, now = gts8_log_sequence;
+    if (gThermStage[0] == 'n') return;   // not started (therm=0)
+    if (beat != lastBeat) {
+        if (said) printf("gts8-therm: governor ticking again (%llu)\n", (unsigned long long)beat);
+        lastBeat = beat; sameSince = now; said = false;
+        return;
+    }
+    if (now - sameSince >= 3 && !said) {
+        said = true;
+        printf("gts8-therm: WATCHDOG: governor silent for about %llu s, stage \"%s\"\n", (unsigned long long)(now - sameSince) * 2, gThermStage);
     }
 }
 void gts8ThermStart()
@@ -1090,6 +1118,7 @@ void gts8LogThread(void *, wait_result_t)
             // Wi-Fi (Gts8WifiProbe.cpp): PCIe link, MHI, firmware, interface, scan results and association.
             if (gts8_wifi_report) gts8_wifi_report();
             gts8IpiReport();
+            gts8ThermWatch();
             // Every 30 s: the threads that used the most CPU time (gts8-cpu:).
             if (gts8_thread_report && gts8_log_sequence % 15 == 0) gts8_thread_report();
             if (gts8_gpu_text_dump) gts8_gpu_text_dump();
