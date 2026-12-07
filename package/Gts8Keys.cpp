@@ -17,10 +17,11 @@
 // The keys reach macOS through the buttons HID device (NativeHidInput's buttons-only mode, started by HidInputProbe27.cpp), whose
 // report 2 is the consumer page (bit 2 Volume Increment, bit 3 Volume Decrement) and report 1 a boot keyboard.
 // The power key never sends HID Power or asks for system sleep (this port cannot wake from it): a short press (< 1.5 s) darkens the
-// panel, or lights it again; with gts8-keys-lock=1 it first sends Control-Command-Q (Lock Screen). A long press does nothing.
+// panel, or lights it again; before darkening it sends Control-Command-Q (Lock Screen; gts8-keys-lock=0 turns that off). A long press
+// does nothing.
 //
-// Boot arguments: gts8-keys=0 turns all of this off (no thread, no HID device); gts8-keys-lock=1 locks the screen on the short press
-// (off by default: the account's password is not settled yet). Log lines start with "gts8-keys:".
+// Boot arguments: gts8-keys=0 turns all of this off (no thread, no HID device); gts8-keys-lock=0 only darkens on the short press (the
+// lock shortcut is on by default since the account has a known password and no auto-login). Log lines start with "gts8-keys:".
 #include <IOKit/IOLib.h>
 #include <kern/thread.h>
 #include <kern/clock.h>
@@ -203,7 +204,7 @@ extern "C" void gts8_keys_start(void) {
     static bool started;
     if (started) return;
     started = true;
-    unsigned enabled = 1, lock = 0;
+    unsigned enabled = 1, lock = 1;
     PE_parse_boot_argn("gts8-keys", &enabled, sizeof enabled);
     if (!enabled) {IOLog("gts8-keys: off (gts8-keys=0)\n"); return;}
     PE_parse_boot_argn("gts8-keys-lock", &lock, sizeof lock);
@@ -211,7 +212,7 @@ extern "C" void gts8_keys_start(void) {
     PE_parse_boot_argn("gts8-keys-resin", &gResinBit, sizeof gResinBit);
     if (gPowerBit > 7) gPowerBit = 7;
     if (gResinBit > 7) gResinBit = 6;
-    gLock = lock == 1;
+    gLock = lock != 0;
     if (!gSinkLock) gSinkLock = IOLockAlloc();
     thread_t thread = THREAD_NULL;
     if (kernel_thread_start(keysThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);

@@ -45,7 +45,7 @@ static const unsigned char descriptor[]={
     0x75,0x01,0x95,0x04,0x81,0x02,
     0x75,0x04,0x95,0x01,0x81,0x03,0xc0
 };
-// gts8wifi buttons device without the lock shortcut: report 2 alone, in a Consumer Control collection, so macOS sees no new keyboard
+// gts8wifi buttons device with gts8-keys-lock=0: report 2 alone, in a Consumer Control collection, so macOS sees no new keyboard
 // (no Keyboard Setup Assistant) and the volume keys still arrive.
 static const unsigned char consumerDescriptor[]={
     0x05,0x0c,0x09,0x01,0xa1,0x01,0x85,0x02,
@@ -594,8 +594,8 @@ class NativeHidInput : public IOHIDDevice {
     }
 public:
     void setTouchOnly() {touchOnly=true;}
-    // gts8-keys-lock=1: the buttons device also carries the boot keyboard (report 1) for the Control-Command-Q lock shortcut.
-    void setButtonsOnly() {buttonsOnly=true;unsigned lock=0;buttonsKeyboard=PE_parse_boot_argn("gts8-keys-lock",&lock,sizeof(lock)) && lock==1;}
+    // The buttons device also carries the boot keyboard (report 1) for the Control-Command-Q lock shortcut, unless gts8-keys-lock=0.
+    void setButtonsOnly() {buttonsOnly=true;unsigned lock=1;PE_parse_boot_argn("gts8-keys-lock",&lock,sizeof(lock));buttonsKeyboard=lock!=0;}
     IOWorkLoop *getWorkLoop() const override {return inputLoop;}
     OSString *newTransportString() const override {return OSString::withCString(touchOnly?"SPI":"Virtual");}
     OSString *newProductString() const override {
