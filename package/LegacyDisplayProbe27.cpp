@@ -641,6 +641,12 @@ void twrpCheck()
 extern "C" volatile int gts8_ap_therm_x10 __attribute__((weak_import));    // Gts8UsbHost.cpp, 0.1 C
 extern "C" volatile int gts8_chg_therm_x10 __attribute__((weak_import));
 extern "C" void thread_set_thread_name(thread_t, const char *);
+// XNU: the scheduler's recommended-cores interface (osfmk/kern/sched_prim.c; reason 4 = REASON_CLPC_USER), its requested mask,
+// and gts8-big-park.patch's record of the cores parked at start and the scheduler's actual recommended set.
+extern "C" void sched_perfcontrol_update_recommended_cores_reason(uint64_t recommended, int reason, uint32_t flags);
+extern "C" uint64_t sysctl_sched_recommended_cores __attribute__((weak_import));
+extern "C" uint64_t gts8_big_parked_at_boot __attribute__((weak_import));
+extern "C" uint64_t gts8_recommended_cores(void) __attribute__((weak_import));
 extern "C" volatile uint32_t armcpu_smp_step[8] __attribute__((weak_import));   // ArmCpu.cpp: 7 = running
 extern "C" volatile uint32_t armcpu_smp_mpidr[8] __attribute__((weak_import));
 namespace {
@@ -759,6 +765,32 @@ int tsensMax(unsigned first, unsigned last) {
     }
     return best;
 }
+// Big cores (cpu@400-700) without frequency control: the scheduler may use them only while the board is cool. XNU
+// gts8-big-park.patch takes each out of the recommended set before it starts; the governor puts them back through the
+// perf-controller interface (as CLPC does) and takes them out again when hot. A parked core runs only its own bound threads and
+// otherwise idles in WFI (idle poll); a thread running there when it is parked leaves at its next quantum (no IPI here).
+//   parked -> recommended: a valid ap_therm <= bigon (default 42 C) held for 30 s; never with bigpark=1
+//   recommended -> parked: ap >= bigoff (default 45 C) at once, ap >= bigoff-2 for 10 s, an invalid or missing ap_therm,
+//                          or the log thread's watchdog finding the governor silent
+// The X2 (cpu@700) stays parked unless x2on=1.
+uint64_t gBigMask;            // logical CPUs of the big cores managed here
+volatile bool gBigOn;         // recommended now
+volatile bool gBigParkAll;    // bigpark=1
+uint64_t gBigOnTicks, gBigOffTicks;
+unsigned gBigTransitions;
+void bigApply(bool on, int ap, const char *why)
+{
+    if (!gBigMask || on == gBigOn) return;
+    const uint64_t now = &sysctl_sched_recommended_cores ? sysctl_sched_recommended_cores : ~0ULL;
+    const uint64_t mask = on ? (now | gBigMask) : (now & ~gBigMask);
+    sched_perfcontrol_update_recommended_cores_reason(mask, 4 /* REASON_CLPC_USER */, 0);
+    gBigOn = on;
+    ++gBigTransitions;
+    char a[16];
+    tenths(a, sizeof a, ap);
+    printf("gts8-therm: big cores %s (ap %s C, %s) mask %llx -> %llx\n", on ? "recommended" : "parked", a, why,
+           (unsigned long long)now, (unsigned long long)mask);
+}
 void thermThread(void *, wait_result_t)
 {
     thread_set_thread_name(current_thread(), "gts8-therm");
@@ -783,12 +815,36 @@ void thermThread(void *, wait_result_t)
     epssLoad(0, capMHz ? capMHz : 100000);
     printf("gts8-therm: governor on: hot at ap %u.%u C, A510 ceiling %u MHz; big cores %s (bigcap %u, x2cap %u MHz), TSENS0 %s\n",
            gHotX10 / 10, gHotX10 % 10, gDom[0].va ? gDom[0].khz[gDom[0].ceiling] / 1000 : 0,
-           bigWanted ? "RUNNING WITHOUT FREQUENCY CONTROL (cpus>4 unsupported: their EPSS domains stall the core that reads them)"
+           bigWanted ? "configured: no frequency control (their EPSS domains stall the core that reads them), used only while cool"
                      : "off (cpus<=4)",
            bigMHz, x2MHz, tsensWanted ? "read once announced (tsens=1)" : "not read (tsens=1 to try)");
     // The A510 ceiling (cpucap=0: left where the boot loader put it).
     if (capMHz) epssVote(0, gDom[0].ceiling, "ceiling (cpucap)");
     unsigned tick = 0, coolTicks = 0;
+    unsigned bigOnC = 42, bigOffC = 45, parkAll = 0, x2on = 0;
+    PE_parse_boot_argn("bigon", &bigOnC, sizeof bigOnC);
+    PE_parse_boot_argn("bigoff", &bigOffC, sizeof bigOffC);
+    PE_parse_boot_argn("bigpark", &parkAll, sizeof parkAll);
+    PE_parse_boot_argn("x2on", &x2on, sizeof x2on);
+    if (bigOffC < 35 || bigOffC > 60) bigOffC = 45;
+    if (bigOnC < 30 || bigOnC + 2 > bigOffC) bigOnC = bigOffC - 3;
+    gBigParkAll = parkAll == 1;
+    {
+        const ml_topology_info_t *topo = ml_get_topology_info();
+        for (unsigned c = 0; topo && c < topo->num_cpus; ++c) {
+            const uint32_t core = (topo->cpus[c].phys_id >> 8) & 0xff;
+            if ((core >= 4 && core <= 6) || (core == 7 && x2on == 1)) gBigMask |= 1ULL << topo->cpus[c].cpu_id;
+        }
+        if (gBigMask)
+            printf("gts8-therm: big cores %llx managed: start parked (parked at boot %llx), recommended at ap <= %u C for 30 s, parked at "
+                   ">= %u C (or >= %u C for 10 s)%s%s\n", (unsigned long long)gBigMask,
+                   &gts8_big_parked_at_boot ? (unsigned long long)gts8_big_parked_at_boot : 0ull, bigOnC, bigOffC, bigOffC - 2,
+                   gBigParkAll ? "; bigpark=1: always parked" : "", x2on == 1 ? "; X2 included (x2on=1)" : "; X2 stays parked");
+        // XNU parked them before they started; make the governor's view and the scheduler's agree (bigboot=1 started them recommended).
+        gBigOn = true;
+        bigApply(false, kNoTemp, "start");
+    }
+    unsigned bigCoolTicks = 0, bigWarmTicks = 0;
     uint64_t announcedAt[4] = {};   // log sequence of the announcing line: 0 TSENS, 1-2 domains; 0 = not announced
     unsigned announcedTick[4] = {};
     bool done[4] = {};
@@ -867,12 +923,34 @@ void thermThread(void *, wait_result_t)
                 epssVote(i, rowStep(d, d.voted, +1, d.ceiling), "cool");
             }
         }
+        // Big cores: only on a valid, cool ap_therm.
+        if (gBigMask) {
+            const bool apValid = ap != kNoTemp && ap > 0 && ap < 900;
+            bigCoolTicks = apValid && ap <= int(bigOnC) * 10 ? bigCoolTicks + 1 : 0;
+            bigWarmTicks = apValid && ap >= int(bigOffC - 2) * 10 ? bigWarmTicks + 1 : 0;
+            if (gBigOn) {
+                if (!apValid) bigApply(false, ap, "no valid ap_therm");
+                else if (ap >= int(bigOffC) * 10) bigApply(false, ap, "hot");
+                else if (bigWarmTicks >= 20) bigApply(false, ap, "warm for 10 s");
+                else if (gBigParkAll) bigApply(false, ap, "bigpark=1");
+                else if (state >= 2) bigApply(false, ap, "critical");
+            } else if (!gBigParkAll && state < 2 && bigCoolTicks >= 60) {
+                bigApply(true, ap, "cool for 30 s");
+            }
+            if (gBigOn) ++gBigOnTicks; else ++gBigOffTicks;
+        }
         if (tick % 60 == 0) {
             char a[16], b[16], l[16];
             tenths(a, sizeof a, ap); tenths(b, sizeof b, gBigDieX10); tenths(l, sizeof l, gLitDieX10);
+            char big[160] = "";
+            if (gBigMask) {
+                const uint64_t actual = &gts8_recommended_cores ? gts8_recommended_cores() & gBigMask : 0;
+                snprintf(big, sizeof big, " | big %s (scheduler %llx of %llx) on %llu s off %llu s, %u changes",
+                         gBigOn ? "recommended" : "parked", (unsigned long long)actual, (unsigned long long)gBigMask,
+                         (unsigned long long)gBigOnTicks / 2, (unsigned long long)gBigOffTicks / 2, gBigTransitions);
+            }
             printf("gts8-therm: %s | ap %s big %s lit %s C | d0 %u MHz (row %d)%s\n", kThermStateName[state], a, b, l,
-                   gDom[0].va ? epssNowKHz(gDom[0]) / 1000 : 0, gDom[0].voted,
-                   bigWanted ? " | BIG CORES RUNNING UNCAPPED (cpus>4 unsupported)" : "");
+                   gDom[0].va ? epssNowKHz(gDom[0]) / 1000 : 0, gDom[0].voted, big);
         }
     }
 }
@@ -891,6 +969,7 @@ void gts8ThermWatch()
     if (now - sameSince >= 3 && !said) {
         said = true;
         printf("gts8-therm: WATCHDOG: governor silent for about %llu s, stage \"%s\"\n", (unsigned long long)(now - sameSince) * 2, gThermStage);
+        bigApply(false, kNoTemp, "governor silent (watchdog)");
     }
 }
 void gts8ThermStart()

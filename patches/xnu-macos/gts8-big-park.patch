@@ -1,0 +1,77 @@
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -209,6 +209,30 @@
+ 	printf("%s\n", line);
+ }
+ 
++/*
++ * gts8wifi (UniXNU, SM8450): the big cores start parked. Their frequency cannot be capped from this VM (reading EPSS domain 1
++ * stalls the core, v134b), so the board's thermal governor (LegacyDisplayProbe27.cpp, gts8-therm:) lets the scheduler use them
++ * only while the board is cool, through the perf-controller interface (sched_perfcontrol_update_recommended_cores_reason, as
++ * CLPC does on Apple hardware). Before cpu_start powers a core with MPIDR Affinity1 4-7 (cpu@400-700: Cortex-A710 x3, X2), it is
++ * taken out of the recommended set, so it only runs its own bound threads and otherwise idles in WFI until the governor puts it
++ * back. bigboot=1 starts them recommended as before. gts8_big_parked_at_boot: the cores parked here, one bit each.
++ */
++static TUNABLE(uint32_t, gts8_big_boot, "bigboot", 0);
++uint64_t gts8_big_parked_at_boot;
++extern uint64_t sysctl_sched_recommended_cores;
++
++static void
++gts8_cpu_park_big(int cpu, uint32_t phys)
++{
++	const uint32_t core = (phys >> 8) & 0xff;
++	if (gts8_big_boot != 0 || core < 4 || core > 7 || cpu < 0 || cpu >= 64) {
++		return;
++	}
++	const uint64_t mask = os_atomic_load(&sysctl_sched_recommended_cores, relaxed) & ~(1ULL << cpu);
++	sched_perfcontrol_update_recommended_cores_reason(mask, REASON_CLPC_USER, 0);
++	gts8_big_parked_at_boot |= 1ULL << cpu;
++}
++
+ #define CPUPM_IDLE_WFE 0x5310300
+ #define CPUPM_IDLE_TIMER_WFE 0x5310304
+ 
+@@ -1077,6 +1101,7 @@
+ #endif
+ #endif /* CONFIG_SPTM */
+ 
++		gts8_cpu_park_big(cpu, cpu_data_ptr->cpu_phys_id);
+ 		PE_cpu_start_internal(cpu_data_ptr->cpu_id, (vm_offset_t)NULL, (vm_offset_t)NULL);
+ 
+ 	}
+diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -8398,11 +8398,31 @@
+  * Called from quantum timer interrupt context of a realtime thread
+  * No scheduler locks are held, interrupts are disabled
+  */
++/*
++ * gts8wifi (UniXNU): the board's thermal governor parks the big cores through the recommended-cores interface while the
++ * board is hot. The failsafe below would light them all up again whenever a realtime thread starves the maintenance thread,
++ * and before sched_cpu_init_completed (never called on this board: armcpu-edge=0) its "all managed cores" is an empty set,
++ * which would leave only the boot core. gts8failsafe=1 restores it.
++ */
++static TUNABLE(bool, gts8_failsafe, "gts8failsafe", false);
++
++/* The scheduler's recommended cores now (processors with is_recommended), for the governor's log. */
++uint64_t gts8_recommended_cores(void);
++uint64_t
++gts8_recommended_cores(void)
++{
++	return os_atomic_load(&pcs.pcs_recommended_cores, relaxed);
++}
++
+ void
+ sched_consider_recommended_cores(uint64_t ctime, thread_t cur_thread)
+ {
+ 	assert(ml_get_interrupts_enabled() == false);
+ 
++	if (!gts8_failsafe) {
++		return;
++	}
++
+ 	/*
+ 	 * Check if a realtime thread is starving the system
+ 	 * and bringing up non-recommended cores would help
