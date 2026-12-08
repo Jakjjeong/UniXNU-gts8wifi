@@ -1,0 +1,344 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Galaxy Tab S8 (SM-X700) Wi-Fi, gts8-wifi=5: the driver (Linux ath11k + mac80211 + cfg80211, drivers/Ath11kWifi on UniXNU's Ath12kWifi module)
+// on the PCIe link Gts8WifiProbe.cpp has brought up. The module boots the chip itself (MHI, QRTR, QMI, WMI); this file gives it the registers,
+// the configuration space, device memory, the firmware files, a clock and a log, and runs its worker.
+//
+// Device memory: the low DRAM window of Gts8WifiProbe.cpp (the chip takes 32-bit addresses), write-combined (Normal, not cached): nothing to flush.
+// Interrupts: none yet. The chip's MSI writes land in the window's first page, the module looks at every ring once a millisecond.
+// Scan test: until the system's own Wi-Fi service is there, this file plays its part for a scan of all channels (a probe request without a name
+// and listening) every 40 s, at most five times, and logs what was heard. Network names are logged as their first two letters and length only,
+// addresses not at all.
+#include <stdint.h>
+#include <string.h>
+#include <stdarg.h>
+#include <IOKit/IOLib.h>
+#include <IOKit/IORegistryEntry.h>
+#include <IOKit/IODeviceTreeSupport.h>
+#include <libkern/c++/OSData.h>
+#include <kern/clock.h>
+#include <kern/thread.h>
+#include <mach/mach_time.h>
+#include <pexpert/pexpert.h>
+#include "nw_abi.h"
+#include "nw_control_endpoint.h"
+
+extern "C" int gts8_wifi_file_read(const char *name, uint8_t **data, size_t *size);
+extern "C" volatile uint32_t gts8_wifi_stats[40];
+extern "C" void thread_yield_to_preemption(void);
+extern "C" void _disable_preemption(void);
+extern "C" void _enable_preemption(void);
+extern "C" void gts8_wifi_stack_run(vm_offset_t bar, uint32_t barBytes, vm_offset_t cfg, uint8_t *window, uint64_t windowPa, uint32_t windowBytes);
+
+#define LOG(fmt, ...) printf("gts8-wifi: " fmt "\n", ##__VA_ARGS__)
+
+namespace {
+volatile uint32_t *gCfg;
+uint32_t gPcieCap, gMsiCap;
+
+// ---- device memory: blocks in address order; a request is aligned to its size rounded up to a power of two (from 4 KiB on), as an IOMMU-backed
+// allocator hands them out and the chip's boot loader wants them. The first page takes the chip's MSI writes.
+// Only the worker thread allocates and frees here, sometimes with preemption off: no lock.
+struct Block { uint32_t off, size; bool used; };
+constexpr unsigned kBlocks = 16384;
+struct { uint8_t *va; uint64_t pa; uint32_t bytes; Block *blocks; unsigned count; uint32_t used, peak, failures; } gMem;
+
+bool memInit(uint8_t *va, uint64_t pa, uint32_t bytes) {
+  gMem.blocks = static_cast<Block *>(IOMallocData(kBlocks * sizeof(Block)));
+  if (!gMem.blocks) return false;
+  gMem.va = va; gMem.pa = pa; gMem.bytes = bytes;
+  gMem.blocks[0] = {4096, bytes - 4096, false};
+  gMem.count = 1;
+  bzero(va, 4096);
+  return true;
+}
+void *memAlloc(size_t want, uint64_t *bus) {
+  if (!want || want > gMem.bytes) return nullptr;
+  uint32_t n = (uint32_t(want) + 63) & ~63u, align = 64;
+  if (n >= 4096) { n = (n + 4095) & ~4095u; align = 4096; while (align < n) align <<= 1; }
+  for (unsigned i = 0; i < gMem.count; ++i) {
+    const Block b = gMem.blocks[i];
+    if (b.used) continue;
+    const uint32_t start = (b.off + align - 1) & ~(align - 1), pad = start - b.off;
+    if (pad > b.size || b.size - pad < n) continue;
+    const uint32_t tail = b.size - pad - n;
+    const unsigned extra = (pad ? 1 : 0) + (tail ? 1 : 0);
+    if (gMem.count + extra > kBlocks) break;
+    memmove(&gMem.blocks[i + extra], &gMem.blocks[i], (gMem.count - i) * sizeof(Block));
+    gMem.count += extra;
+    unsigned at = i;
+    if (pad) gMem.blocks[at++] = {b.off, pad, false};
+    gMem.blocks[at] = {start, n, true};
+    if (tail) gMem.blocks[at + 1] = {start + n, tail, false};
+    gMem.used += n;
+    if (gMem.used > gMem.peak) gMem.peak = gMem.used;
+    bzero(gMem.va + start, n);
+    if (bus) *bus = gMem.pa + start;
+    return gMem.va + start;
+  }
+  const uint32_t failures = ++gMem.failures;
+  if (failures <= 8) LOG("drv: device memory full: %zu bytes wanted, %u of %u used", want, gMem.used, gMem.bytes);
+  return nullptr;
+}
+void memFree(size_t, void *p, uint64_t) {
+  uint8_t *q = static_cast<uint8_t *>(p);
+  if (!q || q < gMem.va || q >= gMem.va + gMem.bytes) return;
+  const uint32_t off = uint32_t(q - gMem.va);
+  unsigned low = 0, high = gMem.count;
+  while (low < high) { const unsigned mid = (low + high) / 2; if (gMem.blocks[mid].off < off) low = mid + 1; else high = mid; }
+  if (low < gMem.count && gMem.blocks[low].off == off && gMem.blocks[low].used) {
+    Block *b = gMem.blocks;
+    unsigned i = low;
+    gMem.used -= b[i].size;
+    b[i].used = false;
+    if (i + 1 < gMem.count && !b[i + 1].used) {
+      b[i].size += b[i + 1].size;
+      memmove(&b[i + 1], &b[i + 2], (gMem.count - i - 2) * sizeof(Block));
+      --gMem.count;
+    }
+    if (i && !b[i - 1].used) {
+      b[i - 1].size += b[i].size;
+      memmove(&b[i], &b[i + 1], (gMem.count - i - 1) * sizeof(Block));
+      --gMem.count;
+    }
+  }
+}
+uint64_t memMap(void *p, size_t, int) {
+  uint8_t *q = static_cast<uint8_t *>(p);
+  return q >= gMem.va && q < gMem.va + gMem.bytes ? gMem.pa + uint64_t(q - gMem.va) : 0;
+}
+void memSync(uint64_t, size_t, int) { __asm__ volatile("dsb sy" ::: "memory"); }
+
+// ---- the rest of the platform
+uint64_t nowNs() { uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns; }
+uint64_t bootNs() { uint64_t ns = 0; absolutetime_to_nanoseconds(mach_continuous_time(), &ns); return ns; }
+uint64_t nowMs() { return nowNs() / 1000000; }
+void sleepMs(unsigned ms) { IOSleep(ms); }
+void busyUs(unsigned us) { IODelay(us); }
+void poll() { nw_wifi_irq_mode(0); nw_wifi_poll(); }
+void halt() { LOG("drv: the driver stopped itself (the line above says where)"); for (;;) IOSleep(10000); }
+void *heapAlloc(size_t n) {
+  uint8_t *p = static_cast<uint8_t *>(IOMallocData(n + 16));
+  if (!p) return nullptr;
+  *reinterpret_cast<size_t *>(p) = n + 16;
+  return p + 16;
+}
+void heapFree(void *q) {
+  if (!q) return;
+  uint8_t *p = static_cast<uint8_t *>(q) - 16;
+  IOFreeData(p, *reinterpret_cast<size_t *>(p));
+}
+// A line equal to one of the last sixteen is left out; at most 4000 lines a boot.
+void logLine(int level, const char *line) {
+  static uint32_t recent[16], lines;
+  uint32_t h = 2166136261u ^ uint32_t(level);
+  for (const char *c = line; *c; ++c) h = (h ^ uint8_t(*c)) * 16777619u;
+  for (const uint32_t r : recent) if (r == h) return;
+  memmove(&recent[1], &recent[0], sizeof recent - sizeof recent[0]);
+  recent[0] = h;
+  if (++lines > 4000) return;
+  LOG("drv%d: %s", level, line);
+}
+
+// Firmware by the driver's name for it: the tablet's own vendor files (Gts8WifiFile.c), read once and kept.
+struct File { char name[24]; uint8_t *data; size_t size; } gFiles[8];
+int macFile(const uint8_t **data, size_t *size) {
+  // The address when the firmware gives none: locally administered, made from the device's ID, the same at every boot.
+  static char text[40];
+  static size_t length;
+  if (!length) {
+    IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
+    OSData *id = chosen ? OSDynamicCast(OSData, chosen->getProperty("unique-chip-id")) : nullptr;
+    uint64_t seed = 0;
+    if (id && id->getLength() >= sizeof seed) memcpy(&seed, id->getBytesNoCopy(), sizeof seed);
+    OSSafeReleaseNULL(chosen);
+    if (!seed) return -1;
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (unsigned i = 0; i < 8; ++i) h = (h ^ ((seed >> (8 * i)) & 0xff)) * 0x100000001b3ull;
+    uint8_t m[6];
+    for (unsigned i = 0; i < 6; ++i) m[i] = uint8_t(h >> (8 * i));
+    m[0] = uint8_t((m[0] & 0xfe) | 0x02);
+    length = size_t(snprintf(text, sizeof text, "address=%02x%02x%02x%02x%02x%02x\n", m[0], m[1], m[2], m[3], m[4], m[5]));
+  }
+  *data = reinterpret_cast<const uint8_t *>(text);
+  *size = length;
+  return 0;
+}
+int fileGet(const char *path, const uint8_t **data, size_t *size) {
+  const char *base = path;
+  for (const char *c = path; *c; ++c) if (*c == '/') base = c + 1;
+  if (!strcmp(base, "wlan_mac.bin")) return macFile(data, size);
+  static const char *const kNames[][2] = {{"amss.bin", "amss20.bin"}, {"m3.bin", "m3.bin"}, {"board.bin", "bdwlan.elf"},
+                                          {"boardg.bin", "bdwlang.elf"}, {"regdb.bin", "regdb.bin"}};
+  const char *want = nullptr;
+  for (const auto &n : kNames) if (!strcmp(base, n[0])) want = n[1];
+  if (!want) return -1;   // board-2.bin, firmware-2.bin, caldata: not on this tablet
+  for (File &f : gFiles) {
+    if (f.data && strcmp(f.name, want)) continue;
+    if (!f.data) {
+      if (gts8_wifi_file_read(want, &f.data, &f.size)) { f.data = nullptr; LOG("drv: no %s", want); return -1; }
+      strlcpy(f.name, want, sizeof f.name);
+      LOG("drv: %s = %s, %zu bytes", base, want, f.size);
+    }
+    *data = f.data;
+    *size = f.size;
+    return 0;
+  }
+  return -1;
+}
+
+// ---- configuration space of the chip: 32-bit accesses; an offset with bit 31 set is inside the PCI Express capability
+uint32_t cfgOffset(int off) { const uint32_t o = uint32_t(off); return o & 0x80000000u ? gPcieCap + (o & 0x7fffffffu) : o; }
+int cfgRead(int off, int size, uint32_t *v) {
+  const uint32_t o = cfgOffset(off), w = gCfg[(o & 0xffcu) / 4];
+  *v = size == 4 ? w : size == 2 ? (w >> ((o & 2) * 8)) & 0xffff : (w >> ((o & 3) * 8)) & 0xff;
+  return 0;
+}
+int cfgWrite(int off, int size, uint32_t v) {
+  const uint32_t o = cfgOffset(off), at = (o & 0xffcu) / 4;
+  if (size != 4) {
+    const unsigned shift = (size == 2 ? (o & 2) : (o & 3)) * 8;
+    const uint32_t mask = (size == 2 ? 0xffffu : 0xffu) << shift;
+    v = (gCfg[at] & ~mask) | ((v << shift) & mask);
+  }
+  gCfg[at] = v;
+  __asm__ volatile("dsb sy" ::: "memory");
+  return 0;
+}
+bool findCaps() {
+  uint32_t cap = gCfg[0x34 / 4] & 0xfc;
+  for (unsigned guard = 0; cap >= 0x40 && guard < 48; ++guard) {
+    const uint32_t w = gCfg[cap / 4];
+    if ((w & 0xff) == 0x10) gPcieCap = cap;
+    if ((w & 0xff) == 0x05) gMsiCap = cap;
+    cap = (w >> 8) & 0xfc;
+  }
+  return gPcieCap && gMsiCap;
+}
+int msiTarget(uint32_t *lo, uint32_t *hi, uint32_t *data) { *lo = uint32_t(gMem.pa); *hi = uint32_t(gMem.pa >> 32); *data = 0; return 0; }
+
+// ---- the scan test, in the place of the Wi-Fi service: INFO (its answer carries the connection generation), then SCAN
+uint64_t gSession, gGeneration;
+volatile bool gInfo, gScanDone;
+int controlSend(void *, uint64_t, const void *bytes, size_t length) {
+  nw_control_view view;
+  if (nw_control_decode(bytes, length, &view)) return NW_CONTROL_SEND_OK;
+  const nw_control_header &h = view.header;
+  if (h.kind == NW_CONTROL_REPLY) {
+    LOG("scan: request %u answered %d", h.operation, h.status);
+    gGeneration = h.generation;
+    if (h.operation == NW_CONTROL_INFO && !h.status) gInfo = true;
+  }
+  return NW_CONTROL_SEND_OK;
+}
+void controlWake(void *) {}
+struct Message { const uint8_t *bytes; };
+int readMessage(void *context, void *destination, size_t length) { memcpy(destination, static_cast<Message *>(context)->bytes, length); return 0; }
+int request(unsigned operation, bool scan) {
+  static uint32_t sequence;
+  uint8_t bytes[256];
+  nw_control_builder b;
+  if (nw_control_begin(&b, bytes, sizeof bytes, NW_CONTROL_REQUEST, operation, ++sequence, gSession, gGeneration, 0)) return -1;
+  static const uint8_t anyName[33] = {};
+  if (scan && nw_control_put(&b, NW_CONTROL_ATTR_SCAN_SSIDS, anyName, sizeof anyName)) return -1;
+  Message m = {bytes};
+  return nw_wifi_control_receive(gSession, b.length, readMessage, &m);
+}
+void scanDone() { gScanDone = true; }
+void report() {
+  const int count = nw_wifi_bss_count();
+  gts8_wifi_stats[33] = uint32_t(count);
+  LOG("scan: %d networks heard", count);
+  auto *info = static_cast<nw_bss_info *>(IOMallocData(sizeof(nw_bss_info)));
+  for (int i = 0; info && i < count && i < 40; ++i) {
+    if (nw_wifi_bss_get(i, info)) continue;
+    char first[3] = {'-', 0, 0};
+    for (unsigned k = 0; k < 2 && k < info->ssid_len; ++k) first[k] = info->ssid[k] > 32 && info->ssid[k] < 127 ? char(info->ssid[k]) : '?';
+    LOG("scan: %u MHz %d dBm name %s.. (%u bytes)", info->freq_mhz, info->signal_dbm, first, info->ssid_len);
+  }
+  if (info) IOFreeData(info, sizeof(nw_bss_info));
+}
+void scanTest() {
+  static unsigned scans, step;
+  static uint64_t next, started;
+  const uint64_t now = nowMs();
+  if (now < next || scans >= 5) return;
+  switch (step) {
+  case 0: {
+    const int r = nw_wifi_control_attach(&gSession);
+    if (r) { LOG("scan: not attached: %d", r); next = now + 5000; return; }
+    LOG("scan: asking the driver, request %d", request(NW_CONTROL_INFO, false));
+    step = 1;
+    started = now;
+    return;
+  }
+  case 1:
+    if (!gInfo) { if (now - started > 30000) { LOG("scan: no answer from the driver"); scans = 5; } return; }
+    gScanDone = false;
+    LOG("scan: %u of 5 starts: %d", scans + 1, request(NW_CONTROL_SCAN, true));
+    step = 2;
+    started = now;
+    return;
+  default:
+    if (!gScanDone && now - started < 40000) return;
+    LOG("scan: %s after %llu ms", gScanDone ? "finished" : "NOT finished", (unsigned long long)(now - started));
+    if (gScanDone) report();
+    ++scans;
+    step = 1;
+    next = now + 40000;
+  }
+}
+}  // namespace
+
+// Called on the probe's thread with the link up, BAR0 mapped and the window's SMMU streams open. Does not return when the driver starts.
+extern "C" void gts8_wifi_stack_run(vm_offset_t bar, uint32_t barBytes, vm_offset_t cfg, uint8_t *window, uint64_t windowPa, uint32_t windowBytes) {
+  gCfg = reinterpret_cast<volatile uint32_t *>(cfg);
+  if (!memInit(window, windowPa, windowBytes) || !findCaps()) { LOG("drv: stop: memory or PCI capabilities (%x %x)", gPcieCap, gMsiCap); return; }
+  static const lx_platform platform = {nowMs, sleepMs, poll, logLine, halt, heapAlloc, heapFree, memAlloc, memFree, memMap, memSync, fileGet,
+                                       nowNs, bootNs, busyUs, _disable_preemption, _enable_preemption};
+  static nw_board board;
+  board.bar = reinterpret_cast<void *>(bar);
+  board.bar_len = barBytes;
+  board.device_id = uint16_t(gCfg[0] >> 16);
+  board.msi_cap = uint16_t(gMsiCap);
+  board.irq_base = 1000;
+  board.cfg_read = cfgRead;
+  board.cfg_write = cfgWrite;
+  board.msi_target = msiTarget;
+  uint32_t debug = 0x60;   // ath11k's debug classes: boot and QMI
+  PE_parse_boot_argn("gts8-wifi-debug", &debug, sizeof debug);
+  board.diagnostics = debug;
+  const uint8_t *image;
+  size_t size = 0;
+  for (unsigned i = 0; i < 120 && fileGet("amss.bin", &image, &size); ++i) IOSleep(500);
+  if (!size) { LOG("drv: stop: no firmware"); return; }
+  nw_wifi_set_platform(&platform);
+  static const nw_control_transport transport = {nullptr, controlSend, controlWake};
+  LOG("drv: control %d", nw_wifi_control_transport_set(&transport));
+  nw_wifi_events events = {};
+  events.scan_done = scanDone;
+  nw_wifi_set_events(&events);
+  LOG("drv: start (ath11k, window %llx + %x, debug %x)", (unsigned long long)windowPa, windowBytes, debug);
+  const int error = nw_wifi_start(&platform, &board);
+  LOG("drv: started: %d, stage %u", error, nw_wifi_stats.stage);
+  if (error) { gts8_wifi_stats[0] = uint32_t(-30); return; }
+  gts8_wifi_stats[0] = 30;
+  uint32_t stage = nw_wifi_stats.stage;
+  uint64_t slice = nowNs(), next = 0;
+  for (;;) {
+    const int busy = nw_wifi_step();
+    if (nw_wifi_stats.stage != stage) {
+      stage = nw_wifi_stats.stage;
+      gts8_wifi_stats[0] = 30 + stage;
+      LOG("drv: stage %u%s", stage, stage >= 4 ? ": the radio is registered" : "");
+    }
+    if (stage >= 4) scanTest();
+    if (!busy) { IOSleep(1); slice = nowNs(); }
+    else if (nowNs() - slice >= 2000000) { thread_yield_to_preemption(); slice = nowNs(); }
+    const uint64_t now = nowMs();
+    if (now >= next) {
+      next = now + 30000;
+      LOG("drv: stage %u error %d, device memory %u KiB (peak %u, failures %u), MSI page %08x", stage, nw_wifi_stats.last_err, gMem.used / 1024,
+          gMem.peak / 1024, gMem.failures, *reinterpret_cast<volatile uint32_t *>(gMem.va));
+    }
+  }
+}

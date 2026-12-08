@@ -12,6 +12,7 @@
 //   gts8-wifi=4  M2: the chip's own reset (ath11k_pci_sw_reset), DMA memory below 4 GiB behind a pass-through mapping of the endpoint's
 //                SMMU stream 0x1c01, the PCIe NoC vote (BCM SN7), the secondary boot loader through BHI, the MHI contexts, the full image
 //                through BHIe (MhiBoot.c, from UniXNU-sheng) and the wait for mission mode (EE AMSS).
+//   gts8-wifi=5  M3: M1, then the driver (Gts8WifiStack.cpp, drivers/Ath11kWifi), which boots the chip itself and scans.
 //
 // Firmware (M2): amss.bin (or the vendor name amss20.bin) from the boot payload's addon, entries gts8-firmware/wifi/<name>
 // (scripts/addon-add-firmware.py --wifi on the build host), copied in bsd_init before boot-payload-release frees the addon; otherwise
@@ -55,6 +56,8 @@ extern "C" void thread_set_thread_name(thread_t, const char *);
 extern "C" int pmap_valid_address(uint64_t physical);   // osfmk/arm/pmap.h: the kernel manages this page
 // Gts8WifiFile.c
 extern "C" int gts8_wifi_file_read(const char *name, uint8_t **data, size_t *size);
+
+extern "C" void gts8_wifi_stack_run(vm_offset_t bar, uint32_t barBytes, vm_offset_t cfg, uint8_t *window, uint64_t windowPa, uint32_t windowBytes);
 
 #define LOG(fmt, ...) printf("gts8-wifi: " fmt "\n", ##__VA_ARGS__)
 
@@ -302,6 +305,7 @@ void aonVote() {
 // voltage, enable) go out one by one, each written to the log first and followed until the RSC reports it done, then 10 s of lines.
 extern "C" volatile uint64_t gts8_log_sequence;   // LegacyDisplayProbe27.cpp: one per log round (2 s) once it is on disk
 void aonFlush() {   // what was printed so far is on the disk: three log rounds, at most 20 s
+  if (gMode >= 5) return;   // the driver (gts8-wifi=5): these steps are known to work
   const uint64_t want = gts8_log_sequence + 3;
   for (unsigned i = 0; i < 100 && gts8_log_sequence < want; ++i) IOSleep(200);
 }
@@ -833,7 +837,7 @@ void chipReset() {
 // given to macOS. Refused when the kernel manages a page of it or when its contents change during a second. Never given back.
 // The mapping is write-combined: only aligned words are written or read through it.
 constexpr uint64_t kLowPa = 0xd1000000;
-constexpr uint32_t kLowBytes = 8 * 1024 * 1024;
+constexpr uint32_t kLowBytes = 64 * 1024 * 1024;
 static_assert(kLowPa + kLowBytes <= 0xd6000000ull, "the low DRAM piece");
 struct Dma { uint8_t *va; uint64_t pa; size_t bytes; };
 uint8_t *gLow;
@@ -954,6 +958,36 @@ void endpointLinkSetup(uint64_t sink) {
   }
 }
 
+// The chip's way to the memory [lowest, highest): its streams through the apps SMMU and the PCIe NoC's vote.
+bool dmaPath(uint64_t lowest, uint64_t highest, unsigned segments) {
+  mark("8a: the SMMU stream of the chip (0x1c01)");
+  // 3. The endpoint's stream (0x1c01) passes through the apps SMMU to physical memory.
+  {
+    struct smmu_io io = {reinterpret_cast<void *>(smmu), [](void *c, unsigned o) { return rd(reinterpret_cast<vm_offset_t>(c), o); },
+                         [](void *c, unsigned o, uint32_t v) { wr(reinterpret_cast<vm_offset_t>(c), o, v); }};
+    struct smmu_plan plan = smmu_plan_bypass(&io, kEndpointStream, lowest, highest - lowest);
+    const char *error = smmu_configure_bypass(&io, &plan, kEndpointStream);
+    LOG("dma: %u segments, memory %llx-%llx, SMMU stream %x slot %u bank %u%s%s: %s", segments, (unsigned long long)lowest,
+        (unsigned long long)highest, kEndpointStream, plan.slot, plan.bank, plan.reuse ? " (reused)" : "", plan.bank_ready ? " (bank ready)" : "",
+        error ? error : "ok");
+    if (error) return false;
+    gts8_wifi_stats[21] = plan.slot | plan.bank << 16 | 0x80000000u;
+    // The vendor's iommu-map has two streams for this controller: 0x1c00 (requester 0, the root port, and what the PARF table does not know) and
+    // 0x1c01 (bus 1, the chip). v178a reset the board at the chip's first read with only the second one mapped; an unmatched stream resets it.
+    struct smmu_plan root = smmu_plan_bypass(&io, kEndpointStream - 1, lowest, highest - lowest);
+    const char *rootError = smmu_configure_bypass(&io, &root, kEndpointStream - 1);
+    uint32_t table = 0;
+    unsigned at = 256;
+    for (unsigned i = 0; i < 256; ++i) if (const uint32_t v = rd(parf, kParfBdfToSid + 4 * i)) { table = v; at = i; }
+    LOG("dma: SMMU stream %x slot %u bank %u: %s; requester table entry %u = %08x, config %08x; SMMU GFSR %08x", kEndpointStream - 1, root.slot, root.bank,
+        rootError ? rootError : "ok", at, table, rd(parf, kParfBdfToSidCfg), rd(smmu, 0x48));
+    if (rootError) return false;
+  }
+  mark("8b: the PCIe NoC vote (SN7)");
+  rpmhVote(0, true);
+  return true;
+}
+
 constexpr uint32_t kSegment = 512 * 1024, kSbl = 512 * 1024, kMaxSegments = 32;
 bool firmwareBoot() {
   // 1. The image.
@@ -1022,31 +1056,7 @@ bool firmwareBoot() {
   flush(table);
   if (!entries) { LOG("stop: BHIe table"); stage(-kDmaReady); return false; }
 
-  mark("8a: the SMMU stream of the chip (0x1c01)");
-  // 3. The endpoint's stream (0x1c01) passes through the apps SMMU to physical memory.
-  {
-    struct smmu_io io = {reinterpret_cast<void *>(smmu), [](void *c, unsigned o) { return rd(reinterpret_cast<vm_offset_t>(c), o); },
-                         [](void *c, unsigned o, uint32_t v) { wr(reinterpret_cast<vm_offset_t>(c), o, v); }};
-    struct smmu_plan plan = smmu_plan_bypass(&io, kEndpointStream, lowest, highest - lowest);
-    const char *error = smmu_configure_bypass(&io, &plan, kEndpointStream);
-    LOG("dma: %u segments, memory %llx-%llx, SMMU stream %x slot %u bank %u%s%s: %s", segments, (unsigned long long)lowest,
-        (unsigned long long)highest, kEndpointStream, plan.slot, plan.bank, plan.reuse ? " (reused)" : "", plan.bank_ready ? " (bank ready)" : "",
-        error ? error : "ok");
-    if (error) { stage(-kDmaReady); return false; }
-    gts8_wifi_stats[21] = plan.slot | plan.bank << 16 | 0x80000000u;
-    // The vendor's iommu-map has two streams for this controller: 0x1c00 (requester 0, the root port, and what the PARF table does not know) and
-    // 0x1c01 (bus 1, the chip). v178a reset the board at the chip's first read with only the second one mapped; an unmatched stream resets it.
-    struct smmu_plan root = smmu_plan_bypass(&io, kEndpointStream - 1, lowest, highest - lowest);
-    const char *rootError = smmu_configure_bypass(&io, &root, kEndpointStream - 1);
-    uint32_t table = 0;
-    unsigned at = 256;
-    for (unsigned i = 0; i < 256; ++i) if (const uint32_t v = rd(parf, kParfBdfToSid + 4 * i)) { table = v; at = i; }
-    LOG("dma: SMMU stream %x slot %u bank %u: %s; requester table entry %u = %08x, config %08x; SMMU GFSR %08x", kEndpointStream - 1, root.slot, root.bank,
-        rootError ? rootError : "ok", at, table, rd(parf, kParfBdfToSidCfg), rd(smmu, 0x48));
-    if (rootError) { stage(-kDmaReady); return false; }
-  }
-  mark("8b: the PCIe NoC vote (SN7)");
-  rpmhVote(0, true);
+  if (!dmaPath(lowest, highest, segments)) { stage(-kDmaReady); return false; }
   stage(kDmaReady);
 
   // 4. The chip's reset, then ASPM off and MSI to the sink.
@@ -1145,7 +1155,10 @@ void wifiThread(void *, wait_result_t) {
   if (gMode == 1 && gAonOnly == 1) aonOnly();
   if (gMode == 1 && gAonOnly == 2) railsAndEnable();
   stage(kLooked);
-  if (gMode >= 2 && powerAndLink() && gMode >= 3 && assignBar() && gMode >= 4) { mark("8 of 8: the firmware, with the chip reading our memory"); firmwareBoot(); }
+  if (gMode >= 2 && powerAndLink() && gMode >= 3 && assignBar() && gMode >= 4) {
+    if (gMode == 4) { mark("8 of 8: the firmware, with the chip reading our memory"); firmwareBoot(); }
+    else if (lowOpen() && dmaPath(kLowPa, kLowPa + kLowBytes, 0)) gts8_wifi_stack_run(bar, gBarBytes, cfg, gLow, kLowPa, kLowBytes);   // the driver
+  }
   LOG("done at step %d", int(gts8_wifi_stats[0]));
   thread_terminate(current_thread());
 }
@@ -1186,7 +1199,7 @@ extern "C" void gts8_wifi_start(void) {
   if (PE_parse_boot_argn("gts8-wifi-aon", &value, sizeof(value))) { gAonVote = value == 1; gAonOnly = value == 2 ? 1 : value == 3 ? 2 : 0; }
   if (PE_parse_boot_argn("gts8-wifi-retry", &value, sizeof(value)) && value >= 1 && value <= 5) gRetry = value;
   if (PE_parse_boot_argn("gts8-wifi-wlan-low", &value, sizeof(value)) && value <= 2000) gWlanLow = value;
-  if (gMode >= 4) preloadFirmware();
+  if (gMode == 4) preloadFirmware();
   thread_t thread = THREAD_NULL;
   if (kernel_thread_start(wifiThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
   else LOG("no thread");
