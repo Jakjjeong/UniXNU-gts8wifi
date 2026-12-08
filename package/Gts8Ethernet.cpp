@@ -164,7 +164,9 @@ public:
             const uint32_t room = args->structureOutputDescriptor ? args->structureOutputDescriptorSize : args->structureOutputSize;
             if (!length) {
                 if (set) length = sent;
-                else if (room > 4) length = room < kDataMax ? room : static_cast<uint32_t>(kDataMax);
+                // 4 bytes are a value without data; any other size is a buffer. The country code comes with 3 bytes: taken for a value too, it was refused
+                // each time (v184), and airportd never asked for a scan.
+                else if (room && room != 4) length = room < kDataMax ? room : static_cast<uint32_t>(kDataMax);
                 memcpy(input + kRequestAt + 24, &length, 4);
             }
             if ((set || code == SHENG_SIOCGA80211) && length <= kDataMax && sent <= kDataMax) {

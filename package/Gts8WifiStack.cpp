@@ -398,6 +398,40 @@ void publishAddress(const uint8_t mac[6]) {
     wlan->release();
   }
 }
+
+// gts8-wifi-oslog=1, debugging only: what macOS's Wi-Fi service says. A launchd job of the test addon writes its log lines to
+// /private/var/db/gts8-wifi/airportd.log for 20 minutes; new lines are copied to the kernel log, anything in quotes left out (network names).
+void serviceLog(void *, wait_result_t) {
+  size_t done = 0;
+  unsigned lines = 0;
+  for (unsigned round = 0; round < 260 && lines < 5000; ++round) {
+    IOSleep(5000);
+    uint8_t *data = nullptr;
+    size_t size = 0;
+    if (gts8_wifi_file_read("airportd.log", &data, &size)) continue;
+    if (size < done) done = 0;   // written anew
+    while (done < size && lines < 5000) {
+      size_t end = done;
+      while (end < size && data[end] != '\n') ++end;
+      if (end == size) break;   // the last line is not complete yet
+      char line[360];
+      size_t n = 0;
+      char quote = 0;
+      for (size_t i = done; i < end && n + 2 < sizeof line; ++i) {
+        const char c = char(data[i]);
+        if (quote) { if (c == quote) { line[n++] = c; quote = 0; } continue; }
+        if (c == '"' || (c == '\'' && (i == done || data[i - 1] < '0'))) quote = c;
+        line[n++] = c >= 32 && c < 127 ? c : '?';
+      }
+      line[n] = 0;
+      LOG("os: %s", line);
+      ++lines;
+      done = end + 1;
+    }
+    IOFreeData(data, size);
+  }
+  thread_terminate(current_thread());
+}
 }  // namespace
 
 // What Gts8WifiNet.cpp asks of the board.
@@ -429,6 +463,11 @@ extern "C" void gts8_wifi_stack_run(vm_offset_t bar, uint32_t barBytes, vm_offse
   board.cfg_read = cfgRead;
   board.cfg_write = cfgWrite;
   board.msi_target = msiTarget;
+  uint32_t oslog = 0;
+  if (PE_parse_boot_argn("gts8-wifi-oslog", &oslog, sizeof oslog) && oslog) {
+    thread_t thread = nullptr;
+    if (kernel_thread_start(serviceLog, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+  }
   uint32_t debug = 0x60;   // ath11k's debug classes: boot and QMI
   PE_parse_boot_argn("gts8-wifi-debug", &debug, sizeof debug);
   board.diagnostics = debug;
