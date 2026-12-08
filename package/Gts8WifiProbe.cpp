@@ -427,6 +427,12 @@ void look() {
 // WLAN_EN low and ran on, so v70 and v77 stopped when the chip's WLAN part came up with only that rail asked for. The other five are shared
 // with the SoC: they are asked for at the vendor DT's voltages (cnss-qca6490 vdd-wlan-*-config, inside each regulator's own limits) and in
 // high-power mode. RPMh takes the highest vote of all, so this can only raise them. One rail at a time, written to the log first.
+// With gts8-wifi-aon=3: what comes next is on the disk before it is done (v176a reset the board somewhere between WLAN_EN and the first PCIe line).
+void mark(const char *next) {
+  if (gAonOnly != 2) return;
+  LOG("mark: next: %s; if the log ends here, that stopped the board", next);
+  aonFlush();
+}
 bool voteSixRails() {
   uint8_t *db = static_cast<uint8_t *>(IOMallocData(kCmdDbSize));
   const vm_offset_t dbw = ml_io_map(kCmdDb, kCmdDbSize), rsc = ml_io_map(kRsc, 0x10000);
@@ -544,6 +550,7 @@ bool powerAndLink() {
   stage(kWlanEnHigh);
 
   // 3. The PCIe0 GDSC (RETAIN_FF on, SW_COLLAPSE off).
+  mark("1 of 8: the PCIe power domain, its clocks and resets");
   setClr(gcc, kGdsc, 1u << 11, 1u);
   if (!waitBits(gcc, kGdsc, 0x80000000u, 0x80000000u, 10000)) { LOG("stop: PCIe0 GDSC stays off (%08x)", rd(gcc, kGdsc)); stage(-kGdscOn); return false; }
   stage(kGdscOn);
@@ -587,6 +594,7 @@ bool powerAndLink() {
   setClr(parf, kParfAxiHalt, 1u << 31, 0);            // AXI master write address halt enable
   stage(kParfReady);
 
+  mark("2 of 8: the PCIe PHY");
   // 6. qmp_pcie_power_on: the vendor sequence, the pipe clock from the PHY, out of reset, start, PHYSTATUS low.
   using namespace gts8_wifi_phy;
   for (const Init &e : kSequence) wr(phy, e.offset, e.value);
@@ -615,6 +623,7 @@ bool powerAndLink() {
     wr(parf, kParfBdfToSid + 4u * crc, 0x100u << 16 | 1u << 8);
   }
 
+  mark("3 of 8: the root port's registers");
   // 8. The root port: bus numbers, memory and bus master, the target speed (dw_pcie_link_set_max_speed, the vendor's Gen2).
   wr(dbi, kBusNumbers, 0x00010100);
   setClr(dbi, kCommand, 0x6u, 0);
@@ -628,6 +637,7 @@ bool powerAndLink() {
 
   // 9. qcom_ep_reset_deassert: PERST# low for at least 100 ms, then high; the LTSSM (qcom_pcie_2_3_2_ltssm_enable); L0. A failed
   // attempt (gts8-wifi-retry) turns the LTSSM off, holds PERST#, cycles WLAN_EN with the XO request, and tries again for longer.
+  mark("4 of 8: PERST# up and link training with the chip");
   IOSleep(100);
   bool up = false;
   for (unsigned attempt = 1; attempt <= gRetry && !up; ++attempt) {
@@ -698,6 +708,7 @@ bool powerAndLink() {
   if (!up) { stage(-kLinkUp); return false; }
   stage(kLinkUp);
 
+  mark("5 of 8: the link is UP; the config window and the chip's ID");
   // 10. Outbound iATU region 0 (unrolled at the ATU base, 0x200 per region): the 1 MiB config window as type 0 accesses to bus 1 device 0.
   wr(atu, 0x08, uint32_t(kConfig));
   wr(atu, 0x0c, uint32_t(kConfig >> 32));
@@ -719,6 +730,7 @@ bool powerAndLink() {
 // M1 complete: the MEM window forwarded to bus 1 (root port memory base/limit, outbound iATU region 1), BAR0 sized and placed in it,
 // memory decoding and bus mastering on, the MHI registers read.
 bool assignBar() {
+  mark("6 of 8: the memory window and BAR0");
   const vm_offset_t r1 = atu + 0x200;
   wr(r1, 0x08, uint32_t(kMemBase));
   wr(r1, 0x0c, uint32_t(kMemBase >> 32));
@@ -743,6 +755,7 @@ bool assignBar() {
   setClr(cfg, 0x04, 0x6u, 0);
   gts8_wifi_stats[10] = rd(cfg, 0x10);
   gBarBytes = size < 0x200000 ? size : 0x200000;
+  mark("7 of 8: the chip's own registers through BAR0");
   bar = ml_io_map(address, gBarBytes);
   if (!bar) { LOG("stop: BAR0 not mapped"); stage(-kBarAssigned); return false; }
   const uint32_t bhi = rd(bar, chip::kBhiOff);
@@ -1063,7 +1076,7 @@ void wifiThread(void *, wait_result_t) {
   if (gMode == 1 && gAonOnly == 1) aonOnly();
   if (gMode == 1 && gAonOnly == 2) railsAndEnable();
   stage(kLooked);
-  if (gMode >= 2 && powerAndLink() && gMode >= 3 && assignBar() && gMode >= 4) firmwareBoot();
+  if (gMode >= 2 && powerAndLink() && gMode >= 3 && assignBar() && gMode >= 4) { mark("8 of 8: the firmware, with the chip reading our memory"); firmwareBoot(); }
   LOG("done at step %d", int(gts8_wifi_stats[0]));
   thread_terminate(current_thread());
 }
