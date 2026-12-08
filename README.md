@@ -2,7 +2,7 @@
 
 An experimental port of **macOS 27.3 (26C5035r)** to the **Samsung Galaxy Tab S8 Wi-Fi** (`gts8wifi`, Snapdragon 8 Gen 1 /
 SM8450), built with [UniXNU](https://github.com/UniXNU). macOS runs directly on the tablet, not in an emulator or a virtual
-machine app: the desktop, Finder, Safari and System Settings work, with touch, Bluetooth and USB devices.
+machine app: the desktop, Finder, Safari and System Settings work, with touch, Wi-Fi, Bluetooth and USB devices.
 
 > [!WARNING]
 > **This is a hobby project and not a ready-to-flash ROM.** There is no image to download. You need an unlocked bootloader,
@@ -17,6 +17,7 @@ Tested on one SM-X700 only.
 | --- | --- |
 | Display (landscape), touch, GPU acceleration | Works |
 | Brightness slider, volume and power buttons | Works |
+| Wi-Fi | **New.** Networks are listed and joined in System Settings (2.4 and 5 GHz, tested with one WPA2 router). Not tested for long yet |
 | Bluetooth mouse | Works |
 | Storage (files survive a restart) | Works |
 | Battery level, charging (5 V and 9 V USB PD) | Works; charging slows down when the board is warm |
@@ -24,9 +25,9 @@ Tested on one SM-X700 only.
 | USB audio interface (tested: SSL 2 MKII) | Mostly works; playback sometimes fails to start and needs a second try |
 | Built-in speakers | Works, with a low volume limit. **Samsung's speaker protection is not running** |
 | CPU | The four small cores are used, up to 1.57 GHz. The big cores are off because of heat |
-| USB tethering from an Android phone | **Experimental.** It can stall after plugging in. Tested only with a Galaxy S25 (Android 17) |
+| USB tethering from an Android phone | **Experimental**, and off while Wi-Fi is built in. It can stall after plugging in. Tested only with a Galaxy S25 (Android 17) |
 | Video | No hardware decoding: YouTube stutters even at 360p |
-| Wi-Fi, cameras, microphones, sleep | Do not work |
+| Cameras, microphones, sleep | Do not work |
 | Apps with Apple's DRM, such as Music | Do not work |
 
 The first 10 to 15 minutes after a restart are slow, because macOS does a lot of work in the background.
@@ -45,29 +46,32 @@ publish built boot images either, since they contain both.
 
 | Path | Contents |
 | --- | --- |
-| `package/` | The tablet's drivers: USB, battery and charging, speakers, backlight, buttons, touch, tethering |
+| `package/` | The tablet's drivers: USB, battery and charging, speakers, backlight, buttons, touch, Wi-Fi, tethering |
+| `drivers/Ath11kWifi/` | Builds Linux's ath11k driver for XNU from fetched sources |
 | `patches/` | Changes to XNU and UniXNU |
 | `scripts/` | Build, packaging and test scripts |
 | `board.toml`, `configs/`, `dts/` | The board's configuration |
 | `docs/macos-data-seed.md` | Making the macOS account and data volume |
+| `docs/macos-wifi.md` | How Wi-Fi works and how to build it in |
 | `.github/workflows/` | The parts that must be built on a Mac runner |
 
 ## Building
 
 There is no complete step-by-step guide yet. In short: the kernel, the graphics runtime and the data volume are built by the
-three GitHub workflows in your own fork, with your own secrets; the boot image is then put together on a Linux PC with
+GitHub workflows in your own fork, with your own secrets (Wi-Fi has one more, see `docs/macos-wifi.md`); the boot image is then put together on a Linux PC with
 UniXNU and written to the `boot` partition from TWRP.
 
 ## Credits
 
 This port stands on [UniXNU](https://github.com/UniXNU) and its device ports, above all the Xiaomi 12 port
 ([UniXNU-cupid](https://github.com/obaosp/UniXNU-cupid)), which this repository started from, and the Xiaomi ports whose
-audio, storage and display code it reuses. The firmware side uses [Mu-Silicium](https://github.com/Project-Silicium/Mu-Silicium). Hardware details come from mainline Linux
+audio, storage, display and network code it reuses. Wi-Fi is Linux's ath11k, mac80211 and cfg80211 on UniXNU's
+[Ath12kWifi](https://github.com/UniXNU/Ath12kWifi) module, with wpa_supplicant. The firmware side uses [Mu-Silicium](https://github.com/Project-Silicium/Mu-Silicium). Hardware details come from mainline Linux
 and from the kernel source Samsung publishes. Much of the code was written with Claude.
 
 ## License
 
 Each source file names its license in an SPDX line: mostly BSD-2-Clause-Patent (see `LICENSE`) and MIT; `package/Gts8QbtBoot.c`
-is GPL-2.0-only. Files without such a line that came from other projects stay under their authors' terms.
+is GPL-2.0-only. The Linux sources that the Wi-Fi build fetches are partly GPL-2.0, one more reason not to publish built kernels. Files without such a line that came from other projects stay under their authors' terms.
 
 Not affiliated with Apple, Samsung or Qualcomm. macOS is a trademark of Apple Inc.
