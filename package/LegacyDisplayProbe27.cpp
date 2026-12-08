@@ -1022,6 +1022,15 @@ void gts8IpiReport()
 {
     if (gts8_idle_report) gts8_idle_report();
     gts8SpiProbe();
+    if (&armcpu_ipi_sent && &armcpu_ipi_interrupts && armcpu_ipi_interrupts) {
+        // Signals to a core that has one pending already become one: fewer taken than sent is normal, none taken is not.
+        static uint64_t sent, taken;
+        const uint64_t s = armcpu_ipi_sent, t = armcpu_ipi_interrupts;
+        printf("gts8-ipi: in this report %llu sent, %llu taken (all: %llu, %llu)\n", (unsigned long long)(s - sent), (unsigned long long)(t - taken),
+               (unsigned long long)s, (unsigned long long)t);
+        sent = s;
+        taken = t;
+    }
     static bool shown;
     if (!shown && &armcpu_gic_boot && armcpu_gic_boot[3] != 0) {
         shown = true;
