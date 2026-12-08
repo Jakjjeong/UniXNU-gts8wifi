@@ -1,132 +1,73 @@
+# macOS on the Galaxy Tab S8 (SM-X700)
+
+An experimental port of **macOS 27.3 (26C5035r)** to the **Samsung Galaxy Tab S8 Wi-Fi** (`gts8wifi`, Snapdragon 8 Gen 1 /
+SM8450), built with [UniXNU](https://github.com/UniXNU). macOS runs directly on the tablet, not in an emulator or a virtual
+machine app: the desktop, Finder, Safari and System Settings work, with touch, Bluetooth and USB devices.
+
 > [!WARNING]
-> **Work in progress — this port does not boot yet.**
->
-> iOS 27 on the Xiaomi 12 (`cupid`, SM8450) is under active development. The
-> kernel now reaches BSD init; SM8450 UFS storage and the root volume are the
-> active milestone. Build failures, boot loops and kernel panics are expected
-> while the port is unfinished.
->
-> **Please do not open issues about build errors, boot loops or kernel panics
-> until this notice is removed.** The issue tracker is closed to those reports;
-> progress is tracked in `STATE.md`, `NEXT.md` and the build notes.
+> **This is a hobby project and not a ready-to-flash ROM.** There is no image to download. You need an unlocked bootloader,
+> TWRP, a Linux PC and the patience to build everything yourself. **Installing it erases everything on the tablet**, and it
+> can overheat, crash or lose your files. You do this at your own risk.
 
-# UniXNU cupid — iOS 27 on the Xiaomi 12
+## What works
 
-Bring-up of **iOS 27.0.1 (24A446, arm64e)** on the **Xiaomi 12** (`cupid`,
-Qualcomm **SM8450**), presented to iOS as an **iPhone 16 Pro Max**
-(`iPhone17,2`, `D94AP`).
+Tested on one SM-X700 only.
 
-This is a phone port, so it uses an **iPhone-flavoured** OS profile. It does
-**not** boot the iPadOS 27 profile that ships in UniXNU main: different IPSW,
-original kexts and product identity.
-
-## Why iOS 27
-
-iOS 27 is the current target. The sheng port boots 24A446 with XnuPrelink's
-upstream 156-binding `fileset-24A446-symbols.json`, not the earlier shim list.
-Retargeted to the iPhone17,2 24A446 kernelcache and merged with the surviving
-shims, the fixture leaves **36 stubbed targets / 17 missing** in CI. The
-kernel passes every remaining import stub and reaches BSD init. The next
-blocker is storage: no SM8450 UFS block driver is selected, so no root
-`IOMedia` appears. `notes/ROOT-UFS.md` records this milestone.
-
-## Hardware
-
-| Block | cupid |
+| Feature | Status |
 | --- | --- |
-| SoC | SM8450 (Snapdragon 8 Gen 1), 8 cores: 4x A510, 3x A710, 1x X2 |
-| RAM | 8 / 12 GiB LPDDR5 |
-| Storage | UFS 3.1; UFS HC `0x1d84000`, QMP PHY `0x1d87000` |
-| Display | 1080x2400, DSI command mode + DSC, 60/90/120 Hz, cont-splash `0xb8000000` |
-| Touch | STMicroelectronics FTS over QUPv3 SE4 SPI, IRQ GPIO 21, reset GPIO 20 |
-| GPU | Adreno 730 `0x3d00000`, GMU 730.1 `0x3d6a000`, SMMU `0x3da0000` |
-| PMIC | PM8550 / PMK8550 |
-| Identity | iPhone17,2 / D94AP, `qcom,msm-id = <457>` |
+| Display (landscape), touch, GPU acceleration | Works |
+| Brightness slider, volume and power buttons | Works |
+| Bluetooth mouse | Works |
+| Storage (files survive a restart) | Works |
+| Battery level, charging (5 V and 9 V USB PD) | Works; charging slows down when the board is warm |
+| USB hub, keyboard, MIDI keyboards, FAT32 sticks | Works |
+| USB audio interface (tested: SSL 2 MKII) | Mostly works; playback sometimes fails to start and needs a second try |
+| Built-in speakers | Works, with a low volume limit. **Samsung's speaker protection is not running** |
+| CPU | The four small cores are used, up to 1.57 GHz. The big cores are off because of heat |
+| USB tethering from an Android phone | **Experimental.** It can stall after plugging in. Tested only with a Galaxy S25 (Android 17) |
+| Video | No hardware decoding: YouTube stutters even at 360p |
+| Wi-Fi, cameras, microphones, sleep | Do not work |
+| Apps with Apple's DRM, such as Music | Do not work |
 
-Sources: mainline Linux `sm8450.dtsi` at
-`f1586048fb1dabb91c82fbe11557e505587973d3`; LineageOS
-`android_kernel_xiaomi_sm8450-devicetrees` (`cupid-sm8450.dtsi`,
-`waipio-sde-display.dtsi`, `dsi-panel-l3-42-02-0a-dsc-cmd.dtsi`).
+The first 10 to 15 minutes after a restart are slow, because macOS does a lot of work in the background.
 
-## Structure
+## Please do not
+
+- **install macOS updates.** The port is made for exactly this build; turn automatic updates off.
+- **turn on FileVault or Lockdown Mode.** Neither has been tested, and FileVault could cost you your data.
+- leave the tablet charging unattended or on something soft. It gets warm.
+
+## What is in this repository
+
+Drivers, kernel patches and build scripts for this tablet. **It contains no macOS and no Samsung or Qualcomm firmware**, and
+neither may be redistributed: you download macOS from Apple and take the firmware from your own tablet. Please do not
+publish built boot images either, since they contain both.
 
 | Path | Contents |
 | --- | --- |
-| `board.toml` | Format 2 board: SM8450 source, iOS 27 profile, stage-0 components |
-| `profiles/os/ios-27.0.1-24A446/` | The iPhone17,2 iOS 27 profile |
-| `configs/cupid_ios27_defconfig` | Stage-0 iOS 27 kernel configuration |
-| `dts/cupid.dts` | Memory, splash, CPU clusters; peripherals as they are enabled |
-| `feeds.toml` | Pinned [`UniXNU-sm8450-common`](https://github.com/obaosp/UniXNU-sm8450-common) source |
-| `porting.toml` | Per-area inputs, findings, limits and next action |
-| `scripts/install-os-profile.sh` | Copies the iOS 27 profile into a UniXNU checkout |
-| `scripts/package.sh` | Standard UniXNU packaging script (do not edit) |
+| `package/` | The tablet's drivers: USB, battery and charging, speakers, backlight, buttons, touch, tethering |
+| `patches/` | Changes to XNU and UniXNU |
+| `scripts/` | Build, packaging and test scripts |
+| `board.toml`, `configs/`, `dts/` | The board's configuration |
+| `docs/macos-data-seed.md` | Making the macOS account and data volume |
+| `.github/workflows/` | The parts that must be built on a Mac runner |
 
-## Why a shipped profile
+## Building
 
-UniXNU resolves `profiles/os/<name>` from its own checkout and main has only
-`ipados-17.7.11`, `ipados-26.5.2` and `ipados-27.0.1`. The iPhone 27 profile
-here is built from the iPhone17,2 27.0.1 kernelcache (`xnu-13432.2.10~2`) and
-XnuPrelink's retargeted 24A446 fixture: iPhone17,2 IPSW pins, the AMFI
-early-init wrapper `0xfffffff00921000c`, the iPhone prelink roots (no
-`IOHIDEventDriver` bundle), and the OS/SystemOS volume UUIDs and image digests
-from the macOS AEA pass. `patches/xnuprelink/fileset-cupid-24A446-symbols.json`
-binds the reviewed functions and the 13 vnode descriptors.
-`scripts/install-os-profile.sh` installs the profile before `defconfig`.
+There is no complete step-by-step guide yet. In short: the kernel, the graphics runtime and the data volume are built by the
+three GitHub workflows in your own fork, with your own secrets; the boot image is then put together on a Linux PC with
+UniXNU and written to the `boot` partition from TWRP.
 
-## Build (host)
+## Credits
 
-```sh
-git clone https://github.com/UniXNU/UniXNU ../UniXNU
-scripts/install-os-profile.sh ../UniXNU
-cd ../UniXNU
-./unixnu defconfig cupid_ios27_defconfig -D ../UniXNU-cupid
-./unixnu fetch -D ../UniXNU-cupid
-./unixnu status --json -D ../UniXNU-cupid
-./unixnu build kernel -D ../UniXNU-cupid      # Xcode + iphoneos SDK
-```
+This port stands on [UniXNU](https://github.com/UniXNU) and its device ports, above all the Xiaomi 12 port
+([UniXNU-cupid](https://github.com/obaosp/UniXNU-cupid)), which this repository started from, and the Xiaomi ports whose
+audio, storage and display code it reuses. The firmware side uses [Mu-Silicium](https://github.com/Project-Silicium/Mu-Silicium). Hardware details come from mainline Linux
+and from the kernel source Samsung publishes. Much of the code was written with Claude.
 
-Full images need the current `uefi-sheng` firmware checkout with this
-repository's cupid overlay copied in (see `.github/workflows/macos.yml`), the
-platform seed `UNIXNU_UNIQUE_CHIP_ID` and a Data seed:
+## License
 
-```sh
-scripts/package.sh --os ios-27.0.1-24A446 --uefi ../uefi-sheng
-```
+Each source file names its license in an SPDX line: mostly BSD-2-Clause-Patent (see `LICENSE`) and MIT; `package/Gts8QbtBoot.c`
+is GPL-2.0-only. Files without such a line that came from other projects stay under their authors' terms.
 
-## macOS account (Galaxy Tab S8)
-
-The macOS account (short name, full name, password), the screen lock and the language are chosen by whoever builds the
-image: set the `UNIXNU_ACCOUNT_PASSWORD` secret, then run `.github/workflows/macos-roots.yml` with your inputs. See
-[docs/macos-data-seed.md](docs/macos-data-seed.md).
-
-## CI
-
-`.github/workflows/macos.yml` runs resolve + `build kernel` + prelink on a
-`macos-26` runner and uploads text logs. It needs no firmware and no secrets.
-The prelink builds the fileset reference, applies the reviewed fixture and
-publishes the stub/missing counts; `logs/*.log` and `kernel/*.json` are uploaded
-even when the kernel step fails. `.github/workflows/package.yml` is the full
-image build and still needs the platform seed and Data seed.
-
-## Status
-
-| Area | State |
-| --- | --- |
-| Configuration, CPU/interrupts | `implemented` (host) |
-| Kernel build + prelink | CI job; iOS 27 prelink with the retargeted fixture (**36 stubs / 17 missing**); kernel reaches BSD init |
-| Storage / root | `planned`: SM8450 UFS block driver + iOS 27 userdata image (`notes/ROOT-UFS.md`, `.github/workflows/userdata.yml`) |
-| Firmware, storage, display, input, GPU, network, audio, power | `planned` |
-
-Device-side work is blocked on the phone: the build host has no `adb`,
-`fastboot` or USB bus. The first device gates are the arm64e PAC requirement
-checks from <https://unixnu.com/porting/arm64e> (PAuth keys writable at EL1, PAC
-instructions not trapped, native 4 KiB stage 1).
-
-## Documentation
-
-- [Porting](https://unixnu.com/porting/) · [arm64e profiles](https://unixnu.com/porting/arm64e)
-- [Device repository](https://unixnu.com/porting/device-repository) · [Records](https://unixnu.com/porting/records)
-- [Building](https://unixnu.com/building) · [Bring-up](https://unixnu.com/porting/bring-up)
-- [UFS](https://unixnu.com/porting/ufs) · [Display](https://unixnu.com/porting/display) · [Input](https://unixnu.com/porting/input)
-
-Released under the BSD-2-Clause-Patent License.
+Not affiliated with Apple, Samsung or Qualcomm. macOS is a trademark of Apple Inc.
