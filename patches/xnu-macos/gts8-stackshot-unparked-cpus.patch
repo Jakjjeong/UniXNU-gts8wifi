@@ -11,8 +11,8 @@ diff --git a/osfmk/arm/model_dep.c b/osfmk/arm/model_dep.c
 + * sends none: every core keeps SIGPdisabled and cpu_signal() refuses every target. DebuggerXCallEnter then counts no
 + * core to wait for and returns at once, and a stackshot runs in the debugger context (not_in_kdp = 0, pmap locks
 + * skipped) while the other cores keep running: pmap_tt1_deallocate's assert(not_in_kdp) fired on a core destroying
-+ * a failed spawn's map. A stackshot is refused (KERN_NOT_SUPPORTED, ENOTSUP to its caller) when a core that runs or
-+ * idles cannot be signalled. Panics and other debugger entries are unchanged. stackshot-unparked=1 restores the
++ * a failed spawn's map. With IPIs on (gts8-ipi) a busy core missed the 10 ms the cross-call allows and the kernel
++ * panicked (v187). So every stackshot is refused (ENOTSUP to its caller), panics are unchanged; stackshot-unparked=1 restores the
 + * stock behaviour; gts8_stackshot_refused counts the refusals.
 + */
 +static TUNABLE(bool, gts8_stackshot_unparked, "stackshot-unparked", false);
@@ -47,12 +47,12 @@ diff --git a/osfmk/arm/model_dep.c b/osfmk/arm/model_dep.c
  		return KERN_SUCCESS;
  	}
  
-+	/* gts8wifi: no stackshot while a running core cannot be parked (see gts8_debugger_unsignallable_cpu). */
++	/* gts8wifi: no stackshot, whether or not the cores can be parked (see gts8_debugger_unsignallable_cpu). */
 +	if (is_stackshot && !proceed_on_sync_failure && !gts8_stackshot_unparked) {
 +		int unsignallable = gts8_debugger_unsignallable_cpu(cpu_data_ptr);
-+		if (unsignallable >= 0) {
++		{
 +			if (os_atomic_inc_orig(&gts8_stackshot_refused, relaxed) == 0) {
-+				kprintf("%s: stackshot refused: cpu %d cannot be signalled (SIGPdisabled)\n", __func__, unsignallable);
++				kprintf("%s: stackshot refused (first core without IPIs: %d, -1: none)\n", __func__, unsignallable);
 +			}
 +			cpu_data_ptr->debugger_active--;
 +			return KERN_NOT_SUPPORTED;
