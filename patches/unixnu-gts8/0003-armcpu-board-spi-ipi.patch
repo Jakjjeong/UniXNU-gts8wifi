@@ -1,5 +1,5 @@
 --- a/drivers/ArmCpu/ArmCpu.cpp	2026-12-08 12:12:46.137654097 +0900
-+++ b/drivers/ArmCpu/ArmCpu.cpp	2026-12-08 14:17:09.068082144 +0900
++++ b/drivers/ArmCpu/ArmCpu.cpp	2026-12-08 14:40:49.792730738 +0900
 @@ -160,6 +160,12 @@
  static const uint32_t kSgiPpiEnable = 1U | (1U << 27);
  
@@ -50,16 +50,23 @@
    __asm__ volatile ("dsb ishst" ::: "memory");
    write32 (dist, 0x200 + (id / 32) * 4, 1U << (id % 32));
    __asm__ volatile ("dsb sy" ::: "memory");
-@@ -858,7 +883,7 @@
+@@ -858,7 +883,14 @@
        armcpu_irq_phase=4;
        if (ipi_handler != nullptr) { ipi_handler (); }
        armcpu_irq_phase=5;
 -    } else if (gSpiIpi && (id & 0xffffff) >= kIpiSpiBase && (id & 0xffffff) < kIpiSpiBase + 8) {
 +    } else if (gSpiIpi && (gBoardIpi ? (id & 0xffffff) == ipiIntid (logicalId & 7) : (id & 0xffffff) >= kIpiSpiBase && (id & 0xffffff) < kIpiSpiBase + 8)) {
++      if (gBoardIpi) {
++        // The line is level-sensitive: what GICD_ISPENDR set stays pending through the acknowledge until GICD_ICPENDR clears it (v164a: one IPI was
++        // taken 430000 times a second). Cleared before the handler looks at the signals, so one sent from here on is pending again.
++        const uint32_t line = static_cast<uint32_t> (id & 0xffffff);
++        write32 (gDist, 0x280 + (line / 32) * 4, 1U << (line % 32));
++        __asm__ volatile ("dsb sy" ::: "memory");
++      }
        armcpu_ipi_interrupts = armcpu_ipi_interrupts + 1;
        armcpu_core_sgi[logicalId & 7] = armcpu_core_sgi[logicalId & 7] + 1;
        wokenBy (core, 1);
-@@ -937,6 +962,20 @@
+@@ -937,6 +969,20 @@
    core.cancelled = core.cancelled + 1;
  }
  
