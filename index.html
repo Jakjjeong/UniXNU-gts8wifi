@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>macOS on the Galaxy Tab S8</title>
+<meta name="description" content="An experimental port of macOS 27.3 to the Samsung Galaxy Tab S8: what works, what does not, and the source code.">
+<style>
+:root { --bg: #f6f4ef; --ink: #1d2320; --soft: #5c665f; --line: #d9d5ca; --card: #fffdf8; --accent: #1f6b57; --ok: #1f6b57; --part: #9a6200; --no: #a33a2c; }
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #141816; --ink: #e9ebe6; --soft: #a3ada6; --line: #2e3531; --card: #1b201d; --accent: #7cc9b0; --ok: #7cc9b0; --part: #e2b25c; --no: #ec8f80; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 17px/1.6 system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans KR", sans-serif; }
+main, header, footer { max-width: 860px; margin: 0 auto; padding: 0 22px; }
+header { padding-top: 72px; }
+h1 { font-size: clamp(2.1rem, 6vw, 3.5rem); line-height: 1.08; letter-spacing: -0.025em; margin: 0 0 18px; text-wrap: balance; }
+h2 { font-size: 1.45rem; letter-spacing: -0.01em; margin: 60px 0 14px; }
+p { margin: 0 0 14px; max-width: 64ch; }
+.lead { font-size: 1.18rem; color: var(--soft); }
+a { color: var(--accent); text-underline-offset: 3px; }
+.actions { display: flex; flex-wrap: wrap; gap: 12px; margin: 26px 0 0; }
+.actions a { display: inline-block; padding: 11px 18px; border-radius: 8px; border: 1px solid var(--accent); text-decoration: none; font-weight: 600; }
+.actions a:first-child { background: var(--accent); color: var(--bg); }
+.actions a:focus-visible, a:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+figure { margin: 40px 0 0; }
+figure img { display: block; width: 100%; height: auto; border-radius: 12px; border: 1px solid var(--line); }
+figcaption { color: var(--soft); font-size: 0.92rem; margin-top: 9px; }
+.note { margin: 40px 0 0; padding: 18px 20px; background: var(--card); border: 1px solid var(--line); border-radius: 10px; }
+.note p:last-child { margin: 0; }
+.facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 1px; background: var(--line); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; margin: 0; }
+.facts div { background: var(--card); padding: 14px 16px; }
+.facts dt { color: var(--soft); font-size: 0.88rem; }
+.facts dd { margin: 2px 0 0; font-weight: 600; }
+.wrap { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; }
+th, td { text-align: left; vertical-align: top; padding: 11px 14px 11px 0; border-bottom: 1px solid var(--line); }
+th { font-size: 0.88rem; color: var(--soft); font-weight: 600; }
+td:nth-child(2) { white-space: nowrap; font-weight: 600; }
+.ok { color: var(--ok); } .part { color: var(--part); } .no { color: var(--no); }
+ul { padding-left: 20px; margin: 0; } li { margin-bottom: 8px; max-width: 64ch; }
+footer { margin-top: 70px; padding-top: 22px; padding-bottom: 50px; border-top: 1px solid var(--line); color: var(--soft); font-size: 0.92rem; }
+</style>
+</head>
+<body>
+<header>
+  <h1>macOS on the Galaxy&nbsp;Tab&nbsp;S8</h1>
+  <p class="lead">An experimental port of macOS 27.3 that runs directly on Samsung's tablet, with touch, Bluetooth and USB devices. It is a hobby project, and a lot of it is still rough.</p>
+  <div class="actions">
+    <a href="https://github.com/Jakjjeong/UniXNU-gts8wifi">Source code on GitHub</a>
+    <a href="#status">What works</a>
+  </div>
+  <figure id="photo">
+    <img src="tablet.jpg" alt="The macOS desktop running on a Galaxy Tab S8" onerror="document.getElementById('photo').remove()">
+    <figcaption>The macOS desktop on the tablet.</figcaption>
+  </figure>
+  <div class="note">
+    <p><strong>There is nothing to download and flash.</strong> You would have to build everything yourself, with an unlocked bootloader, TWRP and a Linux PC. There is no complete guide yet.</p>
+    <p>Installing it erases everything on the tablet. It can overheat, crash or lose files, and you do it at your own risk.</p>
+  </div>
+</header>
+<main>
+  <h2>The tablet</h2>
+  <dl class="facts">
+    <div><dt>Model</dt><dd>Galaxy Tab S8 Wi-Fi (SM-X700)</dd></div>
+    <div><dt>Chip</dt><dd>Snapdragon 8 Gen 1</dd></div>
+    <div><dt>System</dt><dd>macOS 27.3 (26C5035r)</dd></div>
+    <div><dt>Built with</dt><dd>UniXNU</dd></div>
+  </dl>
+
+  <h2 id="status">What works</h2>
+  <p>Tested on a single tablet.</p>
+  <div class="wrap">
+  <table>
+    <thead><tr><th>Feature</th><th>Status</th><th>Details</th></tr></thead>
+    <tbody>
+      <tr><td>Display, touch, GPU</td><td class="ok">Works</td><td>Landscape only</td></tr>
+      <tr><td>Brightness, buttons</td><td class="ok">Works</td><td>Slider, volume and power keys</td></tr>
+      <tr><td>Bluetooth</td><td class="ok">Works</td><td>Tested with a mouse</td></tr>
+      <tr><td>Storage</td><td class="ok">Works</td><td>Files survive a restart</td></tr>
+      <tr><td>Battery and charging</td><td class="ok">Works</td><td>Up to 9 V; slower when the board is warm</td></tr>
+      <tr><td>USB hub, keyboard, MIDI</td><td class="ok">Works</td><td>FAT32 sticks too</td></tr>
+      <tr><td>Built-in speakers</td><td class="part">Limited</td><td>Low volume limit; Samsung's speaker protection is not running</td></tr>
+      <tr><td>USB audio interface</td><td class="part">Mostly</td><td>SSL 2 MKII; playback sometimes needs a second try</td></tr>
+      <tr><td>USB tethering</td><td class="part">Experimental</td><td>Can stall after plugging in; tested only with a Galaxy S25</td></tr>
+      <tr><td>Speed</td><td class="part">Slow</td><td>Four small cores up to 1.57 GHz; the first 10 to 15 minutes after a restart are the slowest</td></tr>
+      <tr><td>Video</td><td class="part">Stutters</td><td>No hardware decoding, so even 360p is not smooth</td></tr>
+      <tr><td>Wi-Fi, cameras, microphones, sleep</td><td class="no">No</td><td></td></tr>
+      <tr><td>Apps with Apple's DRM, such as Music</td><td class="no">No</td><td></td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <h2>If you build it</h2>
+  <ul>
+    <li>Turn automatic updates off and never install a macOS update. The port fits exactly one build.</li>
+    <li>Leave FileVault and Lockdown Mode off. Neither has been tested.</li>
+    <li>Do not leave it charging unattended or on something soft. It gets warm.</li>
+    <li>Do not share built images. They contain Apple's and Samsung's files, which nobody but them may distribute. The repository holds only drivers, patches and scripts.</li>
+  </ul>
+
+  <h2>Credits</h2>
+  <p>The port stands on <a href="https://github.com/UniXNU">UniXNU</a> and its device ports, above all the <a href="https://github.com/obaosp/UniXNU-cupid">Xiaomi 12 port</a> it started from, and on <a href="https://github.com/Project-Silicium/Mu-Silicium">Mu-Silicium</a>. Hardware details come from mainline Linux and Samsung's published kernel source. Much of the code was written with Claude.</p>
+</main>
+<footer>
+  Not affiliated with Apple, Samsung or Qualcomm. macOS is a trademark of Apple Inc.
+</footer>
+</body>
+</html>
