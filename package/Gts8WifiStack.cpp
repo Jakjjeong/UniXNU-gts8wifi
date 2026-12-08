@@ -35,6 +35,8 @@ extern "C" void _disable_preemption(void);
 extern "C" void _enable_preemption(void);
 extern "C" void sheng_wifi_net_start(const uint8_t mac[6]);   // Gts8WifiNet.cpp
 extern "C" void sheng_wifi_wake(void);
+struct ifnet;
+extern "C" struct ifnet *sheng_ethernet_ifnet(void);   // Gts8Ethernet.cpp
 extern "C" void native_wifi_logf(int level, const char *fmt, ...);
 extern "C" int sheng_wifi_file(const char *name, const uint8_t **data, size_t *size);
 extern "C" int boot_kthread_report(const char *name, char *out, unsigned size);
@@ -460,7 +462,9 @@ extern "C" void gts8_wifi_stack_run(vm_offset_t bar, uint32_t barBytes, vm_offse
       LOG("drv: stage %u%s", stage, stage >= 4 ? ": the radio is registered" : "");
     }
     if (stage >= 4 && scanOnly) scanTest();
-    else if (stage >= 4 && !net) {
+    // Once macOS has named en0: v183a attached before that and the tablet restarted seven seconds after the name came (one run; with the name there
+    // first it ran on).
+    else if (stage >= 4 && !net && sheng_ethernet_ifnet()) {
       net = true;
       nw_wifi_status status = {};
       nw_wifi_status_get(&status);

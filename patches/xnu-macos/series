@@ -34,3 +34,5 @@ gts8-cpu-report.patch
 # Bring-up, log only: the user threads that used a tenth of a core or more since the last gts8-cpu report are named
 # (gts8_hot_tid/gts8_hot_name), and gts8_sample_process can sample one thread id with a deeper frame chain (gts8-hot: lines).
 gts8-hot-sample.patch
+# Wi-Fi (from UniXNU-sheng): the kernel event that tells macOS's Wi-Fi service how a join ended carries 540 bytes, more than one small mbuf.
+wifi-association-event.patch
