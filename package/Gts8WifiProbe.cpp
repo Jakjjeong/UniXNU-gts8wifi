@@ -976,6 +976,7 @@ bool firmwareBoot() {
   flush(table);
   if (!entries) { LOG("stop: BHIe table"); stage(-kDmaReady); return false; }
 
+  mark("8a: the SMMU stream of the chip (0x1c01)");
   // 3. The endpoint's stream (0x1c01) passes through the apps SMMU to physical memory.
   {
     struct smmu_io io = {reinterpret_cast<void *>(smmu), [](void *c, unsigned o) { return rd(reinterpret_cast<vm_offset_t>(c), o); },
@@ -988,11 +989,14 @@ bool firmwareBoot() {
     if (error) { stage(-kDmaReady); return false; }
     gts8_wifi_stats[21] = plan.slot | plan.bank << 16 | 0x80000000u;
   }
+  mark("8b: the PCIe NoC vote (SN7)");
   rpmhVote(0, true);
   stage(kDmaReady);
 
   // 4. The chip's reset, then ASPM off and MSI to the sink.
+  mark("8c: the chip's own reset through BAR0");
   chipReset();
+  mark("8d: ASPM off, interrupts to a spare page, the MHI contexts");
   endpointLinkSetup(sink.pa);
   stage(kChipReset);
 
@@ -1001,6 +1005,7 @@ bool firmwareBoot() {
   const MhiIo mio = {barRead, barWrite, nullptr, gBarBytes < 0x100000 ? gBarBytes : 0x100000u};   // MhiBoot takes at most 1 MiB
   if (mhi_boot_open(&boot, &mio)) { LOG("stop: MHI register layout (bhi %x bhie %x)", boot.bhi, boot.bhie); stage(-kSblStarted); return false; }
   programContexts(ctx);
+  mark("8e: the boot loader's address to the chip: it reads our memory for the first time");
   uint32_t phase = mhi_boot_begin(&boot, 0, seg[0].pa, kSbl < size ? kSbl : size, table.pa, entries * uint32_t(sizeof(MhiBhieEntry)), 0x5eed);
   const uint64_t t0 = nowMs();
   LOG("mhi: boot loader offered (%u bytes at %llx), phase %u ee %u state %u", kSbl < size ? kSbl : size, (unsigned long long)seg[0].pa,
