@@ -5,7 +5,10 @@
 //
 // Device memory: the low DRAM window of Gts8WifiProbe.cpp (the chip takes 32-bit addresses), write-combined (Normal, not cached): nothing to flush.
 // Interrupts: none yet. The chip's MSI writes land in the window's first page, the module looks at every ring once a millisecond.
-// Scan test: until the system's own Wi-Fi service is there, this file plays its part for a scan of all channels (a probe request without a name
+// macOS: once the radio is registered, en0 (Gts8Ethernet.cpp) carries its frames and answers the system's Wi-Fi requests (Gts8WifiNet.cpp). Passwords
+// and keys are handled by wpa_supplicant (org.unixnu.wifi.supplicant, started by launchd), which talks to the driver through the kernel control
+// "org.unixnu.wifi.control" below; nothing of what passes there is logged.
+// Scan test (gts8-wifi-scan=1, instead of all that): this file plays the service's part for a scan of all channels (a probe request without a name
 // and listening) every 40 s, at most five times, and logs what was heard. Network names are logged as their first two letters and length only,
 // addresses not at all.
 #include <stdint.h>
@@ -19,6 +22,9 @@
 #include <kern/thread.h>
 #include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
+#include <sys/errno.h>
+#include <sys/kern_control.h>
+#include <sys/kpi_mbuf.h>
 #include "nw_abi.h"
 #include "nw_control_endpoint.h"
 
@@ -27,6 +33,12 @@ extern "C" volatile uint32_t gts8_wifi_stats[40];
 extern "C" void thread_yield_to_preemption(void);
 extern "C" void _disable_preemption(void);
 extern "C" void _enable_preemption(void);
+extern "C" void sheng_wifi_net_start(const uint8_t mac[6]);   // Gts8WifiNet.cpp
+extern "C" void sheng_wifi_wake(void);
+extern "C" void native_wifi_logf(int level, const char *fmt, ...);
+extern "C" int sheng_wifi_file(const char *name, const uint8_t **data, size_t *size);
+extern "C" int boot_kthread_report(const char *name, char *out, unsigned size);
+extern "C" unsigned boot_cpu_kick(char *out, unsigned size);
 extern "C" void gts8_wifi_stack_run(vm_offset_t bar, uint32_t barBytes, vm_offset_t cfg, uint8_t *window, uint64_t windowPa, uint32_t windowBytes);
 
 #define LOG(fmt, ...) printf("gts8-wifi: " fmt "\n", ##__VA_ARGS__)
@@ -287,7 +299,118 @@ void scanTest() {
     next = now + 40000;
   }
 }
+
+// ---- the kernel control wpa_supplicant connects to (from UniXNU-sheng's WifiProbe.cpp); one client at a time, root only
+struct Client { uint64_t session; uint32_t unit; };
+kern_ctl_ref gControl;
+IOLock *gClientLock;
+Client *gClient;
+errno_t controlError(int status) {
+  switch (status) {
+  case NW_CONTROL_OK: return 0;
+  case NW_CONTROL_INVALID: return EINVAL;
+  case NW_CONTROL_BUSY: return EWOULDBLOCK;
+  case NW_CONTROL_NOT_READY: return ENXIO;
+  case NW_CONTROL_AUTH_FAILED: return EACCES;
+  case NW_CONTROL_TIMED_OUT: return ETIMEDOUT;
+  case NW_CONTROL_UNSUPPORTED: return EOPNOTSUPP;
+  case NW_CONTROL_NO_MEMORY: return ENOBUFS;
+  case NW_CONTROL_NOT_FOUND: return ENOENT;
+  case NW_CONTROL_STALE: return ESTALE;
+  default: return EIO;
+  }
+}
+errno_t serviceConnect(kern_ctl_ref, sockaddr_ctl *address, void **information) {
+  auto *owner = static_cast<Client *>(IOMallocData(sizeof(Client)));
+  if (!owner) return ENOMEM;
+  const int status = nw_wifi_control_attach(&owner->session);
+  if (status) { IOFreeData(owner, sizeof *owner); return controlError(status); }
+  owner->unit = address->sc_unit;
+  IOLockLock(gClientLock); gClient = owner; IOLockUnlock(gClientLock);
+  *information = owner;
+  LOG("net: the Wi-Fi service connected");
+  return 0;
+}
+errno_t serviceDisconnect(kern_ctl_ref, uint32_t, void *information) {
+  if (!information) return 0;   // after a refused connect
+  auto *owner = static_cast<Client *>(information);
+  nw_wifi_control_detach(owner->session);
+  IOLockLock(gClientLock); if (gClient == owner) gClient = nullptr; IOLockUnlock(gClientLock);
+  IOFreeData(owner, sizeof *owner);
+  LOG("net: the Wi-Fi service went away");
+  return 0;
+}
+int readPacket(void *source, void *destination, size_t length) { return mbuf_copydata(static_cast<mbuf_t>(source), 0, length, destination); }
+errno_t serviceRequest(kern_ctl_ref, uint32_t, void *information, mbuf_t packet, int) {
+  const int status = nw_wifi_control_receive(static_cast<Client *>(information)->session, mbuf_pkthdr_len(packet), readPacket, packet);
+  mbuf_freem(packet);
+  return controlError(status);
+}
+void serviceRead(kern_ctl_ref, uint32_t, void *information, int) { nw_wifi_control_writable(static_cast<Client *>(information)->session); }
+errno_t serviceOption(kern_ctl_ref, uint32_t, void *information, int option, void *bytes, size_t *length) {
+  if (option != NW_CONTROL_GET_SESSION) return ENOPROTOOPT;
+  if (!length) return EINVAL;
+  const uint64_t session = static_cast<Client *>(information)->session;
+  if (!bytes || *length < sizeof session) { *length = sizeof session; return EMSGSIZE; }
+  memcpy(bytes, &session, sizeof session);
+  *length = sizeof session;
+  return 0;
+}
+int serviceSend(void *, uint64_t session, const void *bytes, size_t length) {
+  IOLockLock(gClientLock);
+  const bool active = gClient && gClient->session == session;
+  const uint32_t unit = active ? gClient->unit : 0;
+  IOLockUnlock(gClientLock);
+  if (!active) return NW_CONTROL_SEND_CLOSED;
+  const errno_t e = ctl_enqueuedata(gControl, unit, const_cast<void *>(bytes), length, CTL_DATA_EOR);
+  return !e ? NW_CONTROL_SEND_OK : e == ENOBUFS || e == EWOULDBLOCK ? NW_CONTROL_SEND_AGAIN : NW_CONTROL_SEND_CLOSED;
+}
+void serviceWake(void *) { sheng_wifi_wake(); }
+int serviceStart() {
+  gClientLock = IOLockAlloc();
+  if (!gClientLock) return ENOMEM;
+  kern_ctl_reg registration = {};
+  strlcpy(registration.ctl_name, NW_CONTROL_NAME, sizeof registration.ctl_name);
+  registration.ctl_flags = CTL_FLAG_PRIVILEGED | CTL_FLAG_REG_EXTENDED;
+  registration.ctl_sendsize = 256 * 1024;
+  registration.ctl_recvsize = 512 * 1024;
+  registration.ctl_connect = serviceConnect;
+  registration.ctl_disconnect = serviceDisconnect;
+  registration.ctl_send = serviceRequest;
+  registration.ctl_getopt = serviceOption;
+  registration.ctl_rcvd = serviceRead;
+  static const nw_control_transport transport = {nullptr, serviceSend, serviceWake};
+  const int status = nw_wifi_control_transport_set(&transport);
+  return status ? controlError(status) : ctl_register(&registration, &gControl);
+}
+volatile uint32_t gWake;
+
+// The address where macOS looks for the radio's (its Wi-Fi service makes each network's private address from it).
+void publishAddress(const uint8_t mac[6]) {
+  if (IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane)) {
+    if (!chosen->getProperty("mac-address-wifi0")) chosen->setProperty("mac-address-wifi0", const_cast<uint8_t *>(mac), 6);
+    chosen->release();
+  }
+  if (IORegistryEntry *wlan = IORegistryEntry::fromPath("/arm-io/wlan", gIODTPlane)) {
+    if (!wlan->getProperty("local-mac-address")) wlan->setProperty("local-mac-address", const_cast<uint8_t *>(mac), 6);
+    wlan->release();
+  }
+}
 }  // namespace
+
+// What Gts8WifiNet.cpp asks of the board.
+extern "C" void sheng_wifi_wake(void) { gWake = 1; }   // the worker looks every millisecond
+extern "C" void native_wifi_logf(int level, const char *fmt, ...) {
+  char line[200];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(line, sizeof line, fmt, ap);
+  va_end(ap);
+  LOG("net%d: %s", level, line);
+}
+extern "C" int sheng_wifi_file(const char *name, const uint8_t **data, size_t *size) { return fileGet(name, data, size); }
+extern "C" int boot_kthread_report(const char *, char *out, unsigned size) { if (size) out[0] = 0; return -1; }
+extern "C" unsigned boot_cpu_kick(char *out, unsigned size) { if (size) out[0] = 0; return 0; }
 
 // Called on the probe's thread with the link up, BAR0 mapped and the window's SMMU streams open. Does not return when the driver starts.
 extern "C" void gts8_wifi_stack_run(vm_offset_t bar, uint32_t barBytes, vm_offset_t cfg, uint8_t *window, uint64_t windowPa, uint32_t windowBytes) {
@@ -312,11 +435,15 @@ extern "C" void gts8_wifi_stack_run(vm_offset_t bar, uint32_t barBytes, vm_offse
   for (unsigned i = 0; i < 120 && fileGet("amss.bin", &image, &size); ++i) IOSleep(500);
   if (!size) { LOG("drv: stop: no firmware"); return; }
   nw_wifi_set_platform(&platform);
-  static const nw_control_transport transport = {nullptr, controlSend, controlWake};
-  LOG("drv: control %d", nw_wifi_control_transport_set(&transport));
-  nw_wifi_events events = {};
-  events.scan_done = scanDone;
-  nw_wifi_set_events(&events);
+  uint32_t scanOnly = 0;
+  PE_parse_boot_argn("gts8-wifi-scan", &scanOnly, sizeof scanOnly);
+  if (scanOnly) {
+    static const nw_control_transport transport = {nullptr, controlSend, controlWake};
+    LOG("drv: scan test, control %d", nw_wifi_control_transport_set(&transport));
+    nw_wifi_events events = {};
+    events.scan_done = scanDone;
+    nw_wifi_set_events(&events);
+  } else LOG("drv: control for the Wi-Fi service: %d", serviceStart());
   LOG("drv: start (ath11k, window %llx + %x, debug %x)", (unsigned long long)windowPa, windowBytes, debug);
   const int error = nw_wifi_start(&platform, &board);
   LOG("drv: started: %d, stage %u", error, nw_wifi_stats.stage);
@@ -324,6 +451,7 @@ extern "C" void gts8_wifi_stack_run(vm_offset_t bar, uint32_t barBytes, vm_offse
   gts8_wifi_stats[0] = 30;
   uint32_t stage = nw_wifi_stats.stage;
   uint64_t slice = nowNs(), next = 0;
+  bool net = false;
   for (;;) {
     const int busy = nw_wifi_step();
     if (nw_wifi_stats.stage != stage) {
@@ -331,8 +459,15 @@ extern "C" void gts8_wifi_stack_run(vm_offset_t bar, uint32_t barBytes, vm_offse
       gts8_wifi_stats[0] = 30 + stage;
       LOG("drv: stage %u%s", stage, stage >= 4 ? ": the radio is registered" : "");
     }
-    if (stage >= 4) scanTest();
-    if (!busy) { IOSleep(1); slice = nowNs(); }
+    if (stage >= 4 && scanOnly) scanTest();
+    else if (stage >= 4 && !net) {
+      net = true;
+      nw_wifi_status status = {};
+      nw_wifi_status_get(&status);
+      publishAddress(status.mac);
+      sheng_wifi_net_start(status.mac);
+    }
+    if (!busy) { if (!gWake) IOSleep(1); gWake = 0; slice = nowNs(); }
     else if (nowNs() - slice >= 2000000) { thread_yield_to_preemption(); slice = nowNs(); }
     const uint64_t now = nowMs();
     if (now >= next) {

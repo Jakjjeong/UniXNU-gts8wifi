@@ -837,7 +837,7 @@ void chipReset() {
 // given to macOS. Refused when the kernel manages a page of it or when its contents change during a second. Never given back.
 // The mapping is write-combined: only aligned words are written or read through it.
 constexpr uint64_t kLowPa = 0xd1000000;
-constexpr uint32_t kLowBytes = 64 * 1024 * 1024;
+constexpr uint32_t kLowBytes = 80 * 1024 * 1024;
 static_assert(kLowPa + kLowBytes <= 0xd6000000ull, "the low DRAM piece");
 struct Dma { uint8_t *va; uint64_t pa; size_t bytes; };
 uint8_t *gLow;

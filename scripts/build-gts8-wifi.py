@@ -7,7 +7,8 @@
   package/Gts8WifiFile.c      firmware from /private/var/db/gts8-wifi (kernel C flags)
   package/MhiBoot.c/.h        the MHI boot state machine (BHI + BHIe), from UniXNU-sheng
   package/Gts8WifiStack.cpp   gts8-wifi=5: the board's side of the driver module
-  drivers/Ath11kWifi          turns UniXNU's Ath12kWifi module (cloned at MODULE_COMMIT) into one with Linux's ath11k; built in .cache/ath11k-wifi.
+  package/Gts8WifiNet.cpp     en0's Wi-Fi side: frames and macOS's Wi-Fi requests (from UniXNU-sheng), with WifiScan*.h
+  drivers/Ath11kWifi          turns UniXNU's Ath12kWifi module (cloned by fetch.py) into one with Linux's ath11k; built in .cache/ath11k-wifi.
                               Its sources (Linux, the module's other pinned inputs) are fetched, never part of this repository.
 
 QcomRpmh.c (the RPMh request encoder) is linked once, from the USB host's objects (scripts/build-gop-legacy-display-27.py); the probe
@@ -60,7 +61,7 @@ def replay(rec, src, dst, extra, warnings):
 
 # The device package is linked into the tree as kits/<kit> (board.toml [board] kit).
 found = {name: sorted(ROOT.glob(f'kits/*/{name}')) for name in
-         ('Gts8WifiProbe.cpp', 'Gts8WifiPcie.h', 'Gts8WifiFile.c', 'MhiBoot.c', 'MhiBoot.h', 'QcomRpmh.h', 'SmmuBypass.h', 'Gts8WifiStack.cpp')}
+         ('Gts8WifiProbe.cpp', 'Gts8WifiPcie.h', 'Gts8WifiFile.c', 'MhiBoot.c', 'MhiBoot.h', 'QcomRpmh.h', 'SmmuBypass.h', 'Gts8WifiStack.cpp', 'Gts8WifiNet.cpp')}
 for name, paths in found.items():
     require(len(paths) == 1, f'Expected one device package with {name}, found {paths}')
 board = found['Gts8WifiProbe.cpp'][0].parent
@@ -80,39 +81,16 @@ objects.append(obj)
 
 
 # ---- the driver module ----
-MODULE_URL, MODULE_COMMIT = 'https://github.com/UniXNU/Ath12kWifi.git', '61c3fac122ccfdc54c4adc70eae93c545918928c'
 module = ROOT / '.cache/ath11k-wifi'
-
-
-def git(*arguments):
-    subprocess.run(['git', *map(str, arguments)], check=True)
-
-
-if not (module / '.git').exists():
-    git('clone', '-q', MODULE_URL, module)
-git('-C', module, 'checkout', '-q', MODULE_COMMIT)
-# The module names FreeBSD's headers by a branch that has moved on: the locked commit itself is fetched.
-lock = json.loads((module / 'tools/source-lock.json').read_text())
-for name in ('linux', 'freebsd'):
-    source, directory = lock[name], module / 'deps' / name
-    if not directory.exists():
-        directory.mkdir(parents=True)
-        git('-C', directory, 'init', '-q')
-        git('-C', directory, 'remote', 'add', 'origin', source['url'])
-        git('-C', directory, 'config', 'remote.origin.promisor', 'true')
-        git('-C', directory, 'config', 'remote.origin.partialclonefilter', 'blob:none')
-        git('-C', directory, 'sparse-checkout', 'set', '--no-cone', '--skip-checks', *source['paths'])
-        git('-C', directory, 'fetch', '-q', '--depth', '1', '--filter=blob:none', 'origin', source['commit'])
-        git('-C', directory, 'checkout', '-q', source['commit'])
-subprocess.run(['bash', module / 'tools/fetch-sources.sh'], check=True)
-subprocess.run(['bash', module / 'tools/prepare.sh'], check=True, stdout=subprocess.DEVNULL)
 overlay = next((d for d in (board / 'drivers/Ath11kWifi', board.parent / 'drivers/Ath11kWifi', Path(os.environ.get('UNIXNU_DEVICE', '/nonexistent')) / 'drivers/Ath11kWifi',
                             board.resolve().parent / 'drivers/Ath11kWifi') if (d / 'setup.py').exists()), None)
 require(overlay, f'drivers/Ath11kWifi not found near {board}')
+subprocess.run([sys.executable, overlay / 'fetch.py', module], check=True)
+subprocess.run(['bash', module / 'tools/prepare.sh'], check=True, stdout=subprocess.DEVNULL)
 subprocess.run([sys.executable, overlay / 'setup.py', module, '--prepare'], check=True)
 clang = subprocess.check_output(['xcrun', '-f', 'clang'], text=True).strip()
 resource = subprocess.check_output([clang, '-print-resource-dir'], text=True).strip() + '/include'
-flags = ['-target', TRIPLE, '-mkernel', '-O2', '-g0', '-ffreestanding', '-fno-builtin', '-fno-common', '-fno-strict-aliasing', '-fwrapv',
+flags = ['-target', TRIPLE, '-mkernel', '-Os', '-g0', '-ffreestanding', '-fno-builtin', '-fno-common', '-fno-strict-aliasing', '-fwrapv',
          '-fno-stack-protector', '-Wno-incompatible-pointer-types', '-Wno-error', '-fno-delete-null-pointer-checks', '-mgeneral-regs-only',
          '-momit-leaf-frame-pointer', '-std=gnu11', '-w', '-DCONFIG_ATH11K_DEBUG', '-DCONFIG_CFG80211=1', '-DCONFIG_MAC80211=1',
          '-DCONFIG_MAC80211_STA_HASH_MAX_SIZE=0', '-DCONFIG_MAC80211_RC_DEFAULT=""', '-nostdinc', '-isystem', module / 'shim/libc', '-isystem', resource,
@@ -169,10 +147,11 @@ for _, name, _ in jobs:
 for _, name, _ in jobs:
     subprocess.run([llvm / 'llvm-objcopy', f'--redefine-syms={OUT / "driver-names.txt"}', raw / name, renamed / name], check=True)
     objects.append(renamed / name)
-obj = OUT / 'Gts8WifiStack.o'
-replay(cxx, found['Gts8WifiStack.cpp'][0], obj, includes + ['-I', str(module / 'include'), '-mgeneral-regs-only'], strict)
-objects.append(obj)
-print(f'Gts8Wifi driver: {len(jobs)} objects from {MODULE_COMMIT[:7]}, {len(names)} names prefixed')
+for name in ('Gts8WifiStack', 'Gts8WifiNet'):
+    obj = OUT / (name + '.o')
+    replay(cxx, found[name + '.cpp'][0], obj, includes + ['-I', str(module / 'include'), '-mgeneral-regs-only'], strict)
+    objects.append(obj)
+print(f'Gts8Wifi driver: {len(jobs)} objects, {len(names)} names prefixed')
 
 archive = OUT / 'libGts8Wifi.a'
 archive.unlink(missing_ok=True)

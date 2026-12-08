@@ -492,6 +492,8 @@ def family_vtable(cls, base, family_slots):
 
 eth_slots = [(int(t, 16), int(d, 16)) for t, d in eth_abi['slots']]
 eth_vt = family_vtable('Gts8Ethernet', 'IOEthernetController', eth_slots)
+# Wi-Fi's interface (gts8-wifi=5)
+family_vtable('ShengWifiInterface', 'IOEthernetInterface', [(int(t, 16), int(d, 16)) for t, d in eth_abi['interface_slots']])
 missing = sorted(eth_used - set(eth_bindings))
 require(not missing, 'Ethernet imports bound to the collection: ' + ', '.join(missing))
 eth_text, eth_addresses = '.text\n.p2align 2\n', ''

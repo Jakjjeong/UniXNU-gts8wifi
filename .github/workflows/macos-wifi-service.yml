@@ -1,0 +1,50 @@
+name: macOS Wi-Fi service
+
+# Builds wpa_supplicant 2.12 (unchanged authentication code) with the backend for the kernel's Wi-Fi control, from UniXNU's Ath12kWifi module, as an
+# arm64e macOS program, signed ad hoc. The build host puts it into the runtime addon with its launchd job and adds its CDHash to the owner trust bundle.
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  service:
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: device
+          persist-credentials: false
+      - name: Build and sign
+        run: |
+          set -euo pipefail
+          [ -n "$ARTIFACT_KEY" ] || { echo "::error::ARTIFACT_KEY secret is not set"; exit 1; }
+          python3 device/drivers/Ath11kWifi/fetch.py module
+          python3 module/tools/build-supplicant.py --target macos
+          mkdir -p out/bin upload
+          cp module/out/wpa-macos/bin/wpa_supplicant out/bin/unixnu-wpa_supplicant
+          strip -x out/bin/unixnu-wpa_supplicant
+          /usr/libexec/PlistBuddy -c 'Clear dict' entitlements.plist
+          codesign --force --sign - --pagesize 4096 --identifier org.unixnu.wifi.supplicant --entitlements entitlements.plist out/bin/unixnu-wpa_supplicant
+          codesign --verify --strict out/bin/unixnu-wpa_supplicant
+          codesign --display --verbose=4 out/bin/unixnu-wpa_supplicant 2>&1 | tee out/signature.txt
+          otool -L out/bin/unixnu-wpa_supplicant
+          ls -la out/bin
+          tar -C out -czf - . | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:ARTIFACT_KEY -out upload/wifi-service.tgz.enc
+      - name: Build log
+        if: failure()
+        run: tail -60 module/out/wpa-macos/build.log || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gts8wifi-macos-wifi-service
+          path: upload/
+          retention-days: 3
