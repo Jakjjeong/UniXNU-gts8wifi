@@ -988,6 +988,16 @@ bool firmwareBoot() {
         error ? error : "ok");
     if (error) { stage(-kDmaReady); return false; }
     gts8_wifi_stats[21] = plan.slot | plan.bank << 16 | 0x80000000u;
+    // The vendor's iommu-map has two streams for this controller: 0x1c00 (requester 0, the root port, and what the PARF table does not know) and
+    // 0x1c01 (bus 1, the chip). v178a reset the board at the chip's first read with only the second one mapped; an unmatched stream resets it.
+    struct smmu_plan root = smmu_plan_bypass(&io, kEndpointStream - 1, lowest, highest - lowest);
+    const char *rootError = smmu_configure_bypass(&io, &root, kEndpointStream - 1);
+    uint32_t table = 0;
+    unsigned at = 256;
+    for (unsigned i = 0; i < 256; ++i) if (const uint32_t v = rd(parf, kParfBdfToSid + 4 * i)) { table = v; at = i; }
+    LOG("dma: SMMU stream %x slot %u bank %u: %s; requester table entry %u = %08x, config %08x; SMMU GFSR %08x", kEndpointStream - 1, root.slot, root.bank,
+        rootError ? rootError : "ok", at, table, rd(parf, kParfBdfToSidCfg), rd(smmu, 0x48));
+    if (rootError) { stage(-kDmaReady); return false; }
   }
   mark("8b: the PCIe NoC vote (SN7)");
   rpmhVote(0, true);
