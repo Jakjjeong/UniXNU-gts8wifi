@@ -1,10 +1,10 @@
 --- a/drivers/ArmCpu/ArmCpu.cpp	2026-12-08 12:12:46.137654097 +0900
-+++ b/drivers/ArmCpu/ArmCpu.cpp	2026-12-08 12:12:46.149562287 +0900
++++ b/drivers/ArmCpu/ArmCpu.cpp	2026-12-08 14:17:09.068082144 +0900
 @@ -160,6 +160,12 @@
  static const uint32_t kSgiPpiEnable = 1U | (1U << 27);
  
  static const uint32_t kIpiSpiBase = 1008;   // INTIDs 1008..1015 stand for 'IPI to logical core 0..7'
-+// gts8wifi (gts8-ipi=3): the SPIs of eight serial engines that the board's devicetree has and disables (INTID = SPI + 32). Under Gunyah a
++// gts8wifi (armcpu_board_ipi_enable): the SPIs of eight serial engines that the board's devicetree has and disables (INTID = SPI + 32). Under Gunyah a
 +// software-pended SPI of a device that belongs to this VM arrives on the core GICD_IROUTER names (v157a: SPI 354, 20 of 20 on each of
 +// cores 0..6); the board reset with INTIDs no device has (1008 up).
 +static bool gBoardIpi = false;
@@ -50,17 +50,7 @@
    __asm__ volatile ("dsb ishst" ::: "memory");
    write32 (dist, 0x200 + (id / 32) * 4, 1U << (id % 32));
    __asm__ volatile ("dsb sy" ::: "memory");
-@@ -559,6 +584,9 @@
-   unsigned spiIpi = 0;
-   PE_parse_boot_argn ("armcpu-spi-ipi", &spiIpi, sizeof (spiIpi));
-   gSpiIpi = spiIpi == 1;
-+  unsigned boardIpi = 0;
-+  PE_parse_boot_argn ("gts8-ipi", &boardIpi, sizeof (boardIpi));
-+  if (boardIpi == 3) { gBoardIpi = true; gSpiIpi = true; gSelfIpi = true; }
-   unsigned diagnostic = 0;
-   PE_parse_boot_argn("armcpu-diagnostics", &diagnostic, sizeof(diagnostic));
-   diagnosePower=diagnostic==1;
-@@ -858,7 +886,7 @@
+@@ -858,7 +883,7 @@
        armcpu_irq_phase=4;
        if (ipi_handler != nullptr) { ipi_handler (); }
        armcpu_irq_phase=5;
@@ -69,3 +59,24 @@
        armcpu_ipi_interrupts = armcpu_ipi_interrupts + 1;
        armcpu_core_sgi[logicalId & 7] = armcpu_core_sgi[logicalId & 7] + 1;
        wokenBy (core, 1);
+@@ -937,6 +962,20 @@
+   core.cancelled = core.cancelled + 1;
+ }
+ 
++// gts8wifi: turns on the IPIs of one running core, after the boot. Its line is set up and pended once; when the core takes that, XNU clears its
++// SIGPdisabled and signals it from then on. The other cores stay as they are. With all of them on from the start the board stopped at the root
++// mount (v160a, v162a), before there was a log.
++extern "C" int armcpu_board_ipi_enable (uint32_t core)
++{
++  if (gDist == 0 || core >= 8 || !armcpu_gic_ready) { return -1; }
++  gBoardIpi = true;
++  gSpiIpi = true;
++  __asm__ volatile ("dsb ish" ::: "memory");
++  spiIpiConfigure (gDist, core, static_cast<uint64_t> (core) << 8);
++  spiIpiSend (gDist, core);
++  return 0;
++}
++
+ // Diagnostic: sends SGI 0 to the core whose MPIDR affinity is aff (the DT "reg" value, e.g. 0x100 for core 1) exactly as signalCPU
+ // does. The handler on the target runs the kernel's IPI callback with nothing pending, which is harmless. Returns nothing: the caller
+ // compares armcpu_ipi_interrupts before and after.

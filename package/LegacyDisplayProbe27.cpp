@@ -1018,10 +1018,12 @@ namespace {
 // interrupts masked (ArmCpu armcpu_sgi_selfprobe: SGI 0 through ICC_SGI1R_EL1, then ICC_HPPIR1 polled; g1=1 means it arrived
 // and was taken there, g1=0 that it never became pending). The line before it is written to the log first.
 void gts8SpiProbe();   // below
+void gts8IpiSteps();
 void gts8IpiReport()
 {
     if (gts8_idle_report) gts8_idle_report();
     gts8SpiProbe();
+    gts8IpiSteps();
     if (&armcpu_ipi_sent && &armcpu_ipi_interrupts && armcpu_ipi_interrupts) {
         // Signals to a core that has one pending already become one: fewer taken than sent is normal, none taken is not.
         static uint64_t sent, taken;
@@ -1133,6 +1135,42 @@ void gts8SpiProbe() {
             return;
         }
         printf("gts8-ipi: spi: next: route it to core %u and pend it\n", core + 1);
+    }
+    ++step;
+}
+// gts8-ipi=3 (off by default): XNU's own IPIs, turned on for one core at a time, every 20 s from about 90 s after the log started, each step
+// written to the log before it is done. gts8-ipi-cores=<bits> chooses the cores (default f). Then, with every report, how many IPIs each core took.
+extern "C" int armcpu_board_ipi_enable(uint32_t) __attribute__((weak_import));
+extern "C" volatile uint32_t armcpu_core_sgi[8] __attribute__((weak_import));
+void gts8IpiSteps() {
+    static int step = -1;
+    static unsigned cores = 0xf, on;
+    static uint32_t last[8];
+    if (step == -1) {
+        unsigned want = 0;
+        step = PE_parse_boot_argn("gts8-ipi", &want, sizeof want) && want == 3 && &armcpu_board_ipi_enable && &armcpu_core_sgi ? 0 : 1000;
+        PE_parse_boot_argn("gts8-ipi-cores", &cores, sizeof cores);
+    }
+    if (step >= 1000 || (step == 0 && gts8_log_sequence < 45)) return;
+    if (on) {
+        char line[300] = {};
+        unsigned used = 0;
+        for (unsigned c = 0; c < 8 && used < sizeof line; ++c) {
+            const uint32_t n = armcpu_core_sgi[c];
+            if (on & 1u << c) used += unsigned(snprintf(line + used, sizeof line - used, " cpu%u %llu (+%llu)", c, (unsigned long long)n, (unsigned long long)uint32_t(n - last[c])));
+            last[c] = n;
+        }
+        printf("gts8-ipi: step: taken so far:%s\n", line);
+    }
+    const unsigned core = unsigned(step / 2);
+    if (core >= 8) return;
+    if (!(cores & 1u << core)) {step += 2; return;}
+    if (step % 2 == 0) printf("gts8-ipi: step: next: IPIs on for core %u; if the log ends soon after this, that core's are the problem\n", core);
+    else {
+        const int e = armcpu_board_ipi_enable(core);
+        if (!e) on |= 1u << core;
+        IOSleep(50);
+        printf("gts8-ipi: step: core %u on: %d, it took %llu\n", core, e, (unsigned long long)armcpu_core_sgi[core]);
     }
     ++step;
 }
