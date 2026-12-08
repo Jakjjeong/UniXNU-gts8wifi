@@ -30,6 +30,8 @@
 #include <sys/kpi_mbuf.h>
 #include <net/kpi_interface.h>
 #include <libkern/c++/OSString.h>
+#include <libkern/c++/OSArray.h>
+#include <IOKit/IOCatalogue.h>
 #include "Gts8Rndis.h"
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-anon-enum-enum-conversion"   // the family's headers mix anonymous enums
@@ -470,11 +472,34 @@ void Gts8Ethernet::sendThread(void *self, wait_result_t)
     static_cast<Gts8Ethernet *>(self)->send();
 }
 
+// A Samsung phone with USB debugging on (04e8:685d) says device class 2 (communications). Apple's composite driver takes classes 0, 7, 17 and 239,
+// so nothing chose a configuration: the phone saw no host and greyed its tethering switch out, and NCM tethering, for which macOS has a driver,
+// never got that far (v171). One more personality for that driver, for this phone.
+void addPhonePersonality()
+{
+    struct {const char *key; const char *text; unsigned number;} const entries[] = {
+        {"CFBundleIdentifier", "com.apple.driver.usb.AppleUSBHostCompositeDevice", 0}, {"IOClass", "AppleUSBHostCompositeDevice", 0},
+        {"IOProviderClass", "IOUSBHostDevice", 0}, {"idVendor", nullptr, 0x04e8}, {"idProduct", nullptr, 0x685d}};
+    OSDictionary *personality = OSDictionary::withCapacity(8);
+    OSArray *list = OSArray::withCapacity(1);
+    bool ok = personality && list && gIOCatalogue;
+    for (const auto &e : entries) {
+        OSObject *value = e.text ? static_cast<OSObject *>(OSString::withCString(e.text)) : static_cast<OSObject *>(OSNumber::withNumber(e.number, 32));
+        ok = ok && value && personality->setObject(e.key, value);
+        OSSafeReleaseNULL(value);
+    }
+    ok = ok && list->setObject(personality) && gIOCatalogue->addDrivers(list, true);
+    RLOG("composite driver for 04e8:685d %s", ok ? "added" : "NOT added");
+    OSSafeReleaseNULL(list);
+    OSSafeReleaseNULL(personality);
+}
+
 // Once, after start; the controller lives as long as the system.
 void Gts8Ethernet::startTethering()
 {
     unsigned on = 1;
     if (PE_parse_boot_argn("rndis", &on, sizeof on) && !on) return;
+    addPhonePersonality();
     lock = IOLockAlloc();
     control = static_cast<uint8_t *>(IOMallocData(RNDIS_CONTROL_BYTES));
     inBuffer = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, RNDIS_TRANSFER, PAGE_SIZE);
