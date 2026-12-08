@@ -16,6 +16,8 @@ WANTED = {
     'gts8_usb_configuration': (USB, 'IOUSBHostInterface', '__ZN18IOUSBHostInterface26getConfigurationDescriptorEv'),
     'gts8_usb_copy_pipe': (USB, 'IOUSBHostInterface', '__ZN18IOUSBHostInterface8copyPipeEh'),
     'gts8_usb_request': (USB, 'IOUSBHostInterface', '__ZN18IOUSBHostInterface13deviceRequestERN11StandardUSB13DeviceRequestEPvRjj'),
+    'gts8_usb_select': (USB, 'IOUSBHostInterface', '__ZN18IOUSBHostInterface22selectAlternateSettingEh'),
+    'gts8_usb_reset': (USB, 'IOUSBHostDevice', '__ZN15IOUSBHostDevice5resetEv'),
     'gts8_usb_io': (USB, 'IOUSBHostPipe', '__ZN13IOUSBHostPipe2ioEP18IOMemoryDescriptorjRjj'),
     'gts8_usb_abort': (USB, 'IOUSBHostPipe', '__ZN13IOUSBHostPipe5abortEjiP9IOService'),
     'gts8_usb_clear_stall': (USB, 'IOUSBHostPipe', '__ZN13IOUSBHostPipe10clearStallEb'),

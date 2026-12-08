@@ -9,7 +9,9 @@
 // interface (class 10) of the same device, opens both, starts RNDIS and then reads bulk transfers until one fails (unplugged, tethering off);
 // a second thread sends and a third reads the control interface's notifications, as every host does (a phone stopped taking data after 10
 // to 15 s when nobody read them and en0 kept its own address, v156/v158a; which of the two it was is not known). en0 takes the address the
-// phone gives its host. When sending times out three times in a row RNDIS is started again. All transfers are synchronous calls of the original IOUSBHostFamily, by address (usb-client-<build>.json: no
+// phone gives its host. Nothing is sent in the first 4 s. Often the phone still took exactly 14 frames and then nothing (v156, v158a, v169), while
+// other sessions with it ran for gigabytes; starting RNDIS again did not help, plugging it in again did. So when sending times out three times
+// in a row the data interface is set up anew, and the second time the phone is reset and enumerated again. All transfers are synchronous calls of the original IOUSBHostFamily, by address (usb-client-<build>.json: no
 // header of that family is needed). en0's link goes down and up when a phone comes or goes, so that macOS asks for an address again.
 //
 // Why macOS needs it: IOTimeSyncFamily makes the TimeSync clock identifier from the MAC of an IOEthernetInterface or
@@ -56,6 +58,8 @@ IOReturn gts8_usb_request(IOService *interface, Gts8UsbRequest *request, void *d
 IOReturn gts8_usb_io(OSObject *pipe, IOMemoryDescriptor *data, uint32_t length, uint32_t *done, uint32_t timeoutMs);
 IOReturn gts8_usb_abort(OSObject *pipe, IOOptionBits options, IOReturn error, IOService *client);
 IOReturn gts8_usb_clear_stall(OSObject *pipe, bool withRequest);
+IOReturn gts8_usb_select(IOService *interface, uint8_t setting);      // SET_INTERFACE; the pipes are made anew
+IOReturn gts8_usb_reset(IOService *device);                           // the device is terminated and enumerated again
 UInt32 gts8_net_input(IONetworkInterface *interface, mbuf_t packet, UInt32 length, IOOptionBits options, void *param);
 void thread_set_thread_name(thread_t, const char *);
 }
@@ -108,15 +112,17 @@ class Gts8Ethernet : public IOEthernetController {
     IOBufferMemoryDescriptor *inBuffer = nullptr, *outBuffer = nullptr;
     uint8_t *control = nullptr;
     uint64_t inFrames = 0, inBytes = 0, outFrames = 0, outBytes = 0, dropped = 0;
+    volatile bool txOpen = false;            // frames are taken for the phone: from 4 s after the start of a session
+    volatile unsigned stalls = 0;            // sessions in a row in which the phone stopped taking data; 0 again after 100 frames
 
     void link(bool up) {
         if (up) setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive, medium, 1000ULL * 1000 * 1000);
         else setLinkStatus(kIONetworkLinkValid, nullptr);
     }
-    void bounceLink() {
-        if (!enabled) return;
-        link(false);
-        IOSleep(1500);
+    void bounceLink(bool starting = false) {
+        if (enabled) link(false);
+        IOSleep(starting ? 4000 : 1500);
+        if (starting && live) txOpen = true;
         if (enabled) link(true);
     }
     bool command(IOService *port, uint32_t length, uint32_t type, uint32_t id, uint32_t *answered);
@@ -152,7 +158,7 @@ public:
     }
     // To the sending thread; without a phone (or with a full queue) the frame is consumed and counted as dropped.
     UInt32 outputPacket(mbuf_t packet, void *) override {
-        if (live) {
+        if (live && txOpen) {
             IOLockLock(lock);
             const bool taken = live && count < kQueue;
             if (taken) {
@@ -300,6 +306,16 @@ void Gts8Ethernet::session(IOService *port, IOService *data)
     uint16_t packet = 0;
     const uint8_t n = uint8_t(number(data, "bInterfaceNumber"));
     if (!c || !rndis_endpoints(c, uint32_t(c[2] | c[3] << 8), n, &in, &out, &packet)) {RLOG("no bulk endpoints in interface %u", n); return;}
+    txOpen = false;
+    if (stalls) {
+        // After a stall: no packets wanted, then the data interface set up anew, before its pipes are taken.
+        uint32_t ignored = 0;
+        const uint32_t off = ++requestId;
+        const bool told = command(port, rndis_make_set(control, off, RNDIS_OID_FILTER, 0), RNDIS_SET, off, &ignored);
+        const IOReturn e = gts8_usb_select(data, 0);
+        RLOG("after a stall: filter off %s, data interface set up anew: %x", told ? "taken" : "NOT taken", e);
+        IOSleep(500);
+    }
     OSObject *inPipe = gts8_usb_copy_pipe(data, in), *outP = gts8_usb_copy_pipe(data, out);
     RLOG("phone found: control interface %u, data %u, endpoints %02x %02x of %u bytes%s", number(port, "bInterfaceNumber"), n, in, out, packet,
          inPipe && outP ? "" : ", NO PIPES");
@@ -335,14 +351,15 @@ void Gts8Ethernet::session(IOService *port, IOService *data)
             thread_t t = nullptr;                              // the link goes down and up while this thread already reads
             retain();
             if (kernel_thread_start([](void *self, wait_result_t) {
-                    static_cast<Gts8Ethernet *>(self)->bounceLink();
+                    static_cast<Gts8Ethernet *>(self)->bounceLink(true);
                     static_cast<Gts8Ethernet *>(self)->release();
                     thread_terminate(current_thread());
                 }, this, &t) == KERN_SUCCESS) thread_deallocate(t);
-            else release();
+            else {release(); txOpen = true;}
             receive(inPipe, data);
             IOLockLock(lock);
             live = false;
+            txOpen = false;
             while (count) {freePacket(queue[head]); head = (head + 1) % kQueue; --count;}
             IOLockUnlock(lock);
             gts8_usb_abort(outP, 1, kIOReturnAborted, nullptr);
@@ -387,6 +404,19 @@ void Gts8Ethernet::phoneThread(void *object, wait_result_t)
             }
             port->close(self);
         }
+        IOService *device = data->getProvider();
+        if (self->stalls >= 2 && device && !device->isInactive()) {
+            // What plugging the phone in again does. At most five times in a row, then only the gentler way.
+            static unsigned resets;
+            if (self->stalls == 2) resets = 0;
+            if (resets < 5) {
+                ++resets;
+                device->retain();
+                const IOReturn e = gts8_usb_reset(device);
+                device->release();
+                RLOG("%u stalls in a row: the phone is reset and enumerated again: %x", self->stalls, e);
+            }
+        }
         port->release();
         data->release();
         IOSleep(3000);
@@ -413,12 +443,19 @@ void Gts8Ethernet::send()
         if (!good) {++dropped; continue;}
         uint32_t done = 0;
         const IOReturn e = gts8_usb_io(pipe, outBuffer, rndis_make_packet(bytes, uint32_t(length), usbPacket), &done, 2000);
-        if (!e) {++outFrames; outBytes += length; errors = 0; continue;}
+        if (!e) {
+            ++outFrames;
+            outBytes += length;
+            errors = 0;
+            if (outFrames == 100) stalls = 0;
+            continue;
+        }
         ++dropped;
         if (errors++ < 5) RLOG("sending failed: %x (%u bytes, after %llu frames out and %llu in, %u notifications)", e, unsigned(length),
                                (unsigned long long)outFrames, (unsigned long long)inFrames, notified);
         if (e == kTimedOut && errors >= 3 && live) {
-            RLOG("the phone takes nothing any more: RNDIS starts again");
+            stalls = stalls + 1;
+            RLOG("the phone takes nothing any more (%u in a row): RNDIS starts again", stalls);
             errors = 0;
             live = false;
             gts8_usb_abort(readPipe, 1, kIOReturnAborted, nullptr);   // the reading thread ends the session; it waits for this one
