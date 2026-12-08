@@ -34,7 +34,8 @@
 #include <stddef.h>
 #include <string.h>
 #include <IOKit/IOLib.h>
-#include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IODeviceMemory.h>
 #include <pexpert/pexpert.h>
 #include <kern/thread.h>
 #include <kern/clock.h>
@@ -51,6 +52,7 @@ extern "C" int native_ram_block_gpu_addon(const uint8_t **data, uint64_t *bytes)
 // LegacyDisplayProbe27.cpp: set when the touch start (which configures the apps SMMU for wrapper 1) has returned.
 extern "C" volatile uint32_t gts8_input_done;
 extern "C" void thread_set_thread_name(thread_t, const char *);
+extern "C" int pmap_valid_address(uint64_t physical);   // osfmk/arm/pmap.h: the kernel manages this page
 // Gts8WifiFile.c
 extern "C" int gts8_wifi_file_read(const char *name, uint8_t **data, size_t *size);
 
@@ -824,28 +826,55 @@ void chipReset() {
       ltssm, hot, cookie, warm, cause, before, after, status, rd(bar, chip::kMhiStatus), gts8_wifi_stats[24]);
 }
 
-struct Dma { IOBufferMemoryDescriptor *md; uint8_t *va; uint64_t pa; size_t bytes; };
-bool dmaAlloc(Dma &d, size_t bytes) {
-  // below 4 GiB first (ath11k's coherent mask), else below 64 GiB (its streaming mask)
-  static const uint64_t kMasks[2] = {0xfffff000ULL, 0xffffff000ULL};
-  for (const uint64_t mask : kMasks) {
-    d.md = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous, bytes, mask);
-    if (d.md && d.md->prepare() == kIOReturnSuccess) {
-      d.va = static_cast<uint8_t *>(d.md->getBytesNoCopy());
-      d.pa = d.md->getPhysicalSegment(0, nullptr);
-      d.bytes = bytes;
-      if (d.va && d.pa) { bzero(d.va, bytes); return true; }
-      d.md->complete();
-    }
-    if (d.md) d.md->release();
-    d.md = nullptr;
+// The chip's boot loader takes addresses below 4 GiB only (ath11k allocates the image, the table and the contexts with a 32-bit mask; the
+// vendor's IOVA pool is a0000000 + 10000000), and every page macOS owns is above 0x840000000. v176a-v179a offered it 0x84f58f000 and higher,
+// and TrustZone reset the board with TZBSP_ERR_FATAL_NOC_ERROR. As the audio buffer (Gts8AudioGraph.cpp, 0xd0000000 + 0xa000), the memory is
+// a fixed piece of low DRAM: Android's System RAM b0200000-e05fffff, under no reservation there (the next one starts at d6000000), and not
+// given to macOS. Refused when the kernel manages a page of it or when its contents change during a second. Never given back.
+// The mapping is write-combined: only aligned words are written or read through it.
+constexpr uint64_t kLowPa = 0xd1000000;
+constexpr uint32_t kLowBytes = 8 * 1024 * 1024;
+static_assert(kLowPa + kLowBytes <= 0xd6000000ull, "the low DRAM piece");
+struct Dma { uint8_t *va; uint64_t pa; size_t bytes; };
+uint8_t *gLow;
+uint32_t gLowUsed;
+uint32_t getWord(const uint8_t *at) { return *reinterpret_cast<const volatile uint32_t *>(at); }
+void putWord(uint8_t *at, uint32_t v) { *reinterpret_cast<volatile uint32_t *>(at) = v; }
+uint64_t getWord64(const uint8_t *at) { return getWord(at) | uint64_t(getWord(at + 4)) << 32; }
+void putWord64(uint8_t *at, uint64_t v) { putWord(at, uint32_t(v)); putWord(at + 4, uint32_t(v >> 32)); }
+bool lowOpen() {
+  if (gLow) return true;
+  for (uint32_t at = 0; at < kLowBytes; at += 4096)
+    if (pmap_valid_address(kLowPa + at)) { LOG("dma: the kernel manages %llx: refused", (unsigned long long)(kLowPa + at)); return false; }
+  IODeviceMemory *memory = IODeviceMemory::withRange(kLowPa, kLowBytes);
+  IOMemoryMap *map = memory ? memory->map(kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;   // kept for good
+  if (!map) { LOG("dma: the low DRAM is not mapped"); return false; }
+  uint8_t *va = reinterpret_cast<uint8_t *>(map->getVirtualAddress());
+  uint64_t digest[2];
+  for (unsigned pass = 0; pass < 2; ++pass) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (uint32_t at = 0; at < kLowBytes; at += 64) h = (h ^ getWord(va + at)) * 0x100000001b3ull;
+    digest[pass] = h;
+    if (!pass) IOSleep(1000);
   }
-  return false;
-}
-void flush(const Dma &d) {
-  for (size_t off = 0; off < d.bytes; off += 64) __asm__ volatile("dc civac, %0" ::"r"(d.va + off) : "memory");
+  if (digest[0] != digest[1]) { LOG("dma: something writes to the low DRAM at %llx: refused", (unsigned long long)kLowPa); return false; }
+  // lines the firmware may have left in the caches must not land on it later
+  for (uint32_t at = 0; at < kLowBytes; at += 64) __asm__ volatile("dc civac, %0" ::"r"(va + at) : "memory");
   barrier();
+  gLow = va;
+  return true;
 }
+bool dmaAlloc(Dma &d, size_t bytes) {
+  bytes = (bytes + 4095) & ~size_t(4095);
+  if (!lowOpen() || bytes > kLowBytes - gLowUsed) return false;
+  d.va = gLow + gLowUsed;
+  d.pa = kLowPa + gLowUsed;
+  d.bytes = bytes;
+  gLowUsed += uint32_t(bytes);
+  for (size_t at = 0; at < bytes; at += 4) putWord(d.va + at, 0);
+  return true;
+}
+void flush(const Dma &) { barrier(); }   // write-combined: nothing is in the caches
 
 uint32_t barRead(void *, uint32_t reg) { return rd(bar, reg); }
 void barWrite(void *, uint32_t reg, uint32_t value) { wr(bar, reg, value); }
@@ -860,9 +889,9 @@ constexpr uint32_t kEvLen[kEvents] = {32 * kEl, 256 * kEl};
 void programContexts(Dma &c) {
   uint8_t *va = c.va;
   const uint64_t pa = c.pa;
-  auto w32 = [&](uint32_t at, uint32_t v) { memcpy(va + at, &v, 4); };
-  auto w64 = [&](uint32_t at, uint64_t v) { memcpy(va + at, &v, 8); };
-  bzero(va, c.bytes);
+  auto w32 = [&](uint32_t at, uint32_t v) { putWord(va + at, v); };
+  auto w64 = [&](uint32_t at, uint64_t v) { putWord64(va + at, v); };
+  for (size_t at = 0; at < c.bytes; at += 4) putWord(va + at, 0);
   uint32_t cur = (kCmdOff + kCtxBytes + 4095) & ~4095u;
   uint64_t evBase[kEvents];
   for (uint32_t i = 0; i < kEvents; ++i) {
@@ -900,14 +929,12 @@ unsigned eventAck(Dma &c) {
   unsigned moved = 0;
   for (unsigned r = 0; r < kEvents; ++r) {
     uint8_t *ctx = c.va + kEvOff + r * kCtxBytes;
-    __asm__ volatile("dc civac, %0\n dsb sy" ::"r"(ctx + 28) : "memory");
-    uint64_t base, len, rp;
-    memcpy(&base, ctx + 12, 8); memcpy(&len, ctx + 20, 8); memcpy(&rp, ctx + 28, 8);
+    const uint64_t base = getWord64(ctx + 12), len = getWord64(ctx + 20), rp = getWord64(ctx + 28);
     if (rp == acked[r] || rp < base || rp >= base + len) continue;
     acked[r] = rp;
     const uint64_t wp = rp == base ? base + len - kEl : rp - kEl;
-    memcpy(ctx + 36, &wp, 8);
-    __asm__ volatile("dc civac, %0\n dsb sy" ::"r"(ctx + 36) : "memory");
+    putWord64(ctx + 36, wp);
+    barrier();
     if (erdb + 8 * kEvents <= gBarBytes) put64(erdb + 8 * r, wp);
     ++moved;
   }
@@ -965,14 +992,33 @@ bool firmwareBoot() {
   uint64_t lowest = UINT64_MAX, highest = 0, addresses[kMaxSegments];
   for (uint32_t i = 0; i < segments; ++i) {
     const uint32_t bytes = size - i * kSegment < kSegment ? size - i * kSegment : kSegment;
-    memcpy(seg[i].va, image + uint64_t(i) * kSegment, bytes);
+    const uint8_t *from = image + uint64_t(i) * kSegment;
+    uint32_t wrong = 0;
+    for (uint32_t at = 0; at < bytes; at += 4) {
+      uint32_t w = 0;
+      memcpy(&w, from + at, bytes - at < 4 ? bytes - at : 4);
+      putWord(seg[i].va + at, w);
+    }
     flush(seg[i]);
+    for (uint32_t at = 0; at < bytes; at += 4) {
+      uint32_t w = 0;
+      memcpy(&w, from + at, bytes - at < 4 ? bytes - at : 4);
+      wrong += getWord(seg[i].va + at) != w;
+    }
+    if (wrong) { LOG("stop: segment %u: %u words do not read back", i, wrong); stage(-kDmaReady); return false; }
     addresses[i] = seg[i].pa;
   }
   const Dma *all[] = {&table, &ctx, &sink};
   for (uint32_t i = 0; i < segments; ++i) { if (seg[i].pa < lowest) lowest = seg[i].pa; if (seg[i].pa + kSegment > highest) highest = seg[i].pa + kSegment; }
   for (const Dma *d : all) { if (d->pa < lowest) lowest = d->pa; if (d->pa + d->bytes > highest) highest = d->pa + d->bytes; }
-  const uint32_t entries = mhi_bhie_table(reinterpret_cast<MhiBhieEntry *>(table.va), 4096 / sizeof(MhiBhieEntry), addresses, size, kSegment);
+  static MhiBhieEntry list[kMaxSegments];
+  const uint32_t entries = mhi_bhie_table(list, kMaxSegments, addresses, size, kSegment);
+  static_assert(sizeof list <= 4096 && sizeof(MhiBhieEntry) % 4 == 0, "the BHIe table");
+  for (uint32_t at = 0; at < entries * sizeof(MhiBhieEntry); at += 4) {
+    uint32_t w;
+    memcpy(&w, reinterpret_cast<const uint8_t *>(list) + at, 4);
+    putWord(table.va + at, w);
+  }
   flush(table);
   if (!entries) { LOG("stop: BHIe table"); stage(-kDmaReady); return false; }
 
@@ -1024,7 +1070,17 @@ bool firmwareBoot() {
   uint32_t last = phase;
   uint64_t since = nowMs();
   unsigned acked = 0;
+  unsigned linkAway = 0;
   while (phase != MhiDone && phase != MhiFailed) {
+    // The boot loader may take the link down while it starts. The root port's own register says so; a read of the chip is then an error on
+    // the NoC, so the chip is left alone until the link is in L0, L0s or L1 (0x11-0x14) again.
+    const uint32_t ltssm = rd(dbi, kPortDebug0) & 0x3f;
+    if (ltssm < 0x11 || ltssm > 0x14) {
+      if (!linkAway++) LOG("mhi: the link left L0 (LTSSM %02x) in phase %u after %llu ms", ltssm, phase, (unsigned long long)(nowMs() - t0));
+      if (nowMs() - since > 20000) { LOG("stop: the link did not come back (LTSSM %02x)", ltssm); stage(-kMission); return false; }
+      IOSleep(2);
+      continue;
+    }
     if (phase == MhiNeedContexts) {
       programContexts(ctx);   // the boot loader resets the MHI registers when it starts: the contexts go in again at READY
       stage(kContexts);
@@ -1040,6 +1096,7 @@ bool firmwareBoot() {
     if (phase != last) {
       LOG("mhi: phase %u -> %u (ee %u state %u, %llu ms)", last, phase, boot.ee, boot.state, (unsigned long long)(nowMs() - t0));
       last = phase;
+      if (gAonOnly == 2) aonFlush();   // the chip waits for us at each of these points: what it passed is on the disk
       since = nowMs();
     } else if (nowMs() - since > 20000) {
       phase = mhi_boot_timeout(&boot);
@@ -1048,10 +1105,7 @@ bool firmwareBoot() {
     IOSleep(2);
   }
   {
-    uint32_t sinkWord;
-    __asm__ volatile("dc civac, %0\n dsb sy" ::"r"(sink.va) : "memory");
-    memcpy(&sinkWord, sink.va, 4);
-    gts8_wifi_stats[28] = sinkWord;
+    gts8_wifi_stats[28] = getWord(sink.va);
   }
   gts8_wifi_stats[26] = uint32_t(nowMs() - t0);
   gts8_wifi_stats[19] = mhi_boot_ee(&boot);
