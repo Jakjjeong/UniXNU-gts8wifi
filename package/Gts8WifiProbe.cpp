@@ -80,7 +80,7 @@ enum Step : int {
   kMission = 25,
 };
 
-unsigned gMode, gDelay = 20, gGen = 2, gRetry = 2, gWlanLow = 150, gXoHold, gAonVote;
+unsigned gMode, gDelay = 20, gGen = 2, gRetry = 2, gWlanLow = 150, gXoHold, gAonVote, gAonOnly;
 vm_offset_t gcc, parf, phy, dbi, atu, cfg, smmu, spmiCore, spmiObs, bar, tlmmPin[7];
 uint32_t gBarBytes;
 void stage(int s) { gts8_wifi_stats[0] = uint32_t(s); }
@@ -293,6 +293,50 @@ void aonVote() {
   tcsLog("after");
   IOSleep(10);
   LOG("aon: smpe2 voted on (%u mV)", kAonMv);
+}
+
+// gts8-wifi=1 gts8-wifi-aon=2: the same vote and nothing else. v70 and v77 stopped within the 2 s between two log writes, in which smpe2 had been
+// voted and WLAN_EN had risen, so it is not known which of the two stopped them. Here WLAN_EN is not touched: the three requests (mode,
+// voltage, enable) go out one by one, each written to the log first and followed until the RSC reports it done, then 10 s of lines.
+extern "C" volatile uint64_t gts8_log_sequence;   // LegacyDisplayProbe27.cpp: one per log round (2 s) once it is on disk
+void aonFlush() {   // what was printed so far is on the disk: three log rounds, at most 20 s
+  const uint64_t want = gts8_log_sequence + 3;
+  for (unsigned i = 0; i < 100 && gts8_log_sequence < want; ++i) IOSleep(200);
+}
+void aonOnly() {
+  constexpr uint32_t kAonMv = 1012;
+  uint8_t *db = static_cast<uint8_t *>(IOMallocData(kCmdDbSize));
+  const vm_offset_t dbw = ml_io_map(kCmdDb, kCmdDbSize), rsc = ml_io_map(kRsc, 0x10000);
+  QcomRpmhResource res;
+  int found = -1;
+  if (db && dbw) {
+    for (uint32_t i = 0; i < kCmdDbSize; i += 4) { const uint32_t w = rd(dbw, i); memcpy(db + i, &w, 4); }
+    found = qcom_cmd_db_find(db, kCmdDbSize, "smpe2", &res);
+  }
+  if (db) IOFreeData(db, kCmdDbSize);
+  if (found || !rsc) { LOG("aon step: smpe2 not in cmd-db (%d) or RSC not mapped: nothing sent", found); return; }
+  const QcomRscLayout l = qcom_rsc_layout(rd(rsc, 0));
+  const uint32_t base = 0xd00 + l.tcs_stride * kTcs;
+  const struct { const char *what; uint32_t address, value; } steps[3] = {
+      {"mode 7 (high power)", res.address + 8, 7}, {"1012 mV", res.address, kAonMv}, {"enable", res.address + 4, 1}};
+  LOG("aon step: smpe2 at %05x, WLAN_EN %u and stays so", res.address, rd(tlmmPin[0], 4) & 1u);
+  for (const auto &step : steps) {
+    LOG("aon step: next: %s (%05x = %u); if the log ends here, this request stopped the board", step.what, step.address, step.value);
+    aonFlush();
+    QcomRpmhWrite writes[16];
+    const unsigned n = qcom_rpmh_active_request(&l, kTcs, &step.address, &step.value, 1, writes, 16);
+    for (unsigned i = 0; i < n; ++i) wr(rsc, 0xd00 + writes[i].offset, writes[i].value);
+    unsigned ms = 0;
+    bool done = false;
+    for (; ms < 100 && !done; ++ms) { IOSleep(1); done = rd(rsc, 0xd00 + l.irq_status) & (1u << kTcs); }
+    const uint32_t status = rd(rsc, base + l.status), control = rd(rsc, base + l.control);
+    const unsigned m = qcom_rpmh_finish(&l, kTcs, writes, 16);
+    for (unsigned i = 0; i < m; ++i) wr(rsc, 0xd00 + writes[i].offset, writes[i].value);
+    LOG("aon step: %s: %s after %u ms, TCS status %08x control %08x", step.what, done ? "DONE" : "no done seen", ms, status, control);
+    aonFlush();
+  }
+  for (unsigned i = 1; i <= 10; ++i) { IOSleep(1000); LOG("aon step: %u s after the vote, still running", i); }
+  LOG("aon step: PASS: smpe2 voted on, WLAN_EN %u; nothing more is done", rd(tlmmPin[0], 4) & 1u);
 }
 
 // ---- Firmware: gts8-firmware/wifi/<name> entries of the addon (NGPUADD2, as Gts8BluetoothProbe.cpp reads them), else a file ----
@@ -947,6 +991,7 @@ void wifiThread(void *, wait_result_t) {
       gRetry, gWlanLow, gXoHold, gAonVote);
   look();
   if (gMode == 1) readRails();
+  if (gMode == 1 && gAonOnly) aonOnly();
   stage(kLooked);
   if (gMode >= 2 && powerAndLink() && gMode >= 3 && assignBar() && gMode >= 4) firmwareBoot();
   LOG("done at step %d", int(gts8_wifi_stats[0]));
@@ -986,7 +1031,7 @@ extern "C" void gts8_wifi_start(void) {
   if (PE_parse_boot_argn("gts8-wifi-delay", &value, sizeof(value)) && value <= 600) gDelay = value;
   if (PE_parse_boot_argn("gts8-wifi-gen", &value, sizeof(value)) && value >= 1 && value <= 3) gGen = value;
   if (PE_parse_boot_argn("gts8-wifi-xo", &value, sizeof(value))) gXoHold = value == 1;
-  if (PE_parse_boot_argn("gts8-wifi-aon", &value, sizeof(value))) gAonVote = value == 1;
+  if (PE_parse_boot_argn("gts8-wifi-aon", &value, sizeof(value))) { gAonVote = value == 1; gAonOnly = value == 2; }
   if (PE_parse_boot_argn("gts8-wifi-retry", &value, sizeof(value)) && value >= 1 && value <= 5) gRetry = value;
   if (PE_parse_boot_argn("gts8-wifi-wlan-low", &value, sizeof(value)) && value <= 2000) gWlanLow = value;
   if (gMode >= 4) preloadFirmware();
