@@ -427,7 +427,7 @@ void look() {
 // WLAN_EN low and ran on, so v70 and v77 stopped when the chip's WLAN part came up with only that rail asked for. The other five are shared
 // with the SoC: they are asked for at the vendor DT's voltages (cnss-qca6490 vdd-wlan-*-config, inside each regulator's own limits) and in
 // high-power mode. RPMh takes the highest vote of all, so this can only raise them. One rail at a time, written to the log first.
-void railsAndEnable() {
+bool voteSixRails() {
   uint8_t *db = static_cast<uint8_t *>(IOMallocData(kCmdDbSize));
   const vm_offset_t dbw = ml_io_map(kCmdDb, kCmdDbSize), rsc = ml_io_map(kRsc, 0x10000);
   QcomRpmhResource res[6];
@@ -440,7 +440,7 @@ void railsAndEnable() {
     }
   }
   if (db) IOFreeData(db, kCmdDbSize);
-  if (!ok) { LOG("rails step: nothing sent"); return; }
+  if (!ok) { LOG("rails step: nothing sent"); return false; }
   const QcomRscLayout l = qcom_rsc_layout(rd(rsc, 0));
   const uint32_t base = 0xd00 + l.tcs_stride * kTcs;
   for (unsigned i = 0; i < 6; ++i) {
@@ -458,7 +458,12 @@ void railsAndEnable() {
       for (unsigned k = 0; k < m; ++k) wr(rsc, 0xd00 + writes[k].offset, writes[k].value);
     }
     LOG("rails step: %s: %u of 3 requests left the TCS idle", kRails[i].rpmh, idle);
+    ok = ok && idle == 3;
   }
+  return ok;
+}
+void railsAndEnable() {
+  if (!voteSixRails()) { LOG("enable step: not all rails were taken: WLAN_EN stays low"); return; }
   setPin(kPerst, 1u | 1u << 9, 0);
   setPin(kClkReq, 3u | 1u << 2, -1);
   setPin(kWake, 3u, -1);
@@ -505,6 +510,12 @@ bool powerAndLink() {
   if (off & ~vote) LOG("rails: %x read off; WCN6855 rails are never voted here (Bluetooth runs on them)", off & ~vote);
   if (vote) { rpmhVote(vote, false); IOSleep(5); readRails(); }
   if (gAonVote) aonVote();
+  // gts8-wifi=2..4 gts8-wifi-aon=3: all six rails first (v175a: with them WLAN_EN no longer stops the board), then the link and the firmware.
+  if (gAonOnly == 2) {
+    if (!voteSixRails()) { LOG("stop: not all WLAN rails were taken"); stage(-kWlanEnHigh); return false; }
+    LOG("power: next: WLAN_EN, then the PCIe link, with all six rails; if the log ends here, one of them stopped the board");
+    aonFlush();
+  }
 
   // 2. WLAN_EN: PERST# held low, CLKREQ# to its PCIe function, WAKE# an input; WLAN_EN low 150 ms (the chip may still run what an earlier
   // start left), then high with the XO request raised around the edge (cnss: xo-clk-gpio), and the power-up delay.
@@ -525,6 +536,7 @@ bool powerAndLink() {
   IOSleep(5);
   if (!gXoHold) setPin(kXo, xoCtl | 1u << 9, 0);
   IOSleep(60);
+  if (gAonOnly == 2) { LOG("power: WLAN_EN is up, next: the PCIe controller and the link"); aonFlush(); }
   LOG("power: WLAN_EN %u (ctl %03x) PERST# %u CLKREQ# %u (ctl %03x) WAKE# %u SW_CTRL %u BT_EN %u XO %u (ctl %03x)", pinIo(kWlanEn),
       rd(pinBase(kWlanEn), 0) & 0x3ff, pinIo(kPerst), pinIo(kClkReq), rd(pinBase(kClkReq), 0) & 0x3ff, pinIo(kWake), pinIo(kSwCtrl),
       pinIo(kBtEn), pinIo(kXo), rd(pinBase(kXo), 0) & 0x3ff);
