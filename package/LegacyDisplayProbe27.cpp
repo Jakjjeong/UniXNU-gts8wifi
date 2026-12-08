@@ -738,7 +738,7 @@ void epssLoad(unsigned i, unsigned capMHz) {
 void epssVote(unsigned i, unsigned row, const char *why) {
     EpssDomain &d = gDom[i];
     if (!d.va || row >= d.rows || int(row) == d.voted) return;
-    const bool perCore = mmioRd(d.va, 0xb0) & 1;
+    const bool perCore = mmioRd(gDom[0].va ? gDom[0].va : d.va, 0xb0) & 1;   // the same for all three; domains 1 and 2 are read as little as possible
     for (unsigned c = 0; c < (perCore ? d.cores : 1u); ++c) {
         *reinterpret_cast<volatile uint32_t *>(d.va + 0x320 + 4 * c) = row;
         __asm__ volatile("dsb sy" ::: "memory");
@@ -806,6 +806,126 @@ void bigApply(bool on, int ap, const char *why)
     tenths(a, sizeof a, ap);
     printf("gts8-therm: big cores %s (ap %s C, %s) mask %llx -> %llx\n", on ? "recommended" : "parked", a, why,
            (unsigned long long)now, (unsigned long long)mask);
+}
+// ---- bigfreq=1: the big cores' frequency (gts8-big:) ----
+// What was found out in TWRP (Linux in the same VM, 2026-12-09): domains 1 (A710) and 2 (X2) take votes, but the two share a rail and run as
+// fast as the higher of the two votes allows: with the X2 left at its maximum an A710 asked for 633 MHz ran at 2342 MHz, with both lowered it ran at what was
+// asked. Linux never reads a domain's enable register (0x0; the vendor DT has qcom,skip-enable-check), which is what this file read first when domain 1
+// stalled the reading core (v133, v134b). So here: only the registers Linux uses, a mapping with posted writes as Linux has, each first access
+// announced and on disk before it is made, and all of it on a thread of its own, so that a stall leaves the governor running. The big cores
+// stay parked until a loop timed on one of them shows that the cap holds.
+volatile bool gBigCapped;
+bool gBigFreqWanted;
+extern "C" processor_t cpu_to_processor(int cpu);
+extern "C" processor_t thread_bind(processor_t processor);
+extern "C" int cpu_number(void);
+void bigSay(const char *what) {
+    printf("gts8-big: next: %s; if the log ends here or the watchdog speaks, that stopped the core\n", what);
+    const uint64_t want = gts8_log_sequence + 2;
+    for (unsigned i = 0; i < 100 && gts8_log_sequence < want; ++i) IOSleep(200);
+}
+// The clock of one big core from a loop of one cycle a round, in MHz; 0 when the thread did not get there.
+unsigned bigMeasure(unsigned cpu) {
+    const processor_t before = thread_bind(cpu_to_processor(int(cpu)));
+    thread_block(THREAD_CONTINUE_NULL);
+    unsigned best = 0;
+    for (unsigned k = 0; k < 5; ++k) {
+        uint64_t rounds = 20000000, ns = 0;
+        if (cpu_number() != int(cpu)) break;
+        const uint64_t t0 = mach_absolute_time();
+        __asm__ volatile("1: subs %0, %0, #1\n b.ne 1b" : "+r"(rounds) :: "cc");
+        absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+        const unsigned mhz = ns ? unsigned(20000000ull * 1000 / ns) : 0;
+        if (mhz > best) best = mhz;   // an interrupt only makes a round look slower
+        IOSleep(5);
+    }
+    thread_bind(before);
+    thread_block(THREAD_CONTINUE_NULL);
+    return best;
+}
+uintptr_t bigMap(unsigned i) {
+    IODeviceMemory *memory = IODeviceMemory::withRange(kEpssBase + 0x1000 * i, 0x1000);
+    IOMemoryMap *map = memory ? memory->map(kIOMapAnywhere | kIOMapPostedWrite) : nullptr;
+    if (memory) memory->release();
+    return map ? uintptr_t(map->getVirtualAddress()) : 0;
+}
+// Domain i's table and a vote for the highest row at or below capMHz (none: the lowest row). True with the vote written.
+bool bigDomain(unsigned i, unsigned capMHz) {
+    EpssDomain &d = gDom[i];
+    char what[120];
+    const uintptr_t va = bigMap(i);
+    if (!va) {printf("gts8-big: d%u not mapped\n", i); return false;}
+    snprintf(what, sizeof what, "reading d%u's vote (0x320)", i);
+    bigSay(what);
+    const uint32_t vote = mmioRd(va, 0x320);
+    printf("gts8-big: d%u vote %x\n", i, vote);
+    snprintf(what, sizeof what, "reading d%u's frequency table (0x100)", i);
+    bigSay(what);
+    char line[400];
+    int n = snprintf(line, sizeof line, "gts8-big: d%u table", i);
+    uint32_t prev = 0;
+    int best = -1;
+    unsigned rows = 0;
+    for (unsigned k = 0; k < 40; ++k) {
+        const uint32_t row = mmioRd(va, 0x100 + 4 * k), khz = (row >> 30) ? kEpssXoKHz * (row & 0xff) : 300000;
+        if (k && khz == prev) break;
+        prev = khz;
+        rows = k + 1;
+        d.khz[k] = khz;
+        d.turbo[k] = ((row >> 16) & 7) == 1;
+        if (!d.turbo[k] && khz <= capMHz * 1000 && (best < 0 || khz >= d.khz[best])) best = int(k);
+        if (n > 0 && n < int(sizeof line)) n += snprintf(line + n, sizeof line - n, " %u", khz / 1000);
+    }
+    printf("%s\n", line);
+    if (rows < 8 || d.khz[0] < 300000 || d.khz[0] > 1000000) {printf("gts8-big: d%u: not a table: left alone\n", i); return false;}
+    for (unsigned k = 1; k < rows; ++k) if (d.khz[k] <= d.khz[k - 1]) {printf("gts8-big: d%u: the table does not ascend: left alone\n", i); return false;}
+    d.rows = rows;
+    d.cores = i == 1 ? 3 : 1;
+    d.minRow = 0;
+    d.ceiling = best < 0 ? 0 : unsigned(best);
+    snprintf(what, sizeof what, "voting d%u row %u (%u MHz)", i, d.ceiling, d.khz[d.ceiling] / 1000);
+    bigSay(what);
+    const bool perCore = gDom[0].va && (mmioRd(gDom[0].va, 0xb0) & 1);
+    for (unsigned c = 0; c < (perCore ? d.cores : 1u); ++c) {
+        *reinterpret_cast<volatile uint32_t *>(va + 0x320 + 4 * c) = d.ceiling;
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+    printf("gts8-big: d%u vote %x -> %x\n", i, vote, mmioRd(va, 0x320));
+    d.voted = int(d.ceiling);
+    __asm__ volatile("dmb ish" ::: "memory");
+    d.va = va;   // the governor may move it from here on
+    return true;
+}
+void bigThread(void *, wait_result_t) {
+    thread_set_thread_name(current_thread(), "gts8-big");
+    unsigned bigMHz = 1200;
+    PE_parse_boot_argn("bigcap", &bigMHz, sizeof bigMHz);
+    if (bigMHz > 1600) bigMHz = 1600;   // nothing above this has a thermal test behind it
+    for (unsigned i = 0; i < 300 && !gBigMask; ++i) IOSleep(1000);
+    IOSleep(40000);   // the boot's first rush
+    if (!gBigMask) {printf("gts8-big: no big cores (cpus=)\n"); thread_terminate(current_thread()); return;}
+    const unsigned cpu = unsigned(__builtin_ctzll(gBigMask));
+    bigSay("timing a loop on the first big core as the boot loader left it");
+    const unsigned before = bigMeasure(cpu);
+    printf("gts8-big: cpu%u runs at about %u MHz before any vote\n", cpu, before);
+    if (bigDomain(1, bigMHz)) {
+        IOSleep(50);
+        const unsigned alone = bigMeasure(cpu);
+        printf("gts8-big: cpu%u at about %u MHz with only its own domain voted to %u MHz\n", cpu, alone, gDom[1].khz[gDom[1].ceiling] / 1000);
+        unsigned now = alone;
+        const unsigned limit = gDom[1].khz[gDom[1].ceiling] / 1000 * 115 / 100;
+        if (!now || now > limit) {
+            // the X2 is not used: its lowest row
+            if (bigDomain(2, 0)) {IOSleep(50); now = bigMeasure(cpu); printf("gts8-big: cpu%u at about %u MHz with both domains voted\n", cpu, now);}
+        }
+        gBigCapped = now && now <= limit;
+    }
+    printf("gts8-big: %s\n", gBigCapped ? "the cap holds: the governor may use the big cores" : "no cap: the big cores stay parked");
+    for (unsigned k = 0; gBigCapped && k < 120; ++k) {
+        IOSleep(30000);
+        if (gBigOn) printf("gts8-big: cpu%u about %u MHz, vote row %d (%u MHz)\n", cpu, bigMeasure(cpu), gDom[1].voted, gDom[1].khz[gDom[1].voted] / 1000);
+    }
+    thread_terminate(current_thread());
 }
 void thermThread(void *, wait_result_t)
 {
@@ -960,7 +1080,7 @@ void thermThread(void *, wait_result_t)
                 else if (bigWarmTicks >= 20) bigApply(false, ap, "warm for 10 s");
                 else if (gBigParkAll) bigApply(false, ap, "bigpark=1");
                 else if (state >= 2) bigApply(false, ap, "critical");
-            } else if (!gBigParkAll && state < 2 && bigCoolTicks >= 60) {
+            } else if (!gBigParkAll && state < 2 && bigCoolTicks >= 60 && (!gBigFreqWanted || gBigCapped)) {
                 bigApply(true, ap, "cool for 30 s");
             }
             if (gBigOn) ++gBigOnTicks; else ++gBigOffTicks;
@@ -1007,7 +1127,11 @@ void gts8ThermStart()
     PE_parse_boot_argn("therm", &on, sizeof on);
     if (!on) {printf("gts8-therm: governor off (therm=0): the boot-time caps stay\n"); return;}
     thread_t thread = THREAD_NULL;
+    unsigned bigFreq = 0;
+    gBigFreqWanted = PE_parse_boot_argn("bigfreq", &bigFreq, sizeof bigFreq) && bigFreq == 1;
     if (kernel_thread_start(thermThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+    thread = THREAD_NULL;
+    if (gBigFreqWanted && kernel_thread_start(bigThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
 }
 }
 namespace {
