@@ -423,6 +423,63 @@ void look() {
   }
 }
 
+// gts8-wifi=1 gts8-wifi-aon=3: what Android's cnss has ready before it raises WLAN_EN, then WLAN_EN, and nothing of PCIe. v174a voted smpe2 alone with
+// WLAN_EN low and ran on, so v70 and v77 stopped when the chip's WLAN part came up with only that rail asked for. The other five are shared
+// with the SoC: they are asked for at the vendor DT's voltages (cnss-qca6490 vdd-wlan-*-config, inside each regulator's own limits) and in
+// high-power mode. RPMh takes the highest vote of all, so this can only raise them. One rail at a time, written to the log first.
+void railsAndEnable() {
+  uint8_t *db = static_cast<uint8_t *>(IOMallocData(kCmdDbSize));
+  const vm_offset_t dbw = ml_io_map(kCmdDb, kCmdDbSize), rsc = ml_io_map(kRsc, 0x10000);
+  QcomRpmhResource res[6];
+  bool ok = db && dbw && rsc;
+  if (ok) {
+    for (uint32_t i = 0; i < kCmdDbSize; i += 4) { const uint32_t w = rd(dbw, i); memcpy(db + i, &w, 4); }
+    for (unsigned i = 0; i < 6; ++i) {
+      const int found = qcom_cmd_db_find(db, kCmdDbSize, kRails[i].rpmh, &res[i]);
+      if (found) { LOG("rails step: %s not in cmd-db (%d)", kRails[i].rpmh, found); ok = false; }
+    }
+  }
+  if (db) IOFreeData(db, kCmdDbSize);
+  if (!ok) { LOG("rails step: nothing sent"); return; }
+  const QcomRscLayout l = qcom_rsc_layout(rd(rsc, 0));
+  const uint32_t base = 0xd00 + l.tcs_stride * kTcs;
+  for (unsigned i = 0; i < 6; ++i) {
+    const uint32_t a[3] = {res[i].address, res[i].address + 8, res[i].address + 4}, v[3] = {kRails[i].mv, 7, 1};   // voltage, mode, enable
+    LOG("rails step: next: %s %s at %05x: %u mV, high power, on; if the log ends here, this rail stopped the board", kRails[i].rpmh, kRails[i].name,
+        res[i].address, kRails[i].mv);
+    aonFlush();
+    unsigned idle = 0;
+    for (unsigned c = 0; c < 3; ++c) {
+      QcomRpmhWrite writes[16];
+      const unsigned n = qcom_rpmh_active_request(&l, kTcs, &a[c], &v[c], 1, writes, 16);
+      for (unsigned k = 0; k < n; ++k) wr(rsc, 0xd00 + writes[k].offset, writes[k].value);
+      for (unsigned ms = 0; ms < 20; ++ms) { IOSleep(1); if (rd(rsc, base + l.status) & 1u) { ++idle; break; } }
+      const unsigned m = qcom_rpmh_finish(&l, kTcs, writes, 16);
+      for (unsigned k = 0; k < m; ++k) wr(rsc, 0xd00 + writes[k].offset, writes[k].value);
+    }
+    LOG("rails step: %s: %u of 3 requests left the TCS idle", kRails[i].rpmh, idle);
+  }
+  setPin(kPerst, 1u | 1u << 9, 0);
+  setPin(kClkReq, 3u | 1u << 2, -1);
+  setPin(kWake, 3u, -1);
+  LOG("enable step: all six rails asked for; WLAN_EN %u BT_EN %u SW_CTRL %u CLKREQ# %u WAKE# %u", pinIo(kWlanEn), pinIo(kBtEn), pinIo(kSwCtrl),
+      pinIo(kClkReq), pinIo(kWake));
+  LOG("enable step: next: WLAN_EN up; if the log ends here, switching the chip on stopped the board");
+  aonFlush();
+  const uint32_t xoCtl = 1u | 7u << 6;
+  setPin(kXo, xoCtl | 1u << 9, 1);
+  IODelay(200);
+  setPin(kWlanEn, 3u | 7u << 6 | 1u << 9, 1);
+  IOSleep(5);
+  setPin(kXo, xoCtl | 1u << 9, 0);
+  for (unsigned i = 0; i <= 10; ++i) {
+    LOG("enable step: %u s after WLAN_EN, running: WLAN_EN %u SW_CTRL %u CLKREQ# %u WAKE# %u BT_EN %u", i, pinIo(kWlanEn), pinIo(kSwCtrl), pinIo(kClkReq),
+        pinIo(kWake), pinIo(kBtEn));
+    IOSleep(1000);
+  }
+  LOG("enable step: PASS: the chip's WLAN part is on and the board runs; PCIe is not touched");
+}
+
 // ---- M1: power and link ----
 void pulseReset(uint32_t bcr) {
   setClr(gcc, bcr, 1u, 0);
@@ -991,7 +1048,8 @@ void wifiThread(void *, wait_result_t) {
       gRetry, gWlanLow, gXoHold, gAonVote);
   look();
   if (gMode == 1) readRails();
-  if (gMode == 1 && gAonOnly) aonOnly();
+  if (gMode == 1 && gAonOnly == 1) aonOnly();
+  if (gMode == 1 && gAonOnly == 2) railsAndEnable();
   stage(kLooked);
   if (gMode >= 2 && powerAndLink() && gMode >= 3 && assignBar() && gMode >= 4) firmwareBoot();
   LOG("done at step %d", int(gts8_wifi_stats[0]));
@@ -1031,7 +1089,7 @@ extern "C" void gts8_wifi_start(void) {
   if (PE_parse_boot_argn("gts8-wifi-delay", &value, sizeof(value)) && value <= 600) gDelay = value;
   if (PE_parse_boot_argn("gts8-wifi-gen", &value, sizeof(value)) && value >= 1 && value <= 3) gGen = value;
   if (PE_parse_boot_argn("gts8-wifi-xo", &value, sizeof(value))) gXoHold = value == 1;
-  if (PE_parse_boot_argn("gts8-wifi-aon", &value, sizeof(value))) { gAonVote = value == 1; gAonOnly = value == 2; }
+  if (PE_parse_boot_argn("gts8-wifi-aon", &value, sizeof(value))) { gAonVote = value == 1; gAonOnly = value == 2 ? 1 : value == 3 ? 2 : 0; }
   if (PE_parse_boot_argn("gts8-wifi-retry", &value, sizeof(value)) && value >= 1 && value <= 5) gRetry = value;
   if (PE_parse_boot_argn("gts8-wifi-wlan-low", &value, sizeof(value)) && value <= 2000) gWlanLow = value;
   if (gMode >= 4) preloadFirmware();
