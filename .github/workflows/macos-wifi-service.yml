@@ -38,6 +38,13 @@ jobs:
           codesign --verify --strict out/bin/unixnu-wpa_supplicant
           codesign --display --verbose=4 out/bin/unixnu-wpa_supplicant 2>&1 | tee out/signature.txt
           otool -L out/bin/unixnu-wpa_supplicant
+          # UniXNU's stand-in for daemons the kernel does not run on this board (deny-exec; wifip2pd is one): it closes their clients' connections, so
+          # that airportd gets an answer instead of waiting for ever.
+          git clone -q --filter=blob:none --no-checkout https://github.com/UniXNU/UniXNU.git UniXNU
+          git -C UniXNU checkout -q 4765758 -- scripts/absent-service
+          python3 UniXNU/scripts/absent-service/build.py absent macos27
+          cp absent/bin/unixnu-absentd out/bin/
+          cp absent/report.json out/absent.json
           ls -la out/bin
           tar -C out -czf - . | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:ARTIFACT_KEY -out upload/wifi-service.tgz.enc
       - name: Build log
