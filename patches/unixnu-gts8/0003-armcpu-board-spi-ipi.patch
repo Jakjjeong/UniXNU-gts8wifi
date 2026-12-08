@@ -1,0 +1,71 @@
+--- a/drivers/ArmCpu/ArmCpu.cpp	2026-12-08 12:12:46.137654097 +0900
++++ b/drivers/ArmCpu/ArmCpu.cpp	2026-12-08 12:12:46.149562287 +0900
+@@ -160,6 +160,12 @@
+ static const uint32_t kSgiPpiEnable = 1U | (1U << 27);
+ 
+ static const uint32_t kIpiSpiBase = 1008;   // INTIDs 1008..1015 stand for 'IPI to logical core 0..7'
++// gts8wifi (gts8-ipi=3): the SPIs of eight serial engines that the board's devicetree has and disables (INTID = SPI + 32). Under Gunyah a
++// software-pended SPI of a device that belongs to this VM arrives on the core GICD_IROUTER names (v157a: SPI 354, 20 of 20 on each of
++// cores 0..6); the board reset with INTIDs no device has (1008 up).
++static bool gBoardIpi = false;
++static const uint16_t kBoardIpi[8] = {32 + 354, 32 + 355, 32 + 356, 32 + 373, 32 + 579, 32 + 583, 32 + 584, 32 + 586};
++static uint32_t ipiIntid (uint32_t core) { return gBoardIpi ? kBoardIpi[core & 7] : kIpiSpiBase + core; }
+ 
+ // Device registers. The hypervisor traps and emulates the GIC, and it can decode only a single load or store of one register without
+ // writeback; any other form (a post-indexed load the compiler picks for a loop over a register file, a pair) comes back as a
+@@ -203,7 +209,26 @@
+ // Distributor side of the software IPI of logical core `core`: group 1, edge-triggered, priority 0x80, routed to affinity `aff`, enabled.
+ static void spiIpiConfigure (uintptr_t dist, uint32_t core, uint64_t aff)
+ {
+-  const uint32_t id = kIpiSpiBase + core;
++  const uint32_t id = ipiIntid (core);
++  if (gBoardIpi) {
++    // As spiAttachUnlocked sets up a device's line: only this INTID's own priority byte (its neighbours are other devices'), level as the
++    // devicetree has it. The ids share registers and several cores may come here together: one at a time.
++    static volatile uint32_t busy = 0;
++    while (__atomic_exchange_n (&busy, 1, __ATOMIC_ACQUIRE)) { __asm__ volatile ("yield"); }
++    const uint32_t word = (id / 32) * 4, bit = 1U << (id % 32), cfg = 0xc00 + (id / 16) * 4;
++    write32 (dist, 0x180 + word, bit);
++    for (unsigned i = 0; i < 100000 && (read32 (dist, 0) & (1U << 31)); i++) { }
++    write32 (dist, 0x80 + word, read32 (dist, 0x80 + word) | bit);
++    write8 (dist, 0x400 + id, 0x80);
++    write32 (dist, cfg, read32 (dist, cfg) & ~(2U << ((id % 16) * 2)));
++    write64 (dist, 0x6000 + 8 * id, aff & 0xff00ffffffULL);
++    write32 (dist, 0x280 + word, bit);
++    __asm__ volatile ("dsb sy" ::: "memory");
++    write32 (dist, 0x100 + word, bit);
++    __asm__ volatile ("dsb sy" ::: "memory");
++    __atomic_store_n (&busy, 0, __ATOMIC_RELEASE);
++    return;
++  }
+   write32 (dist, 0x80 + (id / 32) * 4, read32 (dist, 0x80 + (id / 32) * 4) | (1U << (id % 32)));
+   write32 (dist, 0xc00 + (id / 16) * 4, read32 (dist, 0xc00 + (id / 16) * 4) | (2U << ((id % 16) * 2)));
+   write32 (dist, 0x400 + (id / 4) * 4, 0x80808080);
+@@ -215,7 +240,7 @@
+ 
+ static void spiIpiSend (uintptr_t dist, uint32_t core)
+ {
+-  const uint32_t id = kIpiSpiBase + core;
++  const uint32_t id = ipiIntid (core);
+   __asm__ volatile ("dsb ishst" ::: "memory");
+   write32 (dist, 0x200 + (id / 32) * 4, 1U << (id % 32));
+   __asm__ volatile ("dsb sy" ::: "memory");
+@@ -559,6 +584,9 @@
+   unsigned spiIpi = 0;
+   PE_parse_boot_argn ("armcpu-spi-ipi", &spiIpi, sizeof (spiIpi));
+   gSpiIpi = spiIpi == 1;
++  unsigned boardIpi = 0;
++  PE_parse_boot_argn ("gts8-ipi", &boardIpi, sizeof (boardIpi));
++  if (boardIpi == 3) { gBoardIpi = true; gSpiIpi = true; gSelfIpi = true; }
+   unsigned diagnostic = 0;
+   PE_parse_boot_argn("armcpu-diagnostics", &diagnostic, sizeof(diagnostic));
+   diagnosePower=diagnostic==1;
+@@ -858,7 +886,7 @@
+       armcpu_irq_phase=4;
+       if (ipi_handler != nullptr) { ipi_handler (); }
+       armcpu_irq_phase=5;
+-    } else if (gSpiIpi && (id & 0xffffff) >= kIpiSpiBase && (id & 0xffffff) < kIpiSpiBase + 8) {
++    } else if (gSpiIpi && (gBoardIpi ? (id & 0xffffff) == ipiIntid (logicalId & 7) : (id & 0xffffff) >= kIpiSpiBase && (id & 0xffffff) < kIpiSpiBase + 8)) {
+       armcpu_ipi_interrupts = armcpu_ipi_interrupts + 1;
+       armcpu_core_sgi[logicalId & 7] = armcpu_core_sgi[logicalId & 7] + 1;
+       wokenBy (core, 1);
