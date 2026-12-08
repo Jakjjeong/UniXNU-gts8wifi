@@ -580,8 +580,12 @@ void switchToAp() {
 // as well) with whatever VBYPSET and CHGINSEL were: BYP_DTLS bit 0 ("bypass overcurrent limit", max77705_bypass_irq) hiccuped VBUS
 // every ~0.56 s with only a keyboard, and VBADC once read 4 (6.5-7.5 V). Off restores the mode and CHGINSEL that were there.
 int gSavedMode = -1, gSavedCnfg12 = -1;
+// VBYP as read just before the boost went on; -1 once a different value was read. The fuel gauge does not always measure it: v168 read 8867 mV, the
+// 9 V charger's, for 10 minutes after that charger was unplugged.
+int gVbypBefore = -1;
 void boost(bool on) {
     if (!chargerUnlock()) {LOG("vbus: charger lock not opened"); return;}
+    gVbypBefore = on ? readVbypMv() : -1;
     const int c2 = regRead(kCharger, 0xb9), c0 = regRead(kCharger, 0xb7), c11 = regRead(kCharger, 0xc2), c12 = regRead(kCharger, 0xc3);
     if (c2 < 0 || c0 < 0 || c11 < 0 || c12 < 0) {LOG("vbus: charger registers not readable"); return;}
     if (on) {
@@ -786,7 +790,16 @@ void vbusPoll() {
             const int vbyp = readVbypMv();
             gts8_usb_stats[58] = uint32_t(vbyp < 0 ? 0 : vbyp);
             bool high = false;
-            if (vbyp >= 0) {
+            if (vbyp >= 0 && vbyp != gVbypBefore) gVbypBefore = -1;   // it does measure
+            if (vbyp > 6000 && gVbypBefore >= 0) {
+                // Exactly what it read before the boost: an old value, not our output (v168: the 9 V charger's, so the hub got no power and the phone
+                // behind it could not come back in tethering mode). Then VBADC decides, from 5 (7.5 V) up for two polls, because it reads 4 with
+                // our own 5 V; the boost must still be set to 5.0 V, and CHGIN's own over-voltage flag counts as always (below).
+                const int c11 = regRead(kCharger, 0xc2);
+                gOverTicks = vbadc >= 5 ? gOverTicks + 1 : 0;
+                if (c11 < 0 || (c11 & 0x7f)) high = true;
+                if (!gBoostTicks) LOG("vbus: VBYP %d mV is the value from before the boost: not used (VBADC %u, VBYPSET %02x)", vbyp, vbadc, c11 & 0xff);
+            } else if (vbyp >= 0) {
                 gOverTicks = vbyp > 6000 ? gOverTicks + 1 : 0;
                 if (vbyp > 6500) {
                     high = true;
