@@ -17,20 +17,23 @@ Tested on one SM-X700 only.
 | --- | --- |
 | Display (landscape), touch, GPU acceleration | Works |
 | Brightness slider, volume and power buttons | Works |
-| Wi-Fi | **New.** Networks are listed and joined in System Settings (2.4 and 5 GHz, tested with one WPA2 router). Not tested for long yet |
-| Bluetooth mouse | Works |
+| Wi-Fi | Networks are listed and joined in System Settings (2.4 and 5 GHz, tested with one WPA2 router). Has run over an hour without dropping |
+| Bluetooth mouse and audio | Works. Earphones play music (A2DP); a call-audio (SCO) headset is not used |
 | Storage (files survive a restart) | Works |
 | Battery level, charging (5 V and 9 V USB PD) | Works; charging slows down when the board is warm |
 | USB hub, keyboard, MIDI keyboards, FAT32 sticks | Works |
 | USB audio interface (tested: SSL 2 MKII) | Mostly works; playback sometimes fails to start and needs a second try |
 | Built-in speakers | Works, with a low volume limit. **Samsung's speaker protection is not running** |
-| CPU | The four small cores are used, up to 1.57 GHz. The big cores are off because of heat |
+| CPU | **New.** The four small cores (up to 1.57 GHz) and the three big A710 cores run under a temperature cap: the big cores switch on below 50 °C and off at 52 °C, which makes the desktop noticeably smoother. The X2 prime core stays off |
 | USB tethering from an Android phone | **Experimental**, and off while Wi-Fi is built in. It can stall after plugging in. Tested only with a Galaxy S25 (Android 17) |
 | Video | No hardware decoding: YouTube stutters even at 360p |
 | Cameras, microphones, sleep | Do not work |
+| Signing in to an Apple Account (App Store, iCloud) | Does not work. The network and clock are fine and Apple's servers are reached, but the sign-in needs device attestation from a Secure Enclave, which this tablet does not have |
 | Apps with Apple's DRM, such as Music | Do not work |
 
 The first 10 to 15 minutes after a restart are slow, because macOS does a lot of work in the background.
+
+Because the App Store cannot sign in, apps are installed from `.dmg` or `.pkg` files downloaded from each developer's own site. Pick the Apple Silicon (arm64) build; Intel-only apps do not run.
 
 ## Please do not
 
