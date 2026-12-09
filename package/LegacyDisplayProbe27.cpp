@@ -968,9 +968,9 @@ void thermThread(void *, wait_result_t)
     if (capMHz) epssVote(0, gDom[0].ceiling, "ceiling (cpucap)");
     unsigned tick = 0, coolTicks = 0, backTicks = 0, warmTicks = 0, thermBack = 1;
     PE_parse_boot_argn("thermback", &thermBack, sizeof thermBack);
-    // bigfreq=1: on at 46 C, off at 49 C (the user's limits, 2026-12-09), and the A510 at most littlecap= MHz while the big cores run: 1574 MHz needs
+    // bigfreq=1: on at 48 C for 10 s and at the lowest speed first, off at 49 C (the user's limits, 2026-12-09; at 46 C for 30 s they hardly ever came back), and the A510 at most littlecap= MHz while the big cores run: 1574 MHz needs
     // 812 mV, 1171 MHz 704 mV, and the A710 do the work for less heat.
-    unsigned bigOnC = gBigFreqWanted ? 46 : 42, bigOffC = gBigFreqWanted ? 49 : 45, parkAll = 0, x2on = 0, littleMHz = 1200;
+    unsigned bigOnC = gBigFreqWanted ? 48 : 42, bigOffC = gBigFreqWanted ? 49 : 45, parkAll = 0, x2on = 0, littleMHz = 1200;
     PE_parse_boot_argn("littlecap", &littleMHz, sizeof littleMHz);
     unsigned littleRow = gDom[0].ceiling, bigUp = 0, bigDown = 0;
     for (int k = int(gDom[0].ceiling); gDom[0].va && k >= 0; --k) if (!gDom[0].turbo[k] && gDom[0].khz[k] <= littleMHz * 1000) {littleRow = unsigned(k); break;}
@@ -979,7 +979,7 @@ void thermThread(void *, wait_result_t)
     PE_parse_boot_argn("bigpark", &parkAll, sizeof parkAll);
     PE_parse_boot_argn("x2on", &x2on, sizeof x2on);
     if (bigOffC < 35 || bigOffC > 60) bigOffC = 45;
-    if (bigOnC < 30 || bigOnC + 2 > bigOffC) bigOnC = bigOffC - 3;
+    if (bigOnC < 30 || bigOnC + (gBigFreqWanted ? 1 : 2) > bigOffC) bigOnC = bigOffC - 3;
     gBigParkAll = parkAll == 1;
     {
         const ml_topology_info_t *topo = ml_get_topology_info();
@@ -988,9 +988,9 @@ void thermThread(void *, wait_result_t)
             if ((core >= 4 && core <= 6) || (core == 7 && x2on == 1)) gBigMask |= 1ULL << topo->cpus[c].cpu_id;
         }
         if (gBigMask)
-            printf("gts8-therm: big cores %llx managed: start parked (parked at boot %llx), recommended at ap <= %u C for 30 s, parked at "
+            printf("gts8-therm: big cores %llx managed: start parked (parked at boot %llx), recommended at ap <= %u C for %u s, parked at "
                    ">= %u C (or >= %u C for 10 s)%s%s\n", (unsigned long long)gBigMask,
-                   &gts8_big_parked_at_boot ? (unsigned long long)gts8_big_parked_at_boot : 0ull, bigOnC, bigOffC, bigOffC - 2,
+                   &gts8_big_parked_at_boot ? (unsigned long long)gts8_big_parked_at_boot : 0ull, bigOnC, gBigFreqWanted ? 10u : 30u, bigOffC, bigOffC - 2,
                    gBigParkAll ? "; bigpark=1: always parked" : "", x2on == 1 ? "; X2 included (x2on=1)" : "; X2 stays parked");
         // XNU parked them before they started; make the governor's view and the scheduler's agree (bigboot=1 started them recommended).
         gBigOn = true;
@@ -1105,8 +1105,9 @@ void thermThread(void *, wait_result_t)
                 else if (bigWarmTicks >= 20 && !gBigCapped) bigApply(false, ap, "warm for 10 s");   // capped ones slow down instead
                 else if (gBigParkAll) bigApply(false, ap, "bigpark=1");
                 else if (state >= 2) bigApply(false, ap, "critical");
-            } else if (!gBigParkAll && state < 2 && bigCoolTicks >= 60 && (!gBigFreqWanted || gBigCapped)) {
-                bigApply(true, ap, "cool for 30 s");
+            } else if (!gBigParkAll && state < 2 && bigCoolTicks >= (gBigFreqWanted ? 20u : 60u) && (!gBigFreqWanted || gBigCapped)) {
+                if (gBigCapped) epssVote(1, gDom[1].minRow, "before the big cores start");   // and up from there (bigStep)
+                bigApply(true, ap, gBigFreqWanted ? "cool for 10 s" : "cool for 30 s");
             }
             if (gBigOn) ++gBigOnTicks; else ++gBigOffTicks;
         }
