@@ -897,6 +897,9 @@ void vbusPoll() {
 //                   0 normal 5 V charging as above (1500 mA, also stepped down by heat); 2 as 1 plus the 9 V fixed PDO while the
 //                   heat step is 1000 mA or more (CHGIN_ILIM for the battery plus 5 W, <= 1650 mA). Fast only while the battery temperature
 //                   is validated (below) and 15-38 C; otherwise normal.
+//                   3 charge priority: as 2, but the heat step ignores ap_therm (the board heat is the CPU's, not the charger's,
+//                   and macOS does not sleep, so the board sits warm even with the screen off). The charger-IC taper (chg_thm),
+//                   the battery-temperature gate and Samsung's 80 C limit still hold, and a board reading of 55 C is a hard backstop.
 // Heat steps (v114: CHG_CC 2500 / ILIM 3000 at 5 V gave +1.6 A but chg_thm 65 -> 71 C and ap_therm 44 -> 50 C with the battery at
 // 32 C: the heat is the charger IC's and the board's). The allowed CHG_CC follows ap_therm and chg_thm: 2500 mA up to ap 42 /
 // chg 64 C, falling linearly to 1500 mA at ap 46 / chg 68 C; 1500 mA (v113's comfortable charge, ap 44-47 / chg 61-65 C) is the
@@ -1170,9 +1173,13 @@ int heatCapOne(int t, int full, int norm, int low, int min) {
     if (t < min) return 1000;
     return 500;
 }
+bool gChgPrio;   // gts8-chg=3: charging ignores the board (ap) heat, which is the CPU's, not the charger's; the charger-IC
+                 // and battery limits still govern, and a 55 C board reading is still a hard backstop.
 int heatCap(int ap, int chg) {
     const bool apOk = ap != kNoTemp && ap > 0 && ap < 1000, chgOk = chg != kNoTemp && chg > 0 && chg < 1000;
-    int a = apOk ? heatCapOne(ap, 420, 460, 490, 510) : 1500, c = chgOk ? heatCapOne(chg, 640, 680, 720, 750) : 1500;
+    int a = gChgPrio ? (apOk && ap >= 550 ? 500 : 2500)         // charge priority: only a 55 C board backstop
+                     : apOk ? heatCapOne(ap, 420, 460, 490, 510) : 1500;
+    int c = chgOk ? heatCapOne(chg, 640, 680, 720, 750) : 1500;
     if (!apOk && !chgOk) a = c = 1500;
     const int v = a < c ? a : c;
     return v / 250 * 250;
@@ -3340,10 +3347,11 @@ void usbThread(void *, wait_result_t) {
     PE_parse_boot_argn("gts8-chg", &gChgMode, sizeof gChgMode);
     PE_parse_boot_argn("gts8-chg-guard", &gGuardOn, sizeof gGuardOn);
     PE_parse_boot_argn("gts8-chg-normal", &gNormalOn, sizeof gNormalOn);
-    if (gChgMode > 2) gChgMode = 1;
+    if (gChgMode > 3) gChgMode = 1;
+    gChgPrio = gChgMode >= 3;
     if (i2c == 1 && gBattOn && (gBattLock = IOLockAlloc())) {
         const bool adc = adcInit();
-        BLOG("start: gts8-chg=%u (0 normal 5 V, 1 adaptive fast 5 V, 2 also 9 V PD), gts8-chg-normal=%u, gts8-chg-guard=%u, thermistors %s", gChgMode, gNormalOn, gGuardOn,
+        BLOG("start: gts8-chg=%u (0 normal 5 V, 1 adaptive fast 5 V, 2 also 9 V PD, 3 charge priority: 9 V, ignore board heat), gts8-chg-normal=%u, gts8-chg-guard=%u, thermistors %s", gChgMode, gNormalOn, gGuardOn,
              adc ? "on the PMK8350 ADC" : "NOT readable (no guard, no faster charging)");
         thread_t bt = THREAD_NULL;
         if (kernel_thread_start(battThread, nullptr, &bt) == KERN_SUCCESS) thread_deallocate(bt);
