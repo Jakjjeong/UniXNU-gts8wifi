@@ -1068,10 +1068,11 @@ void thermThread(void *, wait_result_t)
                 if (gDom[i].va) epssVote(i, rowStep(gDom[i], gDom[i].voted, -1, gDom[i].ceiling), "hot");
         }
         const bool sharing = gBigCapped && gBigOn;
-        const unsigned d0Limit = sharing && littleRow < gDom[0].ceiling ? littleRow : gDom[0].ceiling;
+        // Also while they are parked: at 1574 MHz the A510 alone kept the board at 47 to 48.6 C, so the big cores never came back (v190a, 58 s in 6 minutes).
+        const unsigned d0Limit = gBigCapped && littleRow < gDom[0].ceiling ? littleRow : gDom[0].ceiling;
+        if (gBigCapped && state < 2 && gDom[0].va && capMHz && gDom[0].voted > int(d0Limit)) epssVote(0, d0Limit, "big cores share the load");
         if (sharing && state < 2) {
             EpssDomain &d1 = gDom[1];
-            if (gDom[0].va && capMHz && gDom[0].voted > int(d0Limit)) epssVote(0, d0Limit, "big cores on");
             const int step = bigStep(ap, bigUp, bigDown);
             if (step && d1.va && d1.voted >= 0) epssVote(1, rowStep(d1, d1.voted, step, d1.ceiling), step < 0 ? "48 C or more for 4 s" : "below 47 C for 10 s");
         } else bigUp = bigDown = 0;

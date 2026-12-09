@@ -261,8 +261,10 @@ void irqMask(void *, bool masked) {
 }
 void serialIrq(void *) { qbt_geni_irq(&geni); }
 uint64_t rxBytes = 0;
+volatile uint64_t gLastRxNs, gLastCommandNs;   // when the controller last sent anything, and when the host last sent it a command
 size_t receive(void *, const uint8_t *bytes, size_t n) {
   rxBytes += n;
+  gLastRxNs = nowNs(nullptr);
   return core ? qbt_receive(core, bytes, n) : n;
 }
 
@@ -283,6 +285,7 @@ unsigned gHciVerbose = 64;   // bt-hci-log=<n>: the first n commands and complet
 void hostFrame(const H4Reader &r) {
   if (r.type == 1) {
     hci.commands++;
+    gLastCommandNs = nowNs(nullptr);
     hci.lastCommand = uint16_t(r.header[0] | r.header[1] << 8);
     if (hci.logged < gHciVerbose) {
       hci.logged++;
@@ -348,6 +351,36 @@ void watch(H4Reader &r, const uint8_t *p, size_t n, bool host) {
   }
 }
 H4Reader gFromHost, gFromController;
+// Call audio (SCO, H4 packet type 3) does not go to the controller over the UART: v190a's stopped answering for good when macOS opened a Bluetooth
+// audio device and sent 436 packets that were neither commands nor ACL data. Music (A2DP) is ACL data and stays. Takes the host's bytes and
+// leaves them without such packets; the packet under way is kept from one call to the next.
+struct AudioFilter { uint8_t type; unsigned need; uint32_t left; uint8_t header[4]; unsigned have; uint64_t dropped, iso; } gFilter;
+size_t withoutCallAudio(uint8_t *p, size_t n) {
+  size_t out = 0;
+  for (size_t i = 0; i < n; ++i) {
+    const uint8_t b = p[i];
+    AudioFilter &f = gFilter;
+    if (!f.type) {
+      if (b >= 1 && b <= 5) {
+        f.type = b; f.have = 0; f.left = 0;
+        f.need = b == 4 ? 2 : b == 1 || b == 3 ? 3 : 4;
+        if (b == 3 && !f.dropped++) LOG("hci: call audio from the host is not sent to the controller");
+        if (b == 5 && !f.iso++) LOG("hci: the host sends isochronous data");
+      }
+      if (b != 3) p[out++] = b;
+      continue;
+    }
+    if (f.type != 3) p[out++] = b;
+    if (f.need) {
+      f.header[f.have++] = b;
+      if (--f.need) continue;
+      f.left = f.type == 4 ? f.header[1] : f.type == 1 || f.type == 3 ? f.header[2]
+                                                                       : (f.header[2] | uint32_t(f.header[3]) << 8) & (f.type == 5 ? 0x3fff : 0xffff);
+    } else f.left--;
+    if (!f.need && !f.left) f.type = 0;
+  }
+  return out;
+}
 // Controller to bluetoothd: what /dev/cu.BLTH took (the rest stays with the protocol and is offered again).
 size_t hostReceive(void *, const uint8_t *bytes, size_t n) {
   const size_t taken = qbt_transport_receive(bytes, uint32_t(n));
@@ -698,6 +731,9 @@ int powerOn() {
   if (e) { powerDown("start failed"); return e; }
   gReady = true;
   gFromHost = H4Reader{}; gFromController = H4Reader{};
+  gFilter.type = 0;
+  gLastRxNs = nowNs(nullptr);
+  hci.completions = hci.commands;   // a command the old session left open does not count against this one
   return 0;
 }
 
@@ -726,6 +762,12 @@ void worker() {
   for (;;) {
     const uint32_t command = __atomic_exchange_n(&gPowerRequest, 0u, __ATOMIC_ACQ_REL);
     if (command == 1) {
+      // A controller that left the host's last command without an answer for 5 s is restarted, as bluetoothd expects from opening the device.
+      if (gReady && hci.commands > hci.completions && gLastCommandNs > gLastRxNs && nowNs(nullptr) - gLastCommandNs > 5000000000ull) {
+        LOG("the controller has not answered command %04x: restarting it", hci.lastCommand);
+        logHci("silent");
+        powerDown("no answer");
+      }
       LOG("power on requested (tty open or kern.qbt_power_on): controller %s", gReady ? "already running" : "restarting");
       e = gReady ? 0 : (gPowered ? (powerDown("restart"), powerOn()) : powerOn());
       powerResult(true, e);
@@ -749,7 +791,8 @@ void worker() {
         const uint32_t n = qbt_transport_tx_take(chunk, uint32_t(room));
         if (n) {
           watch(gFromHost, chunk, n, true);
-          if (qbt_transmit(core, chunk, n)) LOG("hci: %u host bytes refused by the protocol", n);
+          const size_t kept = withoutCallAudio(chunk, n);
+          if (kept && qbt_transmit(core, chunk, kept)) LOG("hci: %u host bytes refused by the protocol", unsigned(kept));
         }
       }
       qbt_step(core);
