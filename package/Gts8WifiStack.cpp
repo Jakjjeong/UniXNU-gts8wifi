@@ -15,6 +15,8 @@
 #include <string.h>
 #include <stdarg.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IODeviceMemory.h>
 #include <IOKit/IORegistryEntry.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <libkern/c++/OSData.h>
@@ -128,7 +130,63 @@ uint64_t bootNs() { uint64_t ns = 0; absolutetime_to_nanoseconds(mach_continuous
 uint64_t nowMs() { return nowNs() / 1000000; }
 void sleepMs(unsigned ms) { IOSleep(ms); }
 void busyUs(unsigned us) { IODelay(us); }
-void poll() { nw_wifi_irq_mode(0); nw_wifi_poll(); }
+// ---- the endpoint's MSIs as a real interrupt (ported from UniXNU-sheng; the Tab S8 is the same SM8450 PCIe, so SPI 141 and the
+//      DBI at 0x60000000 are identical) ----
+// The DesignWare root complex's own MSI receiver: an inbound write to MSI_ADDR (the arena's first page 'gMem.pa', which the endpoint
+// already targets through msiTarget) is taken by the controller instead of memory, sets a bit of status 0 and raises PCIe's msi0 line
+// (SPI 141, level). The handler clears the status (write-one-to-clear) and wakes the worker, which then sleeps until the next MSI
+// instead of looking every millisecond. gts8-wifi-irq=0 keeps the old polling; a storm of empty interrupts falls back to polling by itself.
+extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
+constexpr uint64_t kDbi = 0x60000000;
+constexpr uint32_t kMsiAddrLo = 0x820, kMsiAddrHi = 0x824, kMsiEnable0 = 0x828, kMsiMask0 = 0x82c, kMsiStatus0 = 0x830, kMsiSpi = 141;
+struct Window { IOMemoryMap *map; volatile uint32_t *va; };
+bool mapWindow(Window &w, uint64_t base, uint64_t size) {
+  IODeviceMemory *memory = IODeviceMemory::withRange(base, size);
+  w.map = memory ? memory->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+  if (memory) memory->release();
+  w.va = w.map ? reinterpret_cast<volatile uint32_t *>(w.map->getVirtualAddress()) : nullptr;
+  return w.va != nullptr;
+}
+Window gMsiDbi;
+volatile uint32_t gMsiCount, gMsiBits, gMsiPending, gMsiWake;
+bool gMsiAttached;
+void msiIrq(void *) {
+  const uint32_t status = gMsiDbi.va[kMsiStatus0 / 4];
+  if (status) gMsiDbi.va[kMsiStatus0 / 4] = status;   // write-one-to-clear: the level line drops before the end of interrupt
+  gMsiCount = gMsiCount + 1;
+  gMsiBits = gMsiBits | status;
+  __atomic_fetch_or(&gMsiPending, status, __ATOMIC_RELEASE);
+  static uint32_t empty;
+  empty = status ? 0 : empty + 1;
+  if (empty > 100000) { gMsiDbi.va[kMsiEnable0 / 4] = 0; gMsiAttached = false; }   // a line with nothing to clear would storm: poll again
+  __atomic_store_n(&gMsiWake, 1u, __ATOMIC_RELEASE);
+  thread_wakeup(event_t(&gMsiWake));
+}
+int msiAttach() {
+  if (!armcpu_spi_attach) return -78;
+  if (!gMsiDbi.va && !mapWindow(gMsiDbi, kDbi, 0x1000)) return -12;
+  gMsiDbi.va[kMsiAddrLo / 4] = uint32_t(gMem.pa);
+  gMsiDbi.va[kMsiAddrHi / 4] = uint32_t(gMem.pa >> 32);
+  gMsiDbi.va[kMsiMask0 / 4] = 0;
+  gMsiDbi.va[kMsiEnable0 / 4] = 0xffffffffu;
+  const int rc = armcpu_spi_attach(32 + kMsiSpi, false, msiIrq, nullptr, nullptr, nullptr);
+  gMsiAttached = rc == 0;
+  return rc;
+}
+// Sleeps until an MSI, a queued frame (sheng_wifi_wake) or ms milliseconds; returns at once if one came since the last wait.
+void msiWait(unsigned ms) {
+  if (__atomic_exchange_n(&gMsiWake, 0u, __ATOMIC_ACQ_REL)) return;
+  assert_wait_timeout(event_t(&gMsiWake), THREAD_UNINT, ms, NSEC_PER_MSEC);
+  if (__atomic_exchange_n(&gMsiWake, 0u, __ATOMIC_ACQ_REL)) { clear_wait(current_thread(), THREAD_AWAKENED); return; }
+  thread_block(THREAD_CONTINUE_NULL);
+  __atomic_store_n(&gMsiWake, 0u, __ATOMIC_RELEASE);
+}
+void poll() {
+  nw_wifi_irq_mode(gMsiAttached);
+  const uint32_t pending = __atomic_exchange_n(&gMsiPending, 0u, __ATOMIC_ACQ_REL);
+  if (pending) nw_wifi_irq_pending(pending);
+  nw_wifi_poll();
+}
 void halt() { LOG("drv: the driver stopped itself (the line above says where)"); for (;;) IOSleep(10000); }
 void *heapAlloc(size_t n) {
   uint8_t *p = static_cast<uint8_t *>(IOMallocData(n + 16));
@@ -435,7 +493,7 @@ void serviceLog(void *, wait_result_t) {
 }  // namespace
 
 // What Gts8WifiNet.cpp asks of the board.
-extern "C" void sheng_wifi_wake(void) { gWake = 1; }   // the worker looks every millisecond
+extern "C" void sheng_wifi_wake(void) { gWake = 1; __atomic_store_n(&gMsiWake, 1u, __ATOMIC_RELEASE); thread_wakeup(event_t(&gMsiWake)); }   // wake the worker now
 extern "C" void native_wifi_logf(int level, const char *fmt, ...) {
   char line[200];
   va_list ap;
@@ -490,6 +548,10 @@ extern "C" void gts8_wifi_stack_run(vm_offset_t bar, uint32_t barBytes, vm_offse
   LOG("drv: started: %d, stage %u", error, nw_wifi_stats.stage);
   if (error) { gts8_wifi_stats[0] = uint32_t(-30); return; }
   gts8_wifi_stats[0] = 30;
+  uint32_t irq = 1;
+  PE_parse_boot_argn("gts8-wifi-irq", &irq, sizeof irq);
+  if (irq) { const int rc = msiAttach(); LOG("drv: MSI interrupt (SPI %u): %s (%d)", kMsiSpi, gMsiAttached ? "on, the worker sleeps between interrupts" : "off, still polling", rc); }
+  else LOG("drv: MSI interrupt off (gts8-wifi-irq=0): polling every 1 ms");
   uint32_t stage = nw_wifi_stats.stage;
   uint64_t slice = nowNs(), next = 0;
   bool net = false;
@@ -510,7 +572,11 @@ extern "C" void gts8_wifi_stack_run(vm_offset_t bar, uint32_t barBytes, vm_offse
       publishAddress(status.mac);
       sheng_wifi_net_start(status.mac);
     }
-    if (!busy) { if (!gWake) IOSleep(1); gWake = 0; slice = nowNs(); }
+    if (!busy) {
+      if (gMsiAttached) { const unsigned wait = nw_wifi_wait_ms(1000); if (wait) msiWait(wait); }
+      else if (!gWake) IOSleep(1);
+      gWake = 0; slice = nowNs();
+    }
     else if (nowNs() - slice >= 2000000) { thread_yield_to_preemption(); slice = nowNs(); }
     const uint64_t now = nowMs();
     if (now >= next) {
