@@ -665,10 +665,10 @@ namespace {
 // about every 0.5 s) and the CPU die sensors of TSENS0 (0x0c263000, vendor DT thermal zones: sensors 1-4 cpuss-0..3, the A510
 // cluster; 5-13 cpu-1-0..8, the A710/X2 cores; TM_Sn_STATUS 0xa0 + 4 n: bits 11:0 the temperature in 0.1 C, bit 21 valid) and
 // keeps each domain's vote at or below its ceiling: cpucap=<MHz> (A510, default 1200), bigcap / x2cap (default 1200; voted as
-// soon as a core of the domain runs). Thresholds from thermhot=<C> (default 46 C on ap_therm):
+// soon as a core of the domain runs). Thresholds from thermhot=<C> (default 46 C on ap_therm, 49 C with bigfreq=1):
 //   ap >= hot or big die >= 75 C        hot: every 500 ms one LUT row lower on the big domains, to their lowest row
 //   ap >= hot+4 or die >= 85 C          critical: big domains at their lowest row at once, the A510 at 729 MHz or below
-//   ap >= hot+9 or die >= 95 C          emergency: every domain at its lowest row
+//   ap >= hot+9 (55 C at most) or die >= 95 C   emergency: every domain at its lowest row
 //   ap < hot-2 and die < 70 C           cool: every 5 s one row higher, back up to the ceiling
 // The A510 alone also moves between 729 MHz and its ceiling below critical (a510Step; thermback=0 turns this off): it used to come back only
 // below hot-2, which the board never reached after a drop (v149 to v153a), so it stayed at 729 MHz for the rest of the boot.
@@ -930,10 +930,10 @@ void bigThread(void *, wait_result_t) {
     thread_terminate(current_thread());
 }
 // While capped big cores run (gBigCapped && gBigOn), called every 500 ms with ap in 0.1 C: -1 one A710 row lower, +1 one higher, 0 stay. The board is held
-// around 47.5 C by speed, not by switching the cores: down every 4 s from 48 C, up every 10 s below 47 C. From bigoff (49 C) they are parked.
-int bigStep(int ap, unsigned &coolFor, unsigned &warmFor) {
-    warmFor = ap >= 480 ? warmFor + 1 : 0;
-    coolFor = ap < 470 ? coolFor + 1 : 0;
+// by speed, not by switching the cores: down every 4 s from 1 C below bigoff, up every 10 s below 2 C under it. From bigoff on they are parked.
+int bigStep(int ap, int off, unsigned &coolFor, unsigned &warmFor) {
+    warmFor = ap >= off - 10 ? warmFor + 1 : 0;
+    coolFor = ap < off - 20 ? coolFor + 1 : 0;
     if (warmFor >= 8) {warmFor = 0; return -1;}
     if (coolFor >= 20) {coolFor = 0; return 1;}
     return 0;
@@ -941,7 +941,7 @@ int bigStep(int ap, unsigned &coolFor, unsigned &warmFor) {
 void thermThread(void *, wait_result_t)
 {
     thread_set_thread_name(current_thread(), "gts8-therm");
-    unsigned capMHz = 1200, bigMHz = 1200, x2MHz = 1200, hot = 46;
+    unsigned capMHz = 1200, bigMHz = 1200, x2MHz = 1200, hot = gBigFreqWanted ? 49 : 46;   // bigfreq=1: the A510 slow down from 52 C (hot+3)
     PE_parse_boot_argn("cpucap", &capMHz, sizeof capMHz);
     PE_parse_boot_argn("bigcap", &bigMHz, sizeof bigMHz);
     PE_parse_boot_argn("x2cap", &x2MHz, sizeof x2MHz);
@@ -969,9 +969,9 @@ void thermThread(void *, wait_result_t)
     if (capMHz) epssVote(0, gDom[0].ceiling, "ceiling (cpucap)");
     unsigned tick = 0, coolTicks = 0, backTicks = 0, warmTicks = 0, thermBack = 1;
     PE_parse_boot_argn("thermback", &thermBack, sizeof thermBack);
-    // bigfreq=1: on at 48 C for 10 s and at the lowest speed first, off at 49 C (the user's limits, 2026-12-09; at 46 C for 30 s they hardly ever came back), and the A510 at most littlecap= MHz while the big cores run: 1574 MHz needs
+    // bigfreq=1: on at 50 C for 10 s and at the lowest speed first, slower from 51 C, off at 52 C (the owner's limits, 2026-12-09; with 48 and 49 C they were at 633 MHz or off whenever there was work, v193), and the A510 at most littlecap= MHz while the big cores run: 1574 MHz needs
     // 812 mV, 1171 MHz 704 mV, and the A710 do the work for less heat.
-    unsigned bigOnC = gBigFreqWanted ? 48 : 42, bigOffC = gBigFreqWanted ? 49 : 45, parkAll = 0, x2on = 0, littleMHz = 1200;
+    unsigned bigOnC = gBigFreqWanted ? 50 : 42, bigOffC = gBigFreqWanted ? 52 : 45, parkAll = 0, x2on = 0, littleMHz = 1200;
     PE_parse_boot_argn("littlecap", &littleMHz, sizeof littleMHz);
     unsigned littleRow = gDom[0].ceiling, bigUp = 0, bigDown = 0, bigWs = 1;
     PE_parse_boot_argn("bigws", &bigWs, sizeof bigWs);
@@ -1038,7 +1038,7 @@ void thermThread(void *, wait_result_t)
         const int die = gBigDieX10 > gLitDieX10 ? gBigDieX10 : gLitDieX10;
         const int h = int(gHotX10);
         // A state is entered at its threshold and left only 1 C (ap) / 3 C (die) below it, one state at a time.
-        const int apAt[4] = {0, h, h + 40, h + 90}, dieAt[4] = {0, 750, 850, 950};
+        const int apAt[4] = {0, h, h + 40, h + 90 < 550 ? h + 90 : 550}, dieAt[4] = {0, 750, 850, 950};
         int state = 0;
         for (int k = 3; k >= 1 && !state; --k)
             if ((ap != kNoTemp && ap >= apAt[k]) || die >= dieAt[k]) state = k;
@@ -1076,8 +1076,8 @@ void thermThread(void *, wait_result_t)
         if (gBigCapped && state < 2 && gDom[0].va && capMHz && gDom[0].voted > int(d0Limit)) epssVote(0, d0Limit, "big cores share the load");
         if (sharing && state < 2) {
             EpssDomain &d1 = gDom[1];
-            const int step = bigStep(ap, bigUp, bigDown);
-            if (step && d1.va && d1.voted >= 0) epssVote(1, rowStep(d1, d1.voted, step, d1.ceiling), step < 0 ? "48 C or more for 4 s" : "below 47 C for 10 s");
+            const int step = bigStep(ap, int(bigOffC) * 10, bigUp, bigDown);
+            if (step && d1.va && d1.voted >= 0) epssVote(1, rowStep(d1, d1.voted, step, d1.ceiling), step < 0 ? "bigoff-1 or more for 4 s" : "below bigoff-2 for 10 s");
         } else bigUp = bigDown = 0;
         if (thermBack && capMHz && gDom[0].va && gDom[0].voted >= 0) {
             EpssDomain &d0 = gDom[0];
