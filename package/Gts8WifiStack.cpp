@@ -581,8 +581,11 @@ extern "C" void gts8_wifi_stack_run(vm_offset_t bar, uint32_t barBytes, vm_offse
     const uint64_t now = nowMs();
     if (now >= next) {
       next = now + 30000;
-      LOG("drv: stage %u error %d, device memory %u KiB (peak %u, failures %u), MSI page %08x", stage, nw_wifi_stats.last_err, gMem.used / 1024,
-          gMem.peak / 1024, gMem.failures, *reinterpret_cast<volatile uint32_t *>(gMem.va));
+      static uint32_t lastMsi;
+      const uint32_t msi = gMsiCount, d = msi - lastMsi; lastMsi = msi;
+      LOG("drv: stage %u error %d, device memory %u KiB (peak %u, failures %u), MSI page %08x | irq %s %u total, %u in 30 s (%u/s), bits %08x", stage,
+          nw_wifi_stats.last_err, gMem.used / 1024, gMem.peak / 1024, gMem.failures, *reinterpret_cast<volatile uint32_t *>(gMem.va),
+          gMsiAttached ? "on" : "off", msi, d, d / 30, gMsiBits);
     }
   }
 }
