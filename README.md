@@ -24,7 +24,7 @@ Tested on one SM-X700 only.
 | USB hub, keyboard, MIDI keyboards, FAT32 sticks | Works |
 | USB audio interface (tested: SSL 2 MKII) | Mostly works; playback sometimes fails to start and needs a second try |
 | Built-in speakers | Works, with a low volume limit. **Samsung's speaker protection is not running** |
-| CPU | **New.** The four small cores (up to 1.57 GHz) and the three big A710 cores run under a temperature cap: the big cores switch on below 50 °C and off at 52 °C, which makes the desktop noticeably smoother. The X2 prime core stays off |
+| CPU | **New.** The four small cores (up to 1.57 GHz) and the three big A710 cores run under a temperature cap: the big cores switch on below 50 °C and off at 52 °C. It helps a little, but the desktop is still slow. The X2 prime core stays off |
 | USB tethering from an Android phone | **Experimental**, and off while Wi-Fi is built in. It can stall after plugging in. Tested only with a Galaxy S25 (Android 17) |
 | Video | No hardware decoding: YouTube stutters even at 360p |
 | Cameras, microphones, sleep | Do not work |
