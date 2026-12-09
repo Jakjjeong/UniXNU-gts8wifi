@@ -15,12 +15,13 @@ Tested on one SM-X700 only.
 
 | Feature | Status |
 | --- | --- |
-| Display (landscape), touch, GPU acceleration | Works |
+| Display (landscape), touch, GPU acceleration | Works. GPU rendering is a Metal-on-Adreno translation (no native driver), so the desktop is far slower than a real Mac |
+| Reduced-resolution mode | **New.** `gts8-fb-scale=<50-99>` renders the desktop at that percent of the panel and upscales it: blurrier, but noticeably lighter. 75 is a good balance |
 | Brightness slider, volume and power buttons | Works |
-| Wi-Fi | Networks are listed and joined in System Settings (2.4 and 5 GHz, tested with one WPA2 router). Has run over an hour without dropping |
+| Wi-Fi | Networks are listed and joined in System Settings (2.4 and 5 GHz, tested with one WPA2 router). Has run over an hour without dropping. Now interrupt-driven (no more polling, ~10% of a core saved) |
 | Bluetooth mouse and audio | Works. Earphones play music (A2DP); a call-audio (SCO) headset is not used |
 | Storage (files survive a restart) | Works |
-| Battery level, charging (5 V and 9 V USB PD) | Works; charging slows down when the board is warm |
+| Battery level, charging (5 V and 9 V USB PD) | Works. A charge-priority mode (`gts8-chg=3`) keeps charging at 9 V even while the board is warm from use (the charger-IC and battery limits still apply), so the battery no longer drains while plugged in |
 | USB hub, keyboard, MIDI keyboards, FAT32 sticks | Works |
 | USB audio interface (tested: SSL 2 MKII) | Mostly works; playback sometimes fails to start and needs a second try |
 | Built-in speakers | Works, with a low volume limit. **Samsung's speaker protection is not running** |
