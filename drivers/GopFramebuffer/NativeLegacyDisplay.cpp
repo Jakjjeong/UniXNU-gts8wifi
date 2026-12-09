@@ -447,33 +447,43 @@ static bool convertXrRows(volatile void *dst,uint64_t dstLength,uint64_t dstStri
 static unsigned gts8RotationArg() {
     unsigned r=0;PE_parse_boot_argn("gts8-rotate",&r,sizeof(r));return r==1 || r==3?r:0;
 }
+// gts8-fb-scale=<percent>: the OS renders at this fraction of the panel in each dimension (50-99), the copy upscales to the panel.
+// Fewer pixels for the compositor and the per-frame copy, at the cost of a blurrier image. 0, 100 or absent: off.
+static unsigned gts8FbScaleArg() {
+    unsigned s=0;PE_parse_boot_argn("gts8-fb-scale",&s,sizeof(s));return (s>=50 && s<=99)?s:0;
+}
 // Frame pixel (x, y) to the scanout, one panel row at a time: stores run along the panel's rows (the scanout is device memory), loads
 // walk a frame column (cached memory). pixel(row pointer, x) returns the BGRA word. width/height are the frame's.
+// width/height are the OS frame's (the source the compositor rendered). panelWidth/panelHeight are the real panel's. Without scaling
+// panelWidth==height and panelHeight==width (pure rotation); with gts8-fb-scale the source is smaller and each panel pixel samples the
+// nearest source pixel (nearest-neighbour upscale: a little blurry, far fewer pixels for the compositor to draw).
 template<typename Pixel>
 static bool rotateRows(volatile void *dst,uint64_t dstLength,uint64_t dstStride,const void *src,uint64_t srcLength,uint64_t srcStride,
-                       uint32_t width,uint32_t height,unsigned bytesPerPixel,unsigned rotation,Pixel pixel) {
-    const uint32_t panelWidth=height,panelHeight=width;
-    if((rotation!=1 && rotation!=3) || !width || !height || width>16384 || height>16384 || (dstStride&3) ||
+                       uint32_t width,uint32_t height,uint32_t panelWidth,uint32_t panelHeight,unsigned bytesPerPixel,unsigned rotation,Pixel pixel) {
+    if((rotation!=1 && rotation!=3) || !width || !height || !panelWidth || !panelHeight || width>16384 || height>16384 ||
+       panelWidth>16384 || panelHeight>16384 || (dstStride&3) ||
        dstStride<uint64_t(panelWidth)*4 || srcStride<uint64_t(width)*bytesPerPixel ||
        dstStride*(panelHeight-1)+uint64_t(panelWidth)*4>dstLength || srcStride*(height-1)+uint64_t(width)*bytesPerPixel>srcLength)return false;
     const uint8_t *in=static_cast<const uint8_t *>(src);
     for(uint32_t py=0;py<panelHeight;++py) {
-        const uint32_t x=rotation==1?py:width-1-py;
+        const uint32_t cb=uint32_t(uint64_t(py)*width/panelHeight);       // source column in [0,width)
+        const uint32_t x=rotation==1?cb:width-1-cb;
         volatile uint32_t *out=reinterpret_cast<volatile uint32_t *>(static_cast<volatile uint8_t *>(dst)+dstStride*py);
         for(uint32_t px=0;px<panelWidth;++px) {
-            const uint32_t y=rotation==1?height-1-px:px;
+            const uint32_t rb=uint32_t(uint64_t(px)*height/panelWidth);   // source row in [0,height)
+            const uint32_t y=rotation==1?height-1-rb:rb;
             out[px]=pixel(in+srcStride*y,x);
         }
     }
     return true;
 }
 static bool rotateFrame(volatile void *dst,uint64_t dstLength,uint64_t dstStride,const void *src,uint64_t srcLength,uint64_t srcStride,
-                        uint32_t width,uint32_t height,unsigned rotation,bool half,bool xr) {
+                        uint32_t width,uint32_t height,uint32_t panelWidth,uint32_t panelHeight,unsigned rotation,bool half,bool xr) {
     if(xr) {
         static uint8_t table[1024];
         static bool made;
         if(!made){for(unsigned c=0;c<1024;++c)table[c]=uint8_t(c<=384?0:c>=894?255:((c-384)*255+255)/510);made=true;}
-        return rotateRows(dst,dstLength,dstStride,src,srcLength,srcStride,width,height,4,rotation,[](const uint8_t *row,uint32_t x)->uint32_t {
+        return rotateRows(dst,dstLength,dstStride,src,srcLength,srcStride,width,height,panelWidth,panelHeight,4,rotation,[](const uint8_t *row,uint32_t x)->uint32_t {
             uint32_t p;memcpy(&p,row+uint64_t(x)*4,4);
             return 0xff000000u|(uint32_t(table[(p>>20)&0x3ff])<<16)|(uint32_t(table[(p>>10)&0x3ff])<<8)|table[p&0x3ff];
         });
@@ -481,14 +491,14 @@ static bool rotateFrame(volatile void *dst,uint64_t dstLength,uint64_t dstStride
     if(half) {
         const uint8_t *table=halfTable();
         if(!table)return false;
-        return rotateRows(dst,dstLength,dstStride,src,srcLength,srcStride,width,height,8,rotation,[table](const uint8_t *row,uint32_t x)->uint32_t {
+        return rotateRows(dst,dstLength,dstStride,src,srcLength,srcStride,width,height,panelWidth,panelHeight,8,rotation,[table](const uint8_t *row,uint32_t x)->uint32_t {
             uint64_t p;memcpy(&p,row+uint64_t(x)*8,8);
             const uint32_t r=uint32_t(p)&0xffff,g=uint32_t(p>>16)&0xffff,b=uint32_t(p>>32)&0xffff;
             const uint32_t rv=(r&0x8000)?0:table[r],gv=(g&0x8000)?0:table[g],bv=(b&0x8000)?0:table[b];
             return 0xff000000u|(rv<<16)|(gv<<8)|bv;
         });
     }
-    return rotateRows(dst,dstLength,dstStride,src,srcLength,srcStride,width,height,4,rotation,[](const uint8_t *row,uint32_t x)->uint32_t {
+    return rotateRows(dst,dstLength,dstStride,src,srcLength,srcStride,width,height,panelWidth,panelHeight,4,rotation,[](const uint8_t *row,uint32_t x)->uint32_t {
         uint32_t p;memcpy(&p,row+uint64_t(x)*4,4);return p;
     });
 }
@@ -602,8 +612,11 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     uint64_t gpuLength=0;
     bool gpuBypass=false;
     unsigned rotation=0;   // gts8-rotate, fixed at startHardware
-    // The panel (PE video) is the display (width x height) as the OS sees it, turned by the rotation.
+    unsigned fbScale=0;    // gts8-fb-scale percent (0 = off): the OS renders at this fraction of the panel, the copy upscales
+    // The panel (PE video) is the display (width x height) as the OS sees it, turned by the rotation. With fbScale the OS dimensions are
+    // deliberately smaller than the panel (the copy upscales), so the exact match does not apply.
     bool panelIs(const PE_Video &video,uint32_t width,uint32_t height) const {
+        if(fbScale) return width && height && width<=16384 && height<=16384;
         return rotation?(video.v_width==height && video.v_height==width):(video.v_width==width && video.v_height==height);
     }
     // The swap of the frame the GPU client is copying already retired (boot-arg early-retire, default 1). Retiring the offered
@@ -1758,7 +1771,8 @@ public:
             if(!native_legacy_prepare_scanout()) {OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
             uint64_t copyStart;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyStart));
             if(!rotateFrame(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),bootMapping->getLength(),video.v_rowBytes,
-                reinterpret_cast<const void *>(source->getVirtualAddress()),source->getLength(),sourceStride,width,height,rotation,half && !xr,xr)) {
+                reinterpret_cast<const void *>(source->getVirtualAddress()),source->getLength(),sourceStride,width,height,
+                (uint32_t)video.v_width,(uint32_t)video.v_height,rotation,half && !xr,xr)) {
                 OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
             }
             __asm__ volatile("dsb sy" ::: "memory");
@@ -2157,8 +2171,15 @@ public:
         if(valid) {
             // gts8-rotate: the OS sees the panel turned (a 1600 x 2560 portrait panel as a 2560 x 1600 display).
             rotation=gts8RotationArg();
-            if(rotation)installBootDimensions((uint32_t)video.v_height,(uint32_t)video.v_width);
-            else installBootDimensions((uint32_t)video.v_width,(uint32_t)video.v_height);
+            fbScale=gts8FbScaleArg();
+            uint32_t ow=rotation?(uint32_t)video.v_height:(uint32_t)video.v_width;
+            uint32_t oh=rotation?(uint32_t)video.v_width:(uint32_t)video.v_height;
+            if(fbScale) {
+                ow=uint32_t(uint64_t(ow)*fbScale/100)&~1u; oh=uint32_t(uint64_t(oh)*fbScale/100)&~1u;
+                if(ow<320)ow=320; if(oh<320)oh=320;
+                IOLog("NativeLegacyDisplay: gts8-fb-scale=%u, OS renders %ux%u, panel %ux%u\n",fbScale,ow,oh,(uint32_t)video.v_width,(uint32_t)video.v_height);
+            }
+            installBootDimensions(ow,oh);
             uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
             valid=panelIs(video,width,height);
             if(valid) {
