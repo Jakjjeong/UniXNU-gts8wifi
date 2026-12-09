@@ -37,3 +37,6 @@ gts8-cpu-report.patch
 gts8-hot-sample.patch
 # Wi-Fi (from UniXNU-sheng): the kernel event that tells macOS's Wi-Fi service how a join ended carries 540 bytes, more than one small mbuf.
 wifi-association-event.patch
+# gts8_steer_threads(name, cpu): the board's governor puts WindowServer's main thread, which draws every frame alone, on a big core
+# while the capped big cores run (bigfreq=1), and frees it when they are parked. bigws=0 turns it off.
+gts8-steer-thread.patch

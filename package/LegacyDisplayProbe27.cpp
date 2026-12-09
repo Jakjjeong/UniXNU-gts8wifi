@@ -650,6 +650,7 @@ extern "C" void sched_perfcontrol_update_recommended_cores_reason(uint64_t recom
 extern "C" uint64_t sysctl_sched_recommended_cores __attribute__((weak_import));
 extern "C" uint64_t gts8_big_parked_at_boot __attribute__((weak_import));
 extern "C" uint64_t gts8_recommended_cores(void) __attribute__((weak_import));
+extern "C" int gts8_steer_threads(const char *name, int cpu) __attribute__((weak_import));   // gts8-steer-thread.patch
 extern "C" volatile uint32_t armcpu_smp_step[8] __attribute__((weak_import));   // ArmCpu.cpp: 7 = running
 extern "C" volatile uint32_t armcpu_smp_mpidr[8] __attribute__((weak_import));
 namespace {
@@ -972,7 +973,9 @@ void thermThread(void *, wait_result_t)
     // 812 mV, 1171 MHz 704 mV, and the A710 do the work for less heat.
     unsigned bigOnC = gBigFreqWanted ? 48 : 42, bigOffC = gBigFreqWanted ? 49 : 45, parkAll = 0, x2on = 0, littleMHz = 1200;
     PE_parse_boot_argn("littlecap", &littleMHz, sizeof littleMHz);
-    unsigned littleRow = gDom[0].ceiling, bigUp = 0, bigDown = 0;
+    unsigned littleRow = gDom[0].ceiling, bigUp = 0, bigDown = 0, bigWs = 1;
+    PE_parse_boot_argn("bigws", &bigWs, sizeof bigWs);
+    int wsCpu = -1;
     for (int k = int(gDom[0].ceiling); gDom[0].va && k >= 0; --k) if (!gDom[0].turbo[k] && gDom[0].khz[k] <= littleMHz * 1000) {littleRow = unsigned(k); break;}
     PE_parse_boot_argn("bigon", &bigOnC, sizeof bigOnC);
     PE_parse_boot_argn("bigoff", &bigOffC, sizeof bigOffC);
@@ -1110,6 +1113,15 @@ void thermThread(void *, wait_result_t)
                 bigApply(true, ap, gBigFreqWanted ? "cool for 10 s" : "cool for 30 s");
             }
             if (gBigOn) ++gBigOnTicks; else ++gBigOffTicks;
+            // WindowServer's main thread draws every frame alone (27 ms each on an A510, v188): on the last of the big cores while they run.
+            if (gBigFreqWanted && bigWs && &gts8_steer_threads) {
+                const int cpu = gBigOn && gBigCapped ? 63 - __builtin_clzll(gBigMask) : -1;
+                if (cpu != wsCpu || (cpu >= 0 && tick % 4 == 0)) {
+                    const int placed = gts8_steer_threads("ws_main_thread", cpu);
+                    if (cpu != wsCpu) printf("gts8-big: the render thread %s (%d)\n", cpu >= 0 ? "goes to a big core" : "is free again", placed);
+                    wsCpu = cpu;
+                } else if (cpu < 0 && tick % 4 == 0) gts8_steer_threads("ws_main_thread", -1);   // one that could not be freed the first time
+            }
         }
         if (tick % 60 == 0) {
             char a[16], b[16], l[16];

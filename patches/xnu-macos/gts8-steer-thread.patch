@@ -1,0 +1,70 @@
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -1941,6 +1941,28 @@
+ }
+ 
+ /*
++ * gts8wifi (UniXNU): binds another thread to a processor, or frees it (PROCESSOR_NULL); it moves when it next blocks. False, with
++ * nothing changed, when that cannot be done now: the thread sits on a run queue or runs at realtime priority. The caller tries again.
++ */
++bool gts8_thread_steer(thread_t thread, processor_t processor);
++bool
++gts8_thread_steer(thread_t thread, processor_t processor)
++{
++	bool done = false;
++	spl_t s = splsched();
++	thread_lock(thread);
++	if (thread->bound_processor == processor) {
++		done = true;
++	} else if (thread->sched_pri < BASEPRI_RTQUEUES && thread_get_runq(thread) == PROCESSOR_NULL) {
++		(void)thread_bind_internal(thread, processor);
++		done = true;
++	}
++	thread_unlock(thread);
++	splx(s);
++	return done;
++}
++
++/*
+  * thread_vm_bind_group_add:
+  *
+  * The "VM bind group" is a special mechanism to mark a collection
+--- a/osfmk/kern/thread.c
++++ b/osfmk/kern/thread.c
+@@ -4507,6 +4507,36 @@
+ uint64_t gts8_hot_tid[GTS8_HOT_MAX];
+ char gts8_hot_name[GTS8_HOT_MAX][33];
+ 
++/*
++ * Puts the threads of this name on one processor (cpu >= 0) or frees them (cpu < 0); gts8_thread_steer does the work. Returns how many are where
++ * they should be. The board's governor calls it for WindowServer's main thread, which draws every frame alone, while the big cores run.
++ */
++extern bool gts8_thread_steer(thread_t thread, processor_t processor);
++int gts8_steer_threads(const char *want, int cpu);
++int
++gts8_steer_threads(const char *want, int cpu)
++{
++	processor_t processor = cpu >= 0 && cpu <= ml_get_max_cpu_number() && cpu < MAX_CPUS ? processor_array[cpu] : PROCESSOR_NULL;
++	char name[MAXTHREADNAMESIZE];
++	int placed = 0;
++	thread_t thread;
++
++	lck_mtx_lock(&tasks_threads_lock);
++	queue_iterate(&threads, thread, thread_t, threads) {
++		if (get_threadtask(thread) == kernel_task || !thread_has_thread_name(thread)) {
++			continue;
++		}
++		name[0] = '\0';
++		thread_get_thread_name(thread, name);
++		name[MAXTHREADNAMESIZE - 1] = '\0';
++		if (strcmp(name, want) == 0 && gts8_thread_steer(thread, processor)) {
++			placed++;
++		}
++	}
++	lck_mtx_unlock(&tasks_threads_lock);
++	return placed;
++}
++
+ void gts8_thread_report(void);
+ void
+ gts8_thread_report(void)
