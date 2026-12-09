@@ -2175,7 +2175,8 @@ public:
             uint32_t ow=rotation?(uint32_t)video.v_height:(uint32_t)video.v_width;
             uint32_t oh=rotation?(uint32_t)video.v_width:(uint32_t)video.v_height;
             if(fbScale) {
-                ow=uint32_t(uint64_t(ow)*fbScale/100)&~1u; oh=uint32_t(uint64_t(oh)*fbScale/100)&~1u;
+                // GPU render targets want 64-aligned dimensions (freedreno tiles); an unaligned size hung WindowServer after the first frame.
+                ow=uint32_t(uint64_t(ow)*fbScale/100)&~63u; oh=uint32_t(uint64_t(oh)*fbScale/100)&~63u;
                 if(ow<320)ow=320; if(oh<320)oh=320;
                 IOLog("NativeLegacyDisplay: gts8-fb-scale=%u, OS renders %ux%u, panel %ux%u\n",fbScale,ow,oh,(uint32_t)video.v_width,(uint32_t)video.v_height);
             }
