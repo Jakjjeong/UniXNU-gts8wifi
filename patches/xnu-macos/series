@@ -40,3 +40,5 @@ wifi-association-event.patch
 # gts8_steer_threads(name, cpu): the board's governor puts WindowServer's main thread, which draws every frame alone, on a big core
 # while the capped big cores run (bigfreq=1), and frees it when they are parked. bigws=0 turns it off.
 gts8-steer-thread.patch
+# mobileassetd asks AppleImage4 for a nonce for ever and at once (no crypto accelerator here: EAGAIN): the answer now takes a second. img4pace=0: as before.
+gts8-img4-pace.patch
