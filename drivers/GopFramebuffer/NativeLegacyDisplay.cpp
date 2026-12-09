@@ -1780,7 +1780,7 @@ public:
             shadowValid=false;OSSafeReleaseNULL(source);transferred=true;countFormat(half?9:8);
             obsPath(half?5:4);
             native_legacy_transfer_observed(kIOReturnSuccess,request,length);
-            finishTransfer(request,false,mach_absolute_time());
+            finishTransfer(request,fbScale!=0,mach_absolute_time());   // fbScale forces the CPU present to retire (no GPU early-retire runs)
             return;
         }
         if(half) {
