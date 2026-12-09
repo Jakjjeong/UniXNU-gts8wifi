@@ -26,7 +26,7 @@ its Wi-Fi interface, so networks are chosen in System Settings.
 4. Add both CDHashes to the owner trust bundle with `scripts/host/trust-add.py`.
 5. Put the Wi-Fi firmware of your own tablet (`amss20.bin`, `m3.bin`, `regdb.bin`, `bdwlan.elf`, `bdwlang.elf` from its vendor partition)
    on the tablet with `scripts/host/pack-raw-firmware.py`. It may not be redistributed.
-6. Boot arguments: `gts8-wifi=5 gts8-wifi-aon=3`. USB tethering is off then, because both use en0.
+6. Boot arguments: `gts8-wifi=5`. USB tethering is off then, because both use en0.
 
 `gts8-wifi-scan=1` only lists networks in the kernel log, and `gts8-wifi-debug=<mask>` sets ath11k's debug classes.
 

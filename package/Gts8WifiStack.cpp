@@ -468,7 +468,7 @@ extern "C" void gts8_wifi_stack_run(vm_offset_t bar, uint32_t barBytes, vm_offse
     thread_t thread = nullptr;
     if (kernel_thread_start(serviceLog, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
   }
-  uint32_t debug = 0x60;   // ath11k's debug classes: boot and QMI
+  uint32_t debug = 0;      // ath11k's debug classes (0x60: boot and QMI)
   PE_parse_boot_argn("gts8-wifi-debug", &debug, sizeof debug);
   board.diagnostics = debug;
   const uint8_t *image;

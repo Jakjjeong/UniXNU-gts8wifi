@@ -1197,6 +1197,7 @@ extern "C" void gts8_wifi_start(void) {
   if (PE_parse_boot_argn("gts8-wifi-gen", &value, sizeof(value)) && value >= 1 && value <= 3) gGen = value;
   if (PE_parse_boot_argn("gts8-wifi-xo", &value, sizeof(value))) gXoHold = value == 1;
   if (PE_parse_boot_argn("gts8-wifi-aon", &value, sizeof(value))) { gAonVote = value == 1; gAonOnly = value == 2 ? 1 : value == 3 ? 2 : 0; }
+  else if (gMode == 5) gAonOnly = 2;   // the driver always needs the six rails
   if (PE_parse_boot_argn("gts8-wifi-retry", &value, sizeof(value)) && value >= 1 && value <= 5) gRetry = value;
   if (PE_parse_boot_argn("gts8-wifi-wlan-low", &value, sizeof(value)) && value <= 2000) gWlanLow = value;
   if (gMode == 4) preloadFirmware();

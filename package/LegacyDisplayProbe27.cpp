@@ -811,7 +811,8 @@ void bigApply(bool on, int ap, const char *why)
 // What was found out in TWRP (Linux in the same VM, 2026-12-09): domains 1 (A710) and 2 (X2) take votes, but the two share a rail and run as
 // fast as the higher of the two votes allows: with the X2 left at its maximum an A710 asked for 633 MHz ran at 2342 MHz, with both lowered it ran at what was
 // asked. Linux never reads a domain's enable register (0x0; the vendor DT has qcom,skip-enable-check), which is what this file read first when domain 1
-// stalled the reading core (v133, v134b). So here: only the registers Linux uses, a mapping with posted writes as Linux has, each first access
+// stalled the reading core (v133, v134b). Without that read it works in macOS too (v189a: an A710 at 2495 MHz as the boot loader left it, 1111 MHz with 1113
+// voted; the X2 is never started, so its domain needs no vote). So here: only the registers Linux uses, a mapping with posted writes as Linux has, each first access
 // announced and on disk before it is made, and all of it on a thread of its own, so that a stall leaves the governor running. The big cores
 // stay parked until a loop timed on one of them shows that the cap holds.
 volatile bool gBigCapped;
@@ -898,7 +899,7 @@ bool bigDomain(unsigned i, unsigned capMHz) {
 }
 void bigThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "gts8-big");
-    unsigned bigMHz = 1200;
+    unsigned bigMHz = 1120;
     PE_parse_boot_argn("bigcap", &bigMHz, sizeof bigMHz);
     if (bigMHz > 1600) bigMHz = 1600;   // nothing above this has a thermal test behind it
     for (unsigned i = 0; i < 300 && !gBigMask; ++i) IOSleep(1000);
@@ -927,6 +928,15 @@ void bigThread(void *, wait_result_t) {
     }
     thread_terminate(current_thread());
 }
+// While capped big cores run (gBigCapped && gBigOn), called every 500 ms with ap in 0.1 C: -1 one A710 row lower, +1 one higher, 0 stay. The board is held
+// around 47.5 C by speed, not by switching the cores: down every 4 s from 48 C, up every 10 s below 47 C. From bigoff (49 C) they are parked.
+int bigStep(int ap, unsigned &coolFor, unsigned &warmFor) {
+    warmFor = ap >= 480 ? warmFor + 1 : 0;
+    coolFor = ap < 470 ? coolFor + 1 : 0;
+    if (warmFor >= 8) {warmFor = 0; return -1;}
+    if (coolFor >= 20) {coolFor = 0; return 1;}
+    return 0;
+}
 void thermThread(void *, wait_result_t)
 {
     thread_set_thread_name(current_thread(), "gts8-therm");
@@ -951,14 +961,19 @@ void thermThread(void *, wait_result_t)
     epssLoad(0, capMHz ? capMHz : 100000);
     printf("gts8-therm: governor on: hot at ap %u.%u C, A510 ceiling %u MHz; big cores %s (bigcap %u, x2cap %u MHz), TSENS0 %s\n",
            gHotX10 / 10, gHotX10 % 10, gDom[0].va ? gDom[0].khz[gDom[0].ceiling] / 1000 : 0,
-           bigWanted ? "configured: no frequency control (their EPSS domains stall the core that reads them), used only while cool"
+           gBigFreqWanted ? "configured with a cap (bigfreq=1, gts8-big:)" : bigWanted ? "configured: no frequency control, used only while cool"
                      : "off (cpus<=4)",
            bigMHz, x2MHz, tsensWanted ? "read once announced (tsens=1)" : "not read (tsens=1 to try)");
     // The A510 ceiling (cpucap=0: left where the boot loader put it).
     if (capMHz) epssVote(0, gDom[0].ceiling, "ceiling (cpucap)");
     unsigned tick = 0, coolTicks = 0, backTicks = 0, warmTicks = 0, thermBack = 1;
     PE_parse_boot_argn("thermback", &thermBack, sizeof thermBack);
-    unsigned bigOnC = 42, bigOffC = 45, parkAll = 0, x2on = 0;
+    // bigfreq=1: on at 46 C, off at 49 C (the user's limits, 2026-12-09), and the A510 at most littlecap= MHz while the big cores run: 1574 MHz needs
+    // 812 mV, 1171 MHz 704 mV, and the A710 do the work for less heat.
+    unsigned bigOnC = gBigFreqWanted ? 46 : 42, bigOffC = gBigFreqWanted ? 49 : 45, parkAll = 0, x2on = 0, littleMHz = 1200;
+    PE_parse_boot_argn("littlecap", &littleMHz, sizeof littleMHz);
+    unsigned littleRow = gDom[0].ceiling, bigUp = 0, bigDown = 0;
+    for (int k = int(gDom[0].ceiling); gDom[0].va && k >= 0; --k) if (!gDom[0].turbo[k] && gDom[0].khz[k] <= littleMHz * 1000) {littleRow = unsigned(k); break;}
     PE_parse_boot_argn("bigon", &bigOnC, sizeof bigOnC);
     PE_parse_boot_argn("bigoff", &bigOffC, sizeof bigOffC);
     PE_parse_boot_argn("bigpark", &parkAll, sizeof parkAll);
@@ -1049,13 +1064,21 @@ void thermThread(void *, wait_result_t)
                 epssVote(0, r, "critical");
             }
         } else if (state == 1) {
-            for (unsigned i = 1; i < 3; ++i)
+            for (unsigned i = gBigCapped ? 2 : 1; i < 3; ++i)   // capped A710: bigStep below
                 if (gDom[i].va) epssVote(i, rowStep(gDom[i], gDom[i].voted, -1, gDom[i].ceiling), "hot");
         }
+        const bool sharing = gBigCapped && gBigOn;
+        const unsigned d0Limit = sharing && littleRow < gDom[0].ceiling ? littleRow : gDom[0].ceiling;
+        if (sharing && state < 2) {
+            EpssDomain &d1 = gDom[1];
+            if (gDom[0].va && capMHz && gDom[0].voted > int(d0Limit)) epssVote(0, d0Limit, "big cores on");
+            const int step = bigStep(ap, bigUp, bigDown);
+            if (step && d1.va && d1.voted >= 0) epssVote(1, rowStep(d1, d1.voted, step, d1.ceiling), step < 0 ? "48 C or more for 4 s" : "below 47 C for 10 s");
+        } else bigUp = bigDown = 0;
         if (thermBack && capMHz && gDom[0].va && gDom[0].voted >= 0) {
             EpssDomain &d0 = gDom[0];
             const int step = a510Step(ap, die, h, state, backTicks, warmTicks);
-            if (step > 0 && d0.khz[d0.voted] < d0.khz[d0.ceiling]) epssVote(0, rowStep(d0, d0.voted, +1, d0.ceiling), "below hot+2 for 30 s");
+            if (step > 0 && d0.khz[d0.voted] < d0.khz[d0Limit]) epssVote(0, rowStep(d0, d0.voted, +1, d0Limit), "below hot+2 for 30 s");
             if (step < 0) {
                 const unsigned r = rowStep(d0, d0.voted, -1, d0.ceiling);
                 if (d0.khz[d0.voted] > 729600 && d0.khz[r] >= 729000) epssVote(0, r, "hot+3 or more for 10 s");
@@ -1065,8 +1088,9 @@ void thermThread(void *, wait_result_t)
         if (cool && coolTicks % 10 == 0) {
             for (unsigned i = 0; i < 3; ++i) {
                 EpssDomain &d = gDom[i];
-                if (!d.va || (i == 0 && !capMHz) || d.voted < 0 || d.khz[d.voted] >= d.khz[d.ceiling]) continue;
-                epssVote(i, rowStep(d, d.voted, +1, d.ceiling), "cool");
+                const unsigned limit = i == 0 ? d0Limit : d.ceiling;
+                if (!d.va || (i == 0 && !capMHz) || d.voted < 0 || d.khz[d.voted] >= d.khz[limit]) continue;
+                epssVote(i, rowStep(d, d.voted, +1, limit), "cool");
             }
         }
         // Big cores: only on a valid, cool ap_therm.
@@ -1077,7 +1101,7 @@ void thermThread(void *, wait_result_t)
             if (gBigOn) {
                 if (!apValid) bigApply(false, ap, "no valid ap_therm");
                 else if (ap >= int(bigOffC) * 10) bigApply(false, ap, "hot");
-                else if (bigWarmTicks >= 20) bigApply(false, ap, "warm for 10 s");
+                else if (bigWarmTicks >= 20 && !gBigCapped) bigApply(false, ap, "warm for 10 s");   // capped ones slow down instead
                 else if (gBigParkAll) bigApply(false, ap, "bigpark=1");
                 else if (state >= 2) bigApply(false, ap, "critical");
             } else if (!gBigParkAll && state < 2 && bigCoolTicks >= 60 && (!gBigFreqWanted || gBigCapped)) {
