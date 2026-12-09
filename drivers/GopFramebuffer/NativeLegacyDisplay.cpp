@@ -1709,7 +1709,7 @@ public:
             }
             obsSet(6,format);obsSet(7,planes);
         }
-        if(directOn && !half && !gpuBypass && !latchRequest) {
+        if(directOn && !half && !gpuBypass && !latchRequest && !fbScale) {   // fbScale: the panel differs from the surface, only the CPU copy scales
             const int slot=directSlot(surface,memory);
             if(!gpuWrote(request,slot>=0?&directSlots[slot]:nullptr,&pendingE1)) {transferred=true;return;}
             if(slot>=0) {
@@ -1743,7 +1743,7 @@ public:
         directToBoot();
         noteScanTaken(request,&scanBlank);
         stat(7);note(7,-1,request);
-        if(!gpuBypass && !xr && !(rotation && half) &&
+        if(!fbScale && !gpuBypass && !xr && !(rotation && half) &&   // fbScale: the GPU would write the surface to the panel unscaled; use the CPU copy
            native_legacy_gpu_offer(this,memory,sourceStride,width,height,(half?halfOfferFormat():NGP_BGRX8888)|(rotation<<8))) {
             // The GPU writes the scanout memory behind the CPU's back: the differential copy's picture of it is stale from now on.
             native_legacy_swap_stage(1);countFormat(half?7:6);
