@@ -1,63 +1,43 @@
---- a/security/mac_base.c
-+++ b/security/mac_base.c
-@@ -106,6 +106,12 @@
- #endif
+--- a/bsd/kern/kern_newsysctl.c
++++ b/bsd/kern/kern_newsysctl.c
+@@ -68,6 +68,7 @@
  
- #include <libkern/section_keywords.h>
-+#include <kern/clock.h>
+ 
+ #include <kern/counter.h>
 +#include <kern/startup.h>
-+#include <mach/mach_time.h>
-+#include <os/atomic_private.h>
-+#include <sys/kernel.h>
-+#include <sys/systm.h>
- 
- /*
-  * define MB_DEBUG to display run-time debugging information
-@@ -1560,6 +1566,39 @@
-  *                !0                      Not success
-  *
-  */
-+/*
-+ * gts8wifi (UniXNU): this board has no Apple crypto accelerator, so AppleImage4 answers EAGAIN ("not yet available") for ever, and mobileassetd asks
-+ * again at once: over 500 times a second, a third of a core and a flooded log (v191). The answer stays; the caller gets it after a second.
-+ * More than 200 calls of this policy within a second, whatever the answer, wait a tenth of a second each. img4pace=0 turns both off.
-+ */
-+static TUNABLE(bool, gts8_img4_paced, "img4pace", true);
-+static void
-+gts8_img4_pace(const char *target, int error)
-+{
-+	static uint64_t window;
-+	static uint32_t calls, said;
-+	static int channel;
-+
-+	if (!gts8_img4_paced || strcmp(target, "AppleImage4") != 0) {
-+		return;
-+	}
-+	uint64_t now_ns;
-+	absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
-+	const uint64_t second = now_ns / NSEC_PER_SEC;
-+	if (os_atomic_load(&window, relaxed) != second) {
-+		os_atomic_store(&window, second, relaxed);
-+		os_atomic_store(&calls, 0, relaxed);
-+	}
-+	const uint32_t n = os_atomic_inc(&calls, relaxed);
-+	if (error != EAGAIN && n <= 200) {
-+		return;
-+	}
-+	if (os_atomic_inc_orig(&said, relaxed) < 3) {
-+		printf("gts8-img4: an AppleImage4 call waits (answer %d, %u in this second)\n", error, n);
-+	}
-+	(void)tsleep(&channel, PWAIT | PCATCH, "img4pace", error == EAGAIN ? hz : hz / 10);
-+}
-+
- int
- __mac_syscall(proc_t p, struct __mac_syscall_args *uap, int *retv __unused)
- {
-@@ -1614,6 +1653,7 @@
- 	}
- 
- done:
-+	gts8_img4_pace(target, error);
+ #include <sys/param.h>
+ #include <sys/buf.h>
+ #include <sys/kernel.h>
+@@ -2178,6 +2179,8 @@
  	return error;
  }
  
++static TUNABLE(bool, gts8_img4_paced, "img4pace", true);
++
+ /*
+  * This is used from various compatibility syscalls too.  That's why name
+  * must be in kernel space.
+@@ -2199,6 +2202,23 @@
+ 		}
+ 
+ 		error = sysctl_root(FALSE, string_is_canonical, namestring, namestringlen, name, namelen, &req2);
++
++		/*
++		 * gts8wifi (UniXNU): AppleImage4 answers EAGAIN until the crypto accelerator is there, and this board never has one: mobileassetd's
++		 * security.mac.image4.nonce.generate_proposal went round here for ever, up to 2000 times a second with four log lines each (v191, v193).
++		 * It still waits, but looks once a second and can be interrupted. img4pace=0: as before.
++		 */
++		if (error == EAGAIN && gts8_img4_paced && strncmp(namestring, "security.mac.image4.", 20) == 0) {
++			static int channel;
++			static uint32_t said;
++			if (os_atomic_inc_orig(&said, relaxed) < 3) {
++				printf("gts8-img4: %s has no crypto accelerator to wait for: one look a second\n", namestring);
++			}
++			const int interrupted = tsleep(&channel, PWAIT | PCATCH, "img4pace", hz);
++			if (interrupted != 0 && interrupted != EWOULDBLOCK) {
++				error = EINTR;
++			}
++		}
+ 	} while (error == EAGAIN);
+ 
+ 	if (error && error != ENOMEM) {
