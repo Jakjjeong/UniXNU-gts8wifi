@@ -16,7 +16,7 @@ Tested on one SM-X700 only.
 | Feature | Status |
 | --- | --- |
 | Display (landscape), touch, GPU acceleration | Works. GPU rendering is a Metal-on-Adreno translation (no native driver), so the desktop is far slower than a real Mac |
-| Reduced-resolution mode | **New.** `gts8-fb-scale=<50-99>` renders the desktop at that percent of the panel and upscales it: blurrier, but noticeably lighter. 75 is a good balance |
+| Reduced-resolution mode | **Experimental, not recommended.** `gts8-fb-scale=<50-99>` renders the desktop smaller and upscales it. Input feels snappier (less to draw), but the upscale forces a slow CPU copy that drops the frame rate (full res ~38 fps peak, 75% ~14, 50% ~18) and adds tearing/noise. Off by default; the fast GPU present path cannot resize, which is why it is slower |
 | Brightness slider, volume and power buttons | Works |
 | Wi-Fi | Networks are listed and joined in System Settings (2.4 and 5 GHz, tested with one WPA2 router). Has run over an hour without dropping. Now interrupt-driven (no more polling, ~10% of a core saved) |
 | Bluetooth mouse and audio | Works. Earphones play music (A2DP); a call-audio (SCO) headset is not used |
