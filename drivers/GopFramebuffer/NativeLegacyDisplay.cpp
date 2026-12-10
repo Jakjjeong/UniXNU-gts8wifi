@@ -465,12 +465,18 @@ static bool rotateRows(volatile void *dst,uint64_t dstLength,uint64_t dstStride,
        dstStride<uint64_t(panelWidth)*4 || srcStride<uint64_t(width)*bytesPerPixel ||
        dstStride*(panelHeight-1)+uint64_t(panelWidth)*4>dstLength || srcStride*(height-1)+uint64_t(width)*bytesPerPixel>srcLength)return false;
     const uint8_t *in=static_cast<const uint8_t *>(src);
+    // The source row for each panel column is independent of the panel row, so step it with a fixed-point increment instead of a
+    // 64-bit divide per pixel (that divide, ~4 M of them a frame, dominated the scaled copy: ~60 ms a frame). At full resolution
+    // (panelWidth==height) the step is exactly 1.0, so this reproduces the old plain rotation at the same speed.
+    const uint64_t rowStep=(uint64_t(height)<<16)/panelWidth;
     for(uint32_t py=0;py<panelHeight;++py) {
         const uint32_t cb=uint32_t(uint64_t(py)*width/panelHeight);       // source column in [0,width)
         const uint32_t x=rotation==1?cb:width-1-cb;
         volatile uint32_t *out=reinterpret_cast<volatile uint32_t *>(static_cast<volatile uint8_t *>(dst)+dstStride*py);
+        uint64_t racc=0;
         for(uint32_t px=0;px<panelWidth;++px) {
-            const uint32_t rb=uint32_t(uint64_t(px)*height/panelWidth);   // source row in [0,height)
+            uint32_t rb=uint32_t(racc>>16); racc+=rowStep;               // source row in [0,height)
+            if(rb>=height)rb=height-1;
             const uint32_t y=rotation==1?height-1-rb:rb;
             out[px]=pixel(in+srcStride*y,x);
         }
