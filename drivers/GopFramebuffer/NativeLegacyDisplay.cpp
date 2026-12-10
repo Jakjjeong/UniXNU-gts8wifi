@@ -1768,8 +1768,7 @@ public:
         // fbScale forces the CPU copy, which otherwise skips the GPU-fence wait the direct path does: reading the surface before the GPU
         // finished rendering it copied half-drawn frames (random corruption). Wait briefly for the frame's fence (gpuWrote returns true at
         // once when no GPU fence interface is linked, so this is a no-op on the CPU-only backend). Bounded to ~16 ms so it can never hang.
-        const int fenceSlot=fbScale?directSlot(surface,memory):-1;
-        for(unsigned i=0;fbScale && i<300 && !gpuWrote(request,fenceSlot>=0?&directSlots[fenceSlot]:nullptr);++i)IODelay(100);
+        for(unsigned i=0;fbScale && i<160 && !gpuWrote(request);++i)IODelay(100);
         // Surfaces may be write-combined (iPadOS 27 display surfaces are): reading them uncached costs seconds per frame. Read through
         // a cacheable view, after cleaning and invalidating it so lines from the previous frame are not reused.
         IOMemoryMap *source=memory->map(kIOMapAnywhere|kIOMapReadOnly|kIOMapCopybackCache);
