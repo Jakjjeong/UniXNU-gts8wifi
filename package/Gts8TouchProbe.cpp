@@ -14,7 +14,6 @@
 #include <kern/thread.h>
 #include <kern/clock.h>
 #include <mach/mach_time.h>
-#include <mach/thread_policy.h>
 
 extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 // osfmk/kern/debug.c (gts8-panic-twrp.patch): the IMEM page whose restart_reason a panic sets before restarting into recovery.
@@ -29,7 +28,6 @@ extern "C" volatile uint32_t native_hid_stage, native_hid_touch_status, native_t
 
 // The finger state the HID publisher (ShengHidInput) reads, and the hooks LegacyDisplayProbe reports.
 extern "C" void thread_set_thread_name(thread_t, const char *);
-extern "C" kern_return_t thread_policy_set(thread_t, thread_policy_flavor_t, thread_policy_t, mach_msg_type_number_t) __attribute__((weak_import));
 extern "C" {
 volatile unsigned native_touch_app_id, native_touch_crc_expected, native_touch_crc_received, native_touch_data0,
     native_touch_data1, native_touch_data2, native_touch_hdr0, native_touch_hdr1, native_touch_hdr2, native_touch_hdr3,
@@ -169,13 +167,6 @@ unsigned gDiag;
 unsigned gRotate;
 void touchThread(void *, wait_result_t) {
   thread_set_thread_name(current_thread(), "gts8-touch");
-  // The panel is polled, so under heavy CPU load (a big install, a DAW) this thread was starved and touch froze until a reboot.
-  // Raise its scheduling precedence so it keeps getting its ~8 ms slice even when every core is busy.
-  if (thread_policy_set) {
-    thread_precedence_policy_data_t pol = {};
-    pol.importance = 90;
-    thread_policy_set(current_thread(), THREAD_PRECEDENCE_POLICY, (thread_policy_t)&pol, THREAD_PRECEDENCE_POLICY_COUNT);
-  }
   static const uint8_t reg0[1] = {0x00};
   uint8_t ev[66];
   unsigned lastCount = 0, errors = 0, okReads = 0, fingerFrames = 0, changed = 0;
