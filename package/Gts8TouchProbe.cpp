@@ -165,11 +165,29 @@ unsigned gDiag;
 // gts8-rotate (the display's fixed rotation, NativeLegacyDisplay.cpp): the contacts are given in the turned display's frame. 1: frame
 // x = panel y, frame y = 1599 - panel x (2560 x 1600); 3: frame x = 2559 - panel y, frame y = panel x; 0: the panel's own portrait frame.
 unsigned gRotate;
+// Under heavy load the QUPv3 serial engine can wedge and stop answering the panel; the thread keeps polling but every read fails, and
+// it never recovered without a reboot. Re-run geni_se_init (the serial-engine half of touchProbeStart) to un-wedge it. Register writes
+// only, on the touch thread itself, so no locking and no scheduler changes (a thread-priority attempt panicked earlier).
+void seGeniReinit() {
+  wr(se, 0xe18 /* SE_GSI_EVENT_EN */, 0);
+  wr(se, M_IRQ_CLEAR, 0xffffffff); wr(se, S_IRQ_CLEAR, 0xffffffff);
+  wr(se, DMA_TX_CLR, 0xffffffff); wr(se, DMA_RX_CLR, 0xffffffff);
+  wr(se, 0x28 /* SE_GENI_CGC_CTRL */, rd(se, 0x28) | 0x7f);
+  wr(se, 0x24 /* GENI_OUTPUT_CTRL */, 0x7f);
+  wr(se, 0x20 /* GENI_FORCE_DEFAULT_REG */, 1);
+  wr(se, DMA_GENERAL_CFG, rd(se, DMA_GENERAL_CFG) | 0xf);
+  wr(se, SE_IRQ_EN, 0xf);
+  wr(se, M_IRQ_EN, (1u << 0) | (1u << 1) | (1u << 2) | (1u << 3) | (1u << 5) | (1u << 10) | (1u << 11) | (1u << 12));
+  wr(se, TX_PACK0, 0x0007F8FE); wr(se, TX_PACK1, 0x000FFEFE);
+  wr(se, RX_PACK0, 0x0007F8FE); wr(se, RX_PACK1, 0x000FFEFE); wr(se, BYTE_GRAN, 0);
+  wr(se, DMA_MODE, 1);
+  wr(se, CLK_SEL, 0); wr(se, M_CLK_CFG, (2u << 4) | 1); wr(se, SCL_CNT, (5u << 20) | (11u << 10) | 22u);
+}
 void touchThread(void *, wait_result_t) {
   thread_set_thread_name(current_thread(), "gts8-touch");
   static const uint8_t reg0[1] = {0x00};
   uint8_t ev[66];
-  unsigned lastCount = 0, errors = 0, okReads = 0, fingerFrames = 0, changed = 0;
+  unsigned lastCount = 0, errors = 0, okReads = 0, fingerFrames = 0, changed = 0, consecFail = 0, recoveries = 0;
   uint8_t prev[12] = {}, seen0[8] = {}, seen6[4] = {};
   unsigned nSeen0 = 0, nSeen6 = 0, minX = 0xffff, maxX = 0, minY = 0xffff, maxY = 0;
   uint64_t start = mach_absolute_time(), limit;
@@ -194,9 +212,16 @@ void touchThread(void *, wait_result_t) {
     if (!(rs & 1u) || (rs & 0x00fffffe & ~0x80u)) {
       native_touch_fail_step = 20; native_touch_stage_value = rs; native_touch_data0 = ws;
       if (++errors > 50) { IOSleep(100); }
+      if (++consecFail >= 8) {   // ~1.6 s of unbroken failures: the engine is wedged, re-init it instead of waiting for a reboot
+        seGeniReinit();
+        ++recoveries;
+        printf("gts8-touch: panel unresponsive (%u reads in a row), re-initialized the I2C engine (recovery %u)\n", consecFail, recoveries);
+        consecFail = 0;
+      }
       IOSleep(8);
       continue;
     }
+    consecFail = 0;
     native_touch_ready = native_touch_ready + 1;
     okReads++;
     bool diff = false;
