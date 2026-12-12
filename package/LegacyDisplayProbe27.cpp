@@ -902,7 +902,7 @@ void bigThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "gts8-big");
     unsigned bigMHz = 1120;
     PE_parse_boot_argn("bigcap", &bigMHz, sizeof bigMHz);
-    if (bigMHz > 1600) bigMHz = 1600;   // nothing above this has a thermal test behind it
+    if (bigMHz > 2500) bigMHz = 2500;   // A710 tops out near 2496 MHz; the 52 C governor (bigfreq=1) still throttles the heat
     for (unsigned i = 0; i < 300 && !gBigMask; ++i) IOSleep(1000);
     IOSleep(40000);   // the boot's first rush
     if (!gBigMask) {printf("gts8-big: no big cores (cpus=)\n"); thread_terminate(current_thread()); return;}
