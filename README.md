@@ -15,7 +15,7 @@ Tested on one SM-X700 only.
 
 | Feature | Status |
 | --- | --- |
-| Display (landscape), touch, GPU acceleration | Works. GPU rendering is a Metal-on-Adreno translation (no native driver), so the desktop is far slower than a real Mac |
+| Display (landscape), touch, GPU acceleration | Works. **Major speedup:** the Adreno GPU had been pinned at its minimum clock (~220 MHz); it now runs up to 818 MHz (`gpu-pin`), which makes the whole desktop much snappier. It's still a Metal-on-Adreno translation (no native driver), so not as fast as a real Mac, but a world apart from before |
 | Reduced-resolution mode | **Experimental, not recommended.** `gts8-fb-scale=<50-99>` renders the desktop smaller and upscales it. Input feels snappier (less to draw), but the upscale forces a slow CPU copy that drops the frame rate (full res ~38 fps peak, 75% ~14, 50% ~18) and adds tearing/noise. Off by default; the fast GPU present path cannot resize, which is why it is slower |
 | Brightness slider, volume and power buttons | Works |
 | Wi-Fi | Networks are listed and joined in System Settings (2.4 and 5 GHz, tested with one WPA2 router). Has run over an hour without dropping. Now interrupt-driven (no more polling, ~10% of a core saved) |
@@ -25,7 +25,7 @@ Tested on one SM-X700 only.
 | USB hub, keyboard, MIDI keyboards, FAT32 sticks | Works |
 | USB audio interface (tested: SSL 2 MKII) | Mostly works; playback sometimes fails to start and needs a second try |
 | Built-in speakers | Works, with a low volume limit. **Samsung's speaker protection is not running** |
-| CPU | **New.** The four small cores (up to 1.57 GHz) and the three big A710 cores run under a temperature cap: the big cores switch on below 50 °C and off at 52 °C. It helps a little, but the desktop is still slow. The X2 prime core stays off |
+| CPU | The four small cores (up to 1.57 GHz) and the three big A710 cores (up to ~2 GHz) run under a temperature cap: the big cores switch on below 50 °C and off at 52 °C. The X2 prime core stays off |
 | USB tethering from an Android phone | **Experimental**, and off while Wi-Fi is built in. It can stall after plugging in. Tested only with a Galaxy S25 (Android 17) |
 | Video | No hardware decoding: YouTube stutters even at 360p |
 | Cameras, microphones, sleep | Do not work |
