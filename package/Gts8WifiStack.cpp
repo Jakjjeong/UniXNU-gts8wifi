@@ -586,6 +586,20 @@ extern "C" void gts8_wifi_stack_run(vm_offset_t bar, uint32_t barBytes, vm_offse
       LOG("drv: stage %u error %d, device memory %u KiB (peak %u, failures %u), MSI page %08x | irq %s %u total, %u in 30 s (%u/s), bits %08x", stage,
           nw_wifi_stats.last_err, gMem.used / 1024, gMem.peak / 1024, gMem.failures, *reinterpret_cast<volatile uint32_t *>(gMem.va),
           gMsiAttached ? "on" : "off", msi, d, d / 30, gMsiBits);
+      // Over-time health: does the link degrade across a long session? Watch the frame rate falling, scans/beacons misbehaving, the
+      // RSSI/TX rate dropping, or live DMA buffers piling up (a leak the device-memory counter wouldn't show).
+      static uint32_t pFrames, pScans, pBeacons;
+      nw_wifi_status st = {};
+      nw_wifi_status_get(&st);
+      nw_buffer_stats bs = {};
+      nw_wifi_buffer_stats_get(&bs);
+      const uint32_t fr = nw_wifi_stats.frames, sc = nw_wifi_stats.scans, bc = nw_wifi_stats.beacons;
+      LOG("drv-diag: t=%llus state %u rssi %d dBm tx %u00kbps | rx +%u (%u/s) scans +%u beacons +%u bss %u | live_dma %llu KiB peak %llu KiB pool hit/miss %llu/%llu",
+          (unsigned long long)(now / 1000), st.state, st.signal_dbm, st.tx_rate_100kbps,
+          fr - pFrames, (fr - pFrames) / 30, sc - pScans, bc - pBeacons, nw_wifi_stats.bss_seen,
+          (unsigned long long)(bs.live_dma / 1024), (unsigned long long)(bs.peak_dma / 1024),
+          (unsigned long long)bs.pool_hits, (unsigned long long)bs.pool_misses);
+      pFrames = fr; pScans = sc; pBeacons = bc;
     }
   }
 }
