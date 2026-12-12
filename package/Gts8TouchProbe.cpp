@@ -279,14 +279,175 @@ constexpr uint16_t kCamSid = 0x5a3;
 // gcc-sm8450.c: gcc_qupv3_wrap0_s2_clk (halt 0x27274, vote bit 12) and its RCG at 0x2727c; wrap_0 m/s AHB (bits 6/7); wrap0
 // core 2x / core (bits 9/8).
 constexpr uint32_t kCamCbcr = 0x27274, kCamRcg = 0x2727c, kCamVotes = (1u << 12) | (1u << 6) | (1u << 7) | (1u << 9) | (1u << 8);
-constexpr unsigned kCamPins[5] = {8, 9, 107, 117, 120};
+constexpr unsigned kCamPins[8] = {8, 9, 107, 117, 120, 103, 112, 113};
+constexpr unsigned kCamPinCount = 8;
 
 bool camOk(uint32_t st) { return (st & 1u) && !(st & ((1u << 1) | (1u << 10) | (1u << 23))) && !((st >> 24) & 4u); }
 
+
+// Camera, stage 1b (gts8-cam=2): wake the rear wide image sensor (vendor DTS qcom,cam-sensor0: CCI0 master 1, MCLK3 at 19.2 MHz,
+// reset CAM_RESET3) and read its chip ID. Everything runs from the 19.2 MHz crystal, so no camera PLL is needed.
+// Camera clock controller (camcc-sm8450.c, base 0x0ade0000): titan_top_gdsc 0x131dc (CCI and CPAS sit in it), the critical
+// cam_cc_gdsc_clk 0x1320c, RCGs slow_ahb 0x10034, camnoc_axi 0x13194, cci_0 0x1312c, mclk3 0x15054, and the branches
+// camnoc_axi 0x131ac, cpas_ahb 0x13164, core_ahb 0x131f0, cci_0 0x13144, mclk3 0x1506c. Pins (pinctrl-sm8450.c): CCI0 master 1
+// SDA/SCL GPIO112/113 function cci_i2c (1, 2 mA, pull-up), MCLK3 GPIO103 function cam_mclk (1).
+// CCI (i2c-qcom-cci.c, v2): polled, queue 0 for writes and queue 1 for reads, 100 kHz timings for a 19.2 MHz CCI clock.
+constexpr uint64_t kCamcc = 0x0ade0000, kCci0 = 0x0ac15000;
+constexpr uint32_t kGdscr = 0x131dc, kGdscClk = 0x1320c;
+constexpr uint32_t kCamRcgs[4] = {0x10034, 0x13194, 0x1312c, 0x15054};
+constexpr uint32_t kCamBranches[5] = {0x131ac, 0x13164, 0x131f0, 0x13144, 0x1506c};
+constexpr unsigned kM = 1;   // CCI master
+constexpr uint32_t CCI_RESET = 0x004, CCI_QSTART = 0x008, CCI_HALT = 0x034, CCI_IRQ_GCLR = 0xc00, CCI_IRQ_MASK = 0xc04,
+    CCI_IRQ_CLR = 0xc08, CCI_IRQ_ST = 0xc0c;
+inline uint32_t cciQ(uint32_t reg, unsigned q) { return reg + 0x200 * kM + 0x100 * q; }
+vm_offset_t cci;
+
+void cciClear(uint32_t st) { wr(cci, CCI_IRQ_CLR, st); wr(cci, CCI_IRQ_GCLR, 1); }
+// Waits for any of `want` (or a master 1 error). Returns the status seen, bit 31 on timeout.
+uint32_t cciWait(uint32_t want) {
+  uint32_t st = 0;
+  for (unsigned i = 0; i < 20000; ++i) {
+    st |= rd(cci, CCI_IRQ_ST);
+    if (st & (want | 0x60ee6000u)) break;
+    if (i == 19999) st |= 0x80000000u;
+    IODelay(10);
+  }
+  cciClear(st & 0x7fffffffu);
+  return st;
+}
+void cciInitMaster() {
+  wr(cci, CCI_IRQ_MASK, 0x7fffffffu);
+  // [CCI_CLK_RATE_19_2MHZ][I2C_MODE_STANDARD]: thigh 78, tlow 114, tsu_sto 28, tsu_sta 28, thd_dat 10, thd_sta 77, tbuf 118,
+  // trdhld 6, tsp 1.
+  wr(cci, 0x100 + 0x100 * kM, (78u << 16) | 114u);
+  wr(cci, 0x104 + 0x100 * kM, (28u << 16) | 28u);
+  wr(cci, 0x108 + 0x100 * kM, (10u << 16) | 77u);
+  wr(cci, 0x10c + 0x100 * kM, 118u);
+  wr(cci, 0x110 + 0x100 * kM, (1u << 8) | (6u << 4) | 1u);
+}
+// After an error: halt master 1's queues, reset it, and load the timings again.
+void cciRecover() {
+  wr(cci, CCI_HALT, 1u << 1);
+  cciWait(1u << 26);
+  wr(cci, CCI_RESET, 0x0003f001u);
+  cciWait(1u << 24);
+  cciInitMaster();
+}
+uint32_t cciRun(unsigned q, uint32_t want) {
+  wr(cci, cciQ(0x300, q), rd(cci, cciQ(0x304, q)));
+  wr(cci, CCI_QSTART, 1u << (kM * 2 + q));
+  uint32_t st = cciWait(want);
+  if (st & (0x80000000u | 0x60ee6000u)) cciRecover();
+  return st;
+}
+// Write `len` (<= 3) bytes to 7-bit `addr`. True on an acknowledged write.
+bool cciWrite(uint8_t addr, const uint8_t *b, unsigned len, uint32_t *stOut) {
+  wr(cci, cciQ(0x310, 0), 1u | (uint32_t(addr & 0x7f) << 4));
+  uint32_t w = 9u | (len << 4);
+  for (unsigned i = 0; i < len; ++i) w |= uint32_t(b[i]) << (8 * (i + 1));
+  wr(cci, cciQ(0x310, 0), w);
+  wr(cci, cciQ(0x310, 0), 8u | (1u << 8));   // REPORT with its interrupt
+  uint32_t st = cciRun(0, 1u << 16);
+  if (stOut) *stOut = st;
+  return (st & (1u << 16)) && !(st & (0x80000000u | 0x60ee6000u));
+}
+// Read `len` (<= 8) bytes from 7-bit `addr`.
+bool cciRead(uint8_t addr, uint8_t *b, unsigned len, uint32_t *stOut) {
+  wr(cci, cciQ(0x310, 1), 1u | (uint32_t(addr & 0x7f) << 4));
+  wr(cci, cciQ(0x310, 1), 10u | (len << 4));
+  uint32_t st = cciRun(1, 1u << 12);
+  if (stOut) *stOut = st;
+  if (!(st & (1u << 12)) || (st & (0x80000000u | 0x60ee6000u))) return false;
+  unsigned words = rd(cci, 0x11c + 0x100 * kM), idx = 0;
+  bool first = true;
+  while (words--) {
+    uint32_t v = rd(cci, 0x118 + 0x100 * kM);
+    for (unsigned i = 0; i < 4 && idx < len; ++i) {
+      if (first) { first = false; continue; }
+      b[idx++] = uint8_t(v >> (8 * i));
+    }
+  }
+  return idx == len;
+}
+// A 16-bit register read: address write, then a separate read (the CCI driver's two-message transfer).
+bool cciReg16(uint8_t addr, uint16_t reg, uint8_t *b, unsigned len) {
+  const uint8_t at[2] = {uint8_t(reg >> 8), uint8_t(reg)};
+  uint32_t st;
+  return cciWrite(addr, at, 2, &st) && cciRead(addr, b, len, &st);
+}
+
+void camSensorProbe(vm_offset_t *pin) {
+  vm_offset_t cc = ml_io_map(kCamcc, 0x20000);
+  cci = ml_io_map(kCci0, 0x1000);
+  if (!cc || !cci) { IOLog("gts8-cam: cannot map camcc/CCI\n"); return; }
+  // GCC side: the camera's AHB is always on; vote the HF AXI branch (gcc_camera_hf_axi_clk 0x36010) for the camera NoC.
+  wr(gcc, 0x36010, rd(gcc, 0x36010) | 1u);
+  wr(cc, kGdscClk, rd(cc, kGdscClk) | 1u);
+  uint32_t gdsc0 = rd(cc, kGdscr);
+  if (gdsc0 & 1u) wr(cc, kGdscr, gdsc0 & ~1u);
+  for (unsigned i = 0; i < 1000 && !(rd(cc, kGdscr) & 0x80000000u); ++i) IODelay(10);
+  uint32_t gdsc1 = rd(cc, kGdscr);
+  IOLog("gts8-cam: titan gdsc %08x -> %08x\n", gdsc0, gdsc1);
+  if (!(gdsc1 & 0x80000000u)) { IOLog("gts8-cam: titan power domain did not come up\n"); return; }
+  uint32_t br0[5];
+  for (unsigned i = 0; i < 4; ++i) {
+    wr(cc, kCamRcgs[i] + 4, 0);
+    wr(cc, kCamRcgs[i], rd(cc, kCamRcgs[i]) | 1u);
+    for (unsigned k = 0; k < 1000 && (rd(cc, kCamRcgs[i]) & 1u); ++k) IODelay(1);
+  }
+  for (unsigned i = 0; i < 5; ++i) { br0[i] = rd(cc, kCamBranches[i]); wr(cc, kCamBranches[i], br0[i] | 1u); }
+  IODelay(100);
+  IOLog("gts8-cam: camcc branches %08x %08x %08x %08x %08x\n", rd(cc, kCamBranches[0]), rd(cc, kCamBranches[1]),
+        rd(cc, kCamBranches[2]), rd(cc, kCamBranches[3]), rd(cc, kCamBranches[4]));
+  if (rd(cc, kCamBranches[3]) & 0x80000000u) { IOLog("gts8-cam: CCI clock is off, stopping\n"); }
+  else {
+    uint32_t ver = rd(cci, 0);
+    // Pins: CCI (GPIO112/113, pin index 6/7), then MCLK3 (GPIO103, index 5), then reset (GPIO120, index 4) released.
+    wr(pin[6], 0, (1u << 2) | 3u);
+    wr(pin[7], 0, (1u << 2) | 3u);
+    wr(pin[5], 0, (1u << 2) | (1u << 6));
+    IOSleep(2);
+    wr(pin[4], 4, 2);
+    IOSleep(10);
+    wr(cci, CCI_IRQ_MASK, 0x7fffffffu);
+    wr(cci, CCI_RESET, 0x0f73f3f7u);
+    uint32_t rst = cciWait(1u << 24);
+    cciInitMaster();
+    IOLog("gts8-cam: CCI version %08x, reset %08x\n", ver, rst);
+    char list[200]; unsigned n = 0, found = 0;
+    uint8_t hits[8];
+    list[0] = 0;
+    for (unsigned a = 0x08; a < 0x78; ++a) {
+      const uint8_t at[2] = {0, 0};
+      uint32_t st = 0;
+      if (cciWrite(uint8_t(a), at, 2, &st)) {
+        if (found < 8) hits[found] = uint8_t(a);
+        ++found;
+        if (n + 4 < sizeof list) n += snprintf(list + n, sizeof list - n, " %02x", a);
+      }
+    }
+    IOLog("gts8-cam: %u device(s) answer on CCI0 master 1:%s\n", found, found ? list : " none");
+    // Chip ID registers: 0x0000 (MIPI CCS / Samsung S5K), 0x0016 (Sony), 0x0f16 (SK hynix), 0x300a (OmniVision).
+    static const uint16_t idRegs[4] = {0x0000, 0x0016, 0x0f16, 0x300a};
+    for (unsigned h = 0; h < found && h < 8; ++h)
+      for (unsigned r = 0; r < 4; ++r) {
+        uint8_t id[4] = {};
+        bool ok = cciReg16(hits[h], idRegs[r], id, 4);
+        IOLog("gts8-cam: sensor %02x reg %04x: %s %02x %02x %02x %02x\n", hits[h], idRegs[r], ok ? "ok" : "fail", id[0], id[1], id[2], id[3]);
+      }
+  }
+  // Sensor back into reset, MCLK pin restored by the caller; clocks back as they were, power domain back as it was.
+  wr(pin[4], 4, 0);
+  IOSleep(1);
+  for (unsigned i = 5; i-- > 0;) wr(cc, kCamBranches[i], br0[i]);
+  if (gdsc0 & 1u) wr(cc, kGdscr, gdsc0);
+  IOLog("gts8-cam: sensor probe done, gdsc %08x\n", rd(cc, kGdscr));
+}
+
 void camProbe() {
-  vm_offset_t pin[5] = {};
-  uint32_t cfg0[5] = {}, io0[5] = {};
-  for (unsigned i = 0; i < 5; ++i) {
+  vm_offset_t pin[kCamPinCount] = {};
+  uint32_t cfg0[kCamPinCount] = {}, io0[kCamPinCount] = {};
+  for (unsigned i = 0; i < kCamPinCount; ++i) {
     pin[i] = ml_io_map(kTlmm + kCamPins[i] * 0x1000ull, 0x1000);
     if (!pin[i]) { IOLog("gts8-cam: cannot map GPIO%u\n", kCamPins[i]); return; }
     cfg0[i] = rd(pin[i], 0); io0[i] = rd(pin[i], 4);
@@ -363,8 +524,11 @@ void camProbe() {
     }
     IOLog("gts8-cam: eeprom %u/4 blocks read\n", good);
   }
+  unsigned cam = 0;
+  PE_parse_boot_argn("gts8-cam", &cam, sizeof(cam));
+  if (cam >= 2) camSensorProbe(pin);
   // Power back off and every pin as it was (output value first, then the configuration).
-  for (unsigned i = 5; i-- > 0;) { wr(pin[i], 4, io0[i]); wr(pin[i], 0, cfg0[i]); }
+  for (unsigned i = kCamPinCount; i-- > 0;) { wr(pin[i], 4, io0[i]); wr(pin[i], 0, cfg0[i]); }
   IOLog("gts8-cam: done, pins restored\n");
 }
 }  // namespace
@@ -523,7 +687,7 @@ bool touchProbeStart(void) {
     // Camera stage 1 (camProbe above): here, before the touch thread starts and before gts8_input_done, so its SMMU stream setup
     // does not race the Bluetooth, Wi-Fi and USB bring-ups.
     unsigned cam = 0;
-    if (PE_parse_boot_argn("gts8-cam", &cam, sizeof(cam)) && cam == 1) camProbe();
+    if (PE_parse_boot_argn("gts8-cam", &cam, sizeof(cam)) && cam >= 1) camProbe();
   }
   if (!smmuErr && dmaVirt && (rs & 1u) && r1[0] >= 0xa0 && r1[0] <= 0xa3) {
     thread_t th;
