@@ -8,6 +8,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <IOKit/IOLib.h>
+#include <libkern/libkern.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include "SmmuBypass.h"
 #include <pexpert/pexpert.h>
@@ -89,7 +90,8 @@ void smmuWr(void *ctx, unsigned o, uint32_t v) { wr(reinterpret_cast<vm_offset_t
 
 // Waits for the M command to finish (or fail) and, if `dmaStat` is set, the DMA direction's DONE. Returns
 // M_IRQ status | (DMA status << 24) | timeout flag bit 23.
-uint32_t waitXfer(uint32_t dmaStat, uint32_t dmaClr) {
+struct Bus { vm_offset_t se; uint8_t *virt; uint64_t phys; };
+uint32_t waitXferOn(vm_offset_t se, uint32_t dmaStat, uint32_t dmaClr) {
   uint32_t m = 0, d = 0;
   for (unsigned i = 0; i < 20000; ++i) {
     m |= rd(se, M_IRQ_STATUS);
@@ -111,7 +113,10 @@ uint32_t waitXfer(uint32_t dmaStat, uint32_t dmaClr) {
 
 // One I2C message pair: write `tx` (repeated start if a read follows), then read `rxLen` bytes into `rx`.
 // Returns the write's status in `ws` and the read's in the result (0 when there is nothing to read).
-uint32_t i2cXfer(uint8_t addr, const uint8_t *tx, unsigned txLen, uint8_t *rx, unsigned rxLen, uint32_t *ws) {
+uint32_t i2cXferOn(const Bus &bus, uint8_t addr, const uint8_t *tx, unsigned txLen, uint8_t *rx, unsigned rxLen, uint32_t *ws) {
+  const vm_offset_t se = bus.se;
+  uint8_t *dmaVirt = bus.virt;
+  const uint64_t dmaPhys = bus.phys;
   *ws = 0;
   if (txLen) {
     for (unsigned i = 0; i < txLen; ++i) dmaVirt[i] = tx[i];
@@ -122,7 +127,7 @@ uint32_t i2cXfer(uint8_t addr, const uint8_t *tx, unsigned txLen, uint8_t *rx, u
     wr(se, DMA_TX_EN_SET, 7);
     wr(se, DMA_TX_PTR_L, uint32_t(dmaPhys)); wr(se, DMA_TX_PTR_H, uint32_t(dmaPhys >> 32));
     wr(se, DMA_TX_ATTR, 1); wr(se, DMA_TX_LEN, txLen);
-    *ws = waitXfer(DMA_TX_STAT, DMA_TX_CLR);
+    *ws = waitXferOn(se, DMA_TX_STAT, DMA_TX_CLR);
     if ((*ws & 0x00fffffe) || !(*ws & 1u)) return 0;
   }
   if (!rxLen) return 0;
@@ -135,10 +140,15 @@ uint32_t i2cXfer(uint8_t addr, const uint8_t *tx, unsigned txLen, uint8_t *rx, u
   wr(se, DMA_RX_EN_SET, 7);
   wr(se, DMA_RX_PTR_L, uint32_t(dmaPhys + 2048)); wr(se, DMA_RX_PTR_H, uint32_t((dmaPhys + 2048) >> 32));
   wr(se, DMA_RX_ATTR, 0); wr(se, DMA_RX_LEN, rxLen);
-  uint32_t rs = waitXfer(DMA_RX_STAT, DMA_RX_CLR);
+  uint32_t rs = waitXferOn(se, DMA_RX_STAT, DMA_RX_CLR);
   cacheRange(buf, rxLen, true);
   for (unsigned i = 0; i < rxLen; ++i) rx[i] = buf[i];
   return rs;
+}
+
+// The touch bus (wrapper 1 SE0).
+uint32_t i2cXfer(uint8_t addr, const uint8_t *tx, unsigned txLen, uint8_t *rx, unsigned rxLen, uint32_t *ws) {
+  return i2cXferOn(Bus{se, dmaVirt, dmaPhys}, addr, tx, txLen, rx, rxLen, ws);
 }
 
 // Finger reports (nt36xxx event map, firmware address 0x01 with the page at the event buffer 0x2FE00): 65 bytes from
@@ -168,7 +178,7 @@ unsigned gRotate;
 // Under heavy load the QUPv3 serial engine can wedge and stop answering the panel; the thread keeps polling but every read fails, and
 // it never recovered without a reboot. Re-run geni_se_init (the serial-engine half of touchProbeStart) to un-wedge it. Register writes
 // only, on the touch thread itself, so no locking and no scheduler changes (a thread-priority attempt panicked earlier).
-void seGeniReinit() {
+void seGeniInitOn(vm_offset_t se) {
   wr(se, 0xe18 /* SE_GSI_EVENT_EN */, 0);
   wr(se, M_IRQ_CLEAR, 0xffffffff); wr(se, S_IRQ_CLEAR, 0xffffffff);
   wr(se, DMA_TX_CLR, 0xffffffff); wr(se, DMA_RX_CLR, 0xffffffff);
@@ -183,6 +193,7 @@ void seGeniReinit() {
   wr(se, DMA_MODE, 1);
   wr(se, CLK_SEL, 0); wr(se, M_CLK_CFG, (2u << 4) | 1); wr(se, SCL_CNT, (5u << 20) | (11u << 10) | 22u);
 }
+void seGeniReinit() { seGeniInitOn(se); }
 void touchThread(void *, wait_result_t) {
   thread_set_thread_name(current_thread(), "gts8-touch");
   static const uint8_t reg0[1] = {0x00};
@@ -256,6 +267,105 @@ void touchThread(void *, wait_result_t) {
     lastCount = count;
     IOSleep(count ? 8 : 33);
   }
+}
+
+// Camera, stage 1 (gts8-cam=1): the rear wide module's EEPROM (vendor DTS qcom,eeprom58, 7-bit 0x58) and focus actuator
+// (qcom,actuator0, 0x18) sit on an ordinary QUPv3 I2C bus, wrapper 0 SE2 at 0x00988000 (Linux i2c@988000: pins GPIO8/9 function
+// qup2, apps SMMU stream 0x5a3). Both are powered by GPIO-switched fixed LDOs, CAM_LDO_EN (GPIO107) and CAM_IO_LDO_EN (GPIO117).
+// The image sensor's reset (CAM_RESET3, GPIO120) is held low, so the sensor itself stays in reset. This scans the bus, reads the
+// first 1 KiB of the EEPROM into the log (the module's identity and calibration), and then puts every pin back as it was.
+constexpr uint64_t kCamSe = 0x00988000;
+constexpr uint16_t kCamSid = 0x5a3;
+// gcc-sm8450.c: gcc_qupv3_wrap0_s2_clk (halt 0x27274, vote bit 12) and its RCG at 0x2727c; wrap_0 m/s AHB (bits 6/7); wrap0
+// core 2x / core (bits 9/8).
+constexpr uint32_t kCamCbcr = 0x27274, kCamRcg = 0x2727c, kCamVotes = (1u << 12) | (1u << 6) | (1u << 7) | (1u << 9) | (1u << 8);
+constexpr unsigned kCamPins[5] = {8, 9, 107, 117, 120};
+
+bool camOk(uint32_t st) { return (st & 1u) && !(st & ((1u << 1) | (1u << 10) | (1u << 23))) && !((st >> 24) & 4u); }
+
+void camProbe() {
+  vm_offset_t pin[5] = {};
+  uint32_t cfg0[5] = {}, io0[5] = {};
+  for (unsigned i = 0; i < 5; ++i) {
+    pin[i] = ml_io_map(kTlmm + kCamPins[i] * 0x1000ull, 0x1000);
+    if (!pin[i]) { IOLog("gts8-cam: cannot map GPIO%u\n", kCamPins[i]); return; }
+    cfg0[i] = rd(pin[i], 0); io0[i] = rd(pin[i], 4);
+  }
+  vm_offset_t s2 = ml_io_map(kCamSe, 0x4000);
+  if (!s2 || !gcc) { IOLog("gts8-cam: cannot map the serial engine\n"); return; }
+  IOLog("gts8-cam: pins before: 8 %x/%x 9 %x/%x 107 %x/%x 117 %x/%x 120 %x/%x\n", cfg0[0], io0[0], cfg0[1], io0[1], cfg0[2],
+        io0[2], cfg0[3], io0[3], cfg0[4], io0[4]);
+  // Clocks: the shared votes, and the serial clock's RCG on the 19.2 MHz crystal (CFG source 0, divider bypass; CMD bit 0 latches).
+  uint32_t cbBefore = rd(gcc, kCamCbcr), rcgBefore = rd(gcc, kCamRcg + 4);
+  wr(gcc, kVote, rd(gcc, kVote) | kCamVotes);
+  wr(gcc, kCamRcg + 4, 0);
+  wr(gcc, kCamRcg, rd(gcc, kCamRcg) | 1u);
+  for (unsigned i = 0; i < 1000 && (rd(gcc, kCamRcg) & 1u); ++i) IODelay(1);
+  IODelay(200);
+  uint32_t cbAfter = rd(gcc, kCamCbcr);
+  uint32_t fw = rd(s2, FW_REV);
+  IOLog("gts8-cam: s2 clock %08x -> %08x (rcg cfg was %08x), SE fw %08x\n", cbBefore, cbAfter, rcgBefore, fw);
+  if ((cbAfter & 0x80000000u) || ((fw >> 8) & 0xff) != 3) { IOLog("gts8-cam: bus not usable (clock off or not I2C firmware)\n"); return; }
+  // Pins: I2C (function 1, 6 mA, no bias: Linux qupv3_se2_i2c_active); reset low; then the two LDOs on (GPIO mode, output high).
+  wr(pin[0], 0, (1u << 2) | (2u << 6));
+  wr(pin[1], 0, (1u << 2) | (2u << 6));
+  wr(pin[4], 4, 0); wr(pin[4], 0, 1u << 9);
+  wr(pin[3], 4, 2); wr(pin[3], 0, 1u << 9);
+  IOSleep(2);
+  wr(pin[2], 4, 2); wr(pin[2], 0, 1u << 9);
+  IOSleep(20);
+  IOBufferMemoryDescriptor *mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+      kIODirectionInOut | kIOMemoryPhysicallyContiguous, 4096, 0xfffffff000ULL);
+  Bus bus = {s2, nullptr, 0};
+  if (mem && mem->prepare() == kIOReturnSuccess) {
+    bus.virt = static_cast<uint8_t *>(mem->getBytesNoCopy());
+    bus.phys = mem->getPhysicalSegment(0, nullptr);
+  }
+  const char *err = bus.virt && bus.phys ? nullptr : "no DMA buffer";
+  if (!err) {
+    vm_offset_t smmu = ml_io_map(kSmmu, 0xd0000);
+    if (!smmu) err = "no SMMU map";
+    else {
+      struct smmu_io io = {reinterpret_cast<void *>(smmu), smmuRd, smmuWr};
+      struct smmu_plan plan = smmu_plan_bypass(&io, kCamSid, bus.phys, 4096);
+      err = smmu_configure_bypass(&io, &plan, kCamSid);
+    }
+  }
+  if (err) IOLog("gts8-cam: %s\n", err);
+  else {
+    seGeniInitOn(s2);
+    // Who answers: a one-byte read at every address (a missing device is a NACK).
+    char list[200]; unsigned n = 0, found = 0;
+    list[0] = 0;
+    for (unsigned a = 0x08; a < 0x78; ++a) {
+      uint8_t b = 0; uint32_t ws = 0;
+      uint32_t rs = i2cXferOn(bus, uint8_t(a), nullptr, 0, &b, 1, &ws);
+      if (camOk(rs) && n + 4 < sizeof list) { n += snprintf(list + n, sizeof list - n, " %02x", a); ++found; }
+    }
+    IOLog("gts8-cam: %u device(s) answer on i2c@988000:%s\n", found, found ? list : " none");
+    // The EEPROM: 16-bit word address, then 256-byte reads.
+    uint8_t buf[256];
+    unsigned good = 0;
+    for (unsigned off = 0; off < 1024; off += 256) {
+      const uint8_t at[2] = {uint8_t(off >> 8), uint8_t(off)};
+      uint32_t ws = 0;
+      uint32_t rs = i2cXferOn(bus, 0x58, at, 2, buf, 256, &ws);
+      if (!camOk(rs)) { IOLog("gts8-cam: eeprom read at %03x failed (w %08x r %08x)\n", off, ws, rs); break; }
+      ++good;
+      for (unsigned l = 0; l < 256; l += 16) {
+        char line[96]; unsigned m = snprintf(line, sizeof line, "%03x:", off + l);
+        for (unsigned k = 0; k < 16; ++k) m += snprintf(line + m, sizeof line - m, " %02x", buf[l + k]);
+        line[m++] = ' '; line[m++] = '|';
+        for (unsigned k = 0; k < 16; ++k) line[m++] = buf[l + k] >= 0x20 && buf[l + k] < 0x7f ? char(buf[l + k]) : '.';
+        line[m] = 0;
+        IOLog("gts8-cam: ee %s\n", line);
+      }
+    }
+    IOLog("gts8-cam: eeprom %u/4 blocks read\n", good);
+  }
+  // Power back off and every pin as it was (output value first, then the configuration).
+  for (unsigned i = 5; i-- > 0;) { wr(pin[i], 4, io0[i]); wr(pin[i], 0, cfg0[i]); }
+  IOLog("gts8-cam: done, pins restored\n");
 }
 }  // namespace
 
@@ -408,6 +518,12 @@ bool touchProbeStart(void) {
           "smmu %05x %s dma %x gsi %x cfg %x pa %llx | page %08x txin %08x | rd@01 w %08x r %08x %02x %02x %02x %02x %02x %02x | rd@62 w %08x r %08x %02x %02x %02x %02x %02x %02x",
           spmiVer, spmiApid, spmiOld, cb0, cbm, cbs, vote0, cb0b, cbmb, cbsb, rcg, rcgCfg, c2, c1, c2b, c1b, p28, p29, p28b, p29b, p46, in46, fw, ifd, st, hw, mclk, csel, scl,
           smmuState, smmuErr ? smmuErr : "ok", dmaMode, gsiEv, genCfg, (unsigned long long)dmaPhys, pageStatus, txIn, ws, rs, r1[0], r1[1], r1[2], r1[3], r1[4], r1[5], ws2, rs2, r2[0], r2[1], r2[2], r2[3], r2[4], r2[5]);
+  }
+  {
+    // Camera stage 1 (camProbe above): here, before the touch thread starts and before gts8_input_done, so its SMMU stream setup
+    // does not race the Bluetooth, Wi-Fi and USB bring-ups.
+    unsigned cam = 0;
+    if (PE_parse_boot_argn("gts8-cam", &cam, sizeof(cam)) && cam == 1) camProbe();
   }
   if (!smmuErr && dmaVirt && (rs & 1u) && r1[0] >= 0xa0 && r1[0] <= 0xa3) {
     thread_t th;
