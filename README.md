@@ -36,6 +36,11 @@ The first 10 to 15 minutes after a restart are slow, because macOS does a lot of
 
 Because the App Store cannot sign in, apps are installed from `.dmg` or `.pkg` files downloaded from each developer's own site. Pick the Apple Silicon (arm64) build; Intel-only apps do not run.
 
+## Tips
+
+- **Date and time:** keep *Set time and date automatically* on, and pick your time zone by hand (System Settings › General › Date & Time, or `sudo systemsetup -settimezone Asia/Seoul`). The tablet has no clock macOS can read yet, so every boot starts up to a day behind until the network time arrives (about a minute after Wi-Fi connects). A time set by hand is forgotten at the next restart, and a wrong clock makes websites and sign-ins fail with certificate errors. Automatic time zone does not work, because Location Services does not.
+- **Memory:** macOS gets about 4.5 GB of the tablet's RAM. Running several heavy apps at once (a DAW, Splice, a browser) fills it; macOS then starts compressing memory and closing background processes, and logins or live connections inside apps drop. Close what you are not using.
+
 ## Please do not
 
 - **install macOS updates.** The port is made for exactly this build; turn automatic updates off.
