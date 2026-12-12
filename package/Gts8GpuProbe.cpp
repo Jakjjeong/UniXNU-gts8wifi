@@ -19,6 +19,12 @@
 #include <kern/clock.h>
 #include <mach/mach_time.h>
 #include "adreno/NativeAdrenoGmuContext.h"
+
+// The A730 GPU's DCVS level, read per job in NativeAdrenoSubmit (job->level). The macOS build stubs it to 0 ("no GPU DCVS, level 0,
+// heat safety"), so the GPU is pinned to its lowest OPP (~220 MHz) — the Xiaomi (sheng) GpuPowerProbe governor instead ramps it to
+// 818 MHz, which is most of why that port feels faster. gpu-pin=<1..12> votes a fixed higher OPP (1 ~220 MHz .. 12 ~818 MHz). No
+// thermal management rides on this yet, so it is opt-in and starts moderate; 0/absent keeps the old minimum.
+extern "C" volatile uint32_t native_gpu_dcvs[15] __attribute__((weak_import));
 #include "adreno/Gts8Gmu.h"
 #include "adreno/ShengGmuCommandDb.h"
 #include "adreno/NativeAdrenoGpuContext.h"
@@ -574,6 +580,13 @@ void gpuReportThread(void *, wait_result_t) {
 extern "C" void gts8_gpu_firmware_preload(void) { loadFirmware(); }
 extern "C" void gts8_gpu_probe(unsigned mode) {
   (void)CP_CHIP_ID;
+  unsigned gpuPin = 0;
+  PE_parse_boot_argn("gpu-pin", &gpuPin, sizeof gpuPin);
+  if (gpuPin && gpuPin <= 12 && &native_gpu_dcvs) {
+    native_gpu_dcvs[0] = 1;        // level valid
+    native_gpu_dcvs[1] = gpuPin;   // vote this OPP for every job instead of the stub's 0 (lowest)
+    printf("gts8-gpu: GPU DCVS pinned to level %u (gpu-pin); the stub otherwise leaves it at 0 (~220 MHz)\n", gpuPin);
+  }
   loadFirmware();
   if (gFwSource != 1 && gFwSource != 2)
     panic("gts8 gpu: no firmware (source %u: 3 no addon, 4 addon without gts8-firmware/; gmu %u sqe %u zap %u)", gFwSource,
