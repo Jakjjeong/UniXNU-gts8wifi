@@ -17,11 +17,12 @@ static os_log_t gLog;
 
 // ---- The kernel service ----
 @interface Gts8Kernel : NSObject
-- (BOOL)start;
-- (void)stop;
+- (BOOL)start:(uint32_t)camera;
+- (void)stop:(uint32_t)camera;
 // Copies the newest complete frame into raw (stride * height bytes); returns NO when none is newer than *seq.
 - (BOOL)copyFrame:(uint8_t *)raw sequence:(uint64_t *)seq;
 @property (readonly) uint32_t width, height, stride;
+- (uint32_t)running;
 @end
 
 @implementation Gts8Kernel {
@@ -44,8 +45,9 @@ static os_log_t gLog;
   if (IOConnectCallScalarMethod(_c, 2, NULL, 0, out, &n) == KERN_SUCCESS) { _width = (uint32_t)out[1]; _height = (uint32_t)out[2]; _stride = (uint32_t)out[3]; }
   return _width && _height && (uint64_t)_stride * _height <= _size;
 }
-- (BOOL)start { if (![self open]) return NO; return IOConnectCallScalarMethod(_c, 0, NULL, 0, NULL, NULL) == KERN_SUCCESS; }
-- (void)stop { if (_c) IOConnectCallScalarMethod(_c, 1, NULL, 0, NULL, NULL); }
+- (BOOL)start:(uint32_t)camera { if (![self open]) return NO; uint64_t in = camera; return IOConnectCallScalarMethod(_c, 0, &in, 1, NULL, NULL) == KERN_SUCCESS; }
+- (void)stop:(uint32_t)camera { uint64_t in = camera; if (_c) IOConnectCallScalarMethod(_c, 1, &in, 1, NULL, NULL); }
+- (uint32_t)running { uint64_t out[7] = {0}; uint32_t n = 7; return IOConnectCallScalarMethod(_c, 2, NULL, 0, out, &n) == KERN_SUCCESS && n >= 7 ? (uint32_t)out[6] : 0xff; }
 - (uint64_t)sequence { uint64_t out[6] = {0}; uint32_t n = 6; return IOConnectCallScalarMethod(_c, 2, NULL, 0, out, &n) == KERN_SUCCESS ? out[0] : 1; }
 - (BOOL)copyFrame:(uint8_t *)raw sequence:(uint64_t *)seq {
   if (!_c) return NO;
@@ -69,6 +71,7 @@ static os_log_t gLog;
 
 @interface DeviceSource : NSObject <CMIOExtensionDeviceSource>
 @property (readonly) CMIOExtensionDevice *device;
+- (instancetype)initWithCamera:(uint32_t)camera kernel:(Gts8Kernel *)kernel;
 - (void)startStreaming;
 - (void)stopStreaming;
 @end
@@ -113,11 +116,13 @@ static os_log_t gLog;
   BOOL _haveFrame;
   float _kr, _kb;
   uint8_t _lut[3][256];
+  uint32_t _camera;
 }
-- (instancetype)init {
+- (instancetype)initWithCamera:(uint32_t)camera kernel:(Gts8Kernel *)kernel {
   if ((self = [super init])) {
-    _device = [[CMIOExtensionDevice alloc] initWithLocalizedName:@"Galaxy Tab S8 Camera"
-                                                       deviceID:[[NSUUID alloc] initWithUUIDString:@"6B1D2E3A-5C47-4E8F-9A10-2B3C4D5E6F70"]
+    _camera = camera;
+    _device = [[CMIOExtensionDevice alloc] initWithLocalizedName:camera ? @"Galaxy Tab S8 Front Camera" : @"Galaxy Tab S8 Rear Camera"
+                                                       deviceID:[[NSUUID alloc] initWithUUIDString:camera ? @"6B1D2E3A-5C47-4E8F-9A10-2B3C4D5E6F71" : @"6B1D2E3A-5C47-4E8F-9A10-2B3C4D5E6F70"]
                                                  legacyDeviceID:nil source:self];
     CMVideoFormatDescriptionCreate(kCFAllocatorDefault, kCVPixelFormatType_32BGRA, kOutW, kOutH, NULL, &_desc);
     NSDictionary *attrs = @{(id)kCVPixelBufferWidthKey: @(kOutW), (id)kCVPixelBufferHeightKey: @(kOutH),
@@ -130,7 +135,7 @@ static os_log_t gLog;
     NSError *e = nil;
     if (![_device addStream:_streamSource.stream error:&e]) os_log_error(gLog, "addStream: %{public}@", e);
     _queue = dispatch_queue_create("org.unixnu.gts8.camera", DISPATCH_QUEUE_SERIAL);
-    _kernel = [Gts8Kernel new];
+    _kernel = kernel;
     _kr = 1.3f; _kb = 1.3f;
   }
   return self;
@@ -157,7 +162,7 @@ static os_log_t gLog;
 - (void)startStreaming {
   dispatch_async(_queue, ^{
     if (self->_timer) return;
-    if (![self->_kernel start]) os_log_error(gLog, "camera did not start");
+    if (![self->_kernel start:self->_camera]) os_log_error(gLog, "camera %u did not start", self->_camera);
     if (!self->_raw && self->_kernel.stride) self->_raw = malloc((size_t)self->_kernel.stride * self->_kernel.height);
     [self buildLuts];
     self->_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, self->_queue);
@@ -170,11 +175,11 @@ static os_log_t gLog;
 - (void)stopStreaming {
   dispatch_async(_queue, ^{
     if (self->_timer) { dispatch_source_cancel(self->_timer); self->_timer = nil; }
-    [self->_kernel stop];
+    [self->_kernel stop:self->_camera];
   });
 }
 - (void)tick {
-  if (_raw && [_kernel copyFrame:_raw sequence:&_seq]) {
+  if (_raw && [_kernel running] == _camera && [_kernel copyFrame:_raw sequence:&_seq]) {
     _haveFrame = YES;
     // Gray-world white balance on a sparse grid, smoothed over frames.
     const uint32_t S = _kernel.stride;
@@ -231,14 +236,17 @@ static os_log_t gLog;
 @property (readonly) CMIOExtensionProvider *provider;
 @end
 @implementation ProviderSource {
-  DeviceSource *_deviceSource;
+  DeviceSource *_rear, *_front;
 }
 - (instancetype)init {
   if ((self = [super init])) {
     _provider = [[CMIOExtensionProvider alloc] initWithSource:self clientQueue:nil];
-    _deviceSource = [DeviceSource new];
+    Gts8Kernel *kernel = [Gts8Kernel new];
+    _rear = [[DeviceSource alloc] initWithCamera:0 kernel:kernel];
+    _front = [[DeviceSource alloc] initWithCamera:1 kernel:kernel];
     NSError *e = nil;
-    if (![_provider addDevice:_deviceSource.device error:&e]) os_log_error(gLog, "addDevice: %{public}@", e);
+    if (![_provider addDevice:_rear.device error:&e]) os_log_error(gLog, "addDevice rear: %{public}@", e);
+    if (![_provider addDevice:_front.device error:&e]) os_log_error(gLog, "addDevice front: %{public}@", e);
   }
   return self;
 }
