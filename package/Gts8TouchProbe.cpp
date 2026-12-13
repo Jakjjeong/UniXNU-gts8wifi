@@ -435,7 +435,7 @@ constexpr uint64_t kCsiphy1 = 0x0ace6000, kCsidLite0 = 0x0acc6000;
 // 1280) lands in a 4 MiB buffer (FRAME_INCR 0, so every frame rewrites the start). A 2x2-averaged, 8x-subsampled thumbnail (125x93, 8 bit)
 // goes to the log as hex.
 unsigned gCamMode;
-constexpr unsigned kW = 1000, kH = 748, kStride = 1280, kFrameBytes = 1u << 20;
+constexpr unsigned kW = 1000, kH = 748, kStride = 1250, kFrameBytes = 1u << 20;   // stride: packed lines, back to back
 // Allocated in bsd_init (gts8_camera_preload), while physically contiguous memory below 4 GiB is still easy to find: 4 MiB failed at
 // the probe's time (v226). The write master's address register is 32 bits wide and the streams pass through the SMMU.
 IOBufferMemoryDescriptor *gCamFrame;
@@ -506,8 +506,8 @@ void camCapture(vm_offset_t csid) {
   if (!mem) { IOLog("gts8-cam: no frame buffer\n"); return; }
   uint8_t *buf = static_cast<uint8_t *>(mem->getBytesNoCopy());
   uint64_t pa = mem->getPhysicalSegment(0, nullptr);
-  for (unsigned i = 0; i < kStride * kH; i += 4) *reinterpret_cast<uint32_t *>(buf + i) = 0x5a5a5a5au;
-  cacheRange(buf, kStride * kH, false);
+  for (unsigned i = 0; i < kFrameBytes; i += 4) *reinterpret_cast<uint32_t *>(buf + i) = 0x5a5a5a5au;
+  cacheRange(buf, kFrameBytes, false);
   vm_offset_t smmu = ml_io_map(kSmmu, 0xd0000);
   const char *mapErr = smmu ? camSmmuMap(smmu, pa) : "no SMMU map";
   unsigned mapped = mapErr ? 0 : 1;
@@ -515,16 +515,18 @@ void camCapture(vm_offset_t csid) {
         rd(ife, 4), mapErr ? mapErr : "translation context ready");
   if (!mapped) return;
   // Write master 0 (camss-vfe-680.c vfe_wm_start, lite offsets).
-  wr(ife, 0x40c, (kH << 16) | (kStride >> 4));
+  // Frame-based mode (CFG bit 16; downstream's RDI default: width 0xffff, height 0, stride 0xffff): the 1250-byte RAW10 lines are not
+  // a multiple of 16 bytes, and line-based mode stopped with an image violation after the first line (v228).
+  wr(ife, 0x40c, 0xffff);
   wr(ife, 0x410, 0);
-  wr(ife, 0x414, kStride);
+  wr(ife, 0x414, 0xffff);
   wr(ife, 0x418, 0);
   wr(ife, 0x408, 0);
   wr(ife, 0x460, 1); wr(ife, 0x464, 0xffffffffu);
   wr(ife, 0x43c, 1); wr(ife, 0x438, 0); wr(ife, 0x434, 1); wr(ife, 0x430, 0);
   wr(ife, 0x404, kIova);
   wr(ife, 0x24, 0); wr(ife, 0x28, 0); wr(ife, 0x218, 0); wr(ife, 0x21c, 0);
-  wr(ife, 0x400, 1);
+  wr(ife, 0x400, 1u | (1u << 16));
   // CSID-lite0 RDI0: payload only (0xf), RAW10 (data type 0x2b), VC 0, MIPI packing; resume at frame boundary; register update.
   wr(csid, 0x544, 0);
   wr(csid, 0x500, (0xfu << 12) | (0x2bu << 16));
@@ -544,13 +546,13 @@ void camCapture(vm_offset_t csid) {
   IOSleep(40);
   wr(ife, 0x400, 0);
   wr(csid, 0x500, rd(csid, 0x500) & ~0x80000000u);
-  cacheRange(buf, kStride * kH, true);
+  cacheRange(buf, kFrameBytes, true);
   unsigned changed = 0, sum = 0;
-  for (unsigned i = 0; i < kStride * kH; i += 4) if (*reinterpret_cast<uint32_t *>(buf + i) != 0x5a5a5a5au) ++changed;
+  for (unsigned i = 0; i < kFrameBytes; i += 4) if (*reinterpret_cast<uint32_t *>(buf + i) != 0x5a5a5a5au) ++changed;
   // 8-bit MSBs of RAW10 MIPI: pixel x of a row at byte (x / 4) * 5 + x % 4.
   auto px = [&](unsigned x, unsigned y) -> unsigned { return buf[y * kStride + (x / 4) * 5 + (x % 4)]; };
   for (unsigned y = 0; y < kH; y += 8) for (unsigned x = 0; x < kW; x += 8) sum += px(x, y);
-  IOLog("gts8-cam: frame words changed %u of %u, mean %u\n", changed, kStride * kH / 4, sum / ((kH / 8 + 1) * (kW / 8)));
+  IOLog("gts8-cam: frame words changed %u of %u (one frame %u), mean %u\n", changed, kFrameBytes / 4, kStride * kH / 4, sum / ((kH / 8 + 1) * (kW / 8)));
   if (changed) {
     char line[2 * 125 + 1];
     for (unsigned ty = 0; ty < 93; ++ty) {
