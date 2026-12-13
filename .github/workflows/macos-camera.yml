@@ -35,6 +35,19 @@ jobs:
           codesign --force --sign - --pagesize 4096 --identifier org.unixnu.gts8.camtest --entitlements entitlements.plist out/bin/gts8-camtest
           codesign --verify --strict out/bin/gts8-camtest
           codesign --display --verbose=4 out/bin/gts8-camtest 2>&1 | tee out/signature.txt
+          # The camera extension (tools/camera/extension): a bundle, signed with its entitlements, plus its launchd job.
+          E=out/camera/Gts8Camera.systemextension/Contents
+          mkdir -p $E/MacOS out/jobs
+          cp device/tools/camera/extension/Info.plist $E/Info.plist
+          xcrun clang -arch arm64e -O2 -Wall -fobjc-arc -mmacosx-version-min=26.0 -o $E/MacOS/Gts8Camera device/tools/camera/extension/main.m \
+            -sectcreate __TEXT __info_plist device/tools/camera/extension/Info.plist \
+            -framework Foundation -framework CoreMediaIO -framework CoreMedia -framework CoreVideo -framework IOKit
+          codesign --force --sign - --pagesize 4096 --identifier org.unixnu.gts8.camera \
+            --entitlements device/tools/camera/extension/entitlements.plist out/camera/Gts8Camera.systemextension
+          codesign --verify --strict out/camera/Gts8Camera.systemextension
+          codesign --display --verbose=4 out/camera/Gts8Camera.systemextension 2>&1 | tee out/extension-signature.txt
+          codesign --display --entitlements :- out/camera/Gts8Camera.systemextension
+          cp device/tools/camera/extension/org.unixnu.gts8.camera.plist out/jobs/
           tar -C out -czf - . | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:ARTIFACT_KEY -out upload/camera-tools.tgz.enc
       - uses: actions/upload-artifact@v4
         with:
