@@ -1135,7 +1135,7 @@ class Gts8CameraUserClient : public IOUserClient {
     case 2: {
       if (args->scalarOutputCount < 6) return kIOReturnBadArgument;
       args->scalarOutput[0] = gCamSeq; args->scalarOutput[1] = kW; args->scalarOutput[2] = kH; args->scalarOutput[3] = kStride;
-      args->scalarOutput[4] = 0x67726230;   // 'grb0' args->scalarOutput[5] = gCamFrames;
+      args->scalarOutput[4] = 0x67726230; args->scalarOutput[5] = gCamFrames;   // format 'grb0'
       args->scalarOutputCount = 6;
       return kIOReturnSuccess;
     }
