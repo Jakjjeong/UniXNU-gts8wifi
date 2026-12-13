@@ -435,13 +435,15 @@ constexpr uint64_t kCsiphy1 = 0x0ace6000, kCsidLite0 = 0x0acc6000;
 // 1280) lands in a 4 MiB buffer (FRAME_INCR 0, so every frame rewrites the start). A 2x2-averaged, 8x-subsampled thumbnail (125x93, 8 bit)
 // goes to the log as hex.
 unsigned gCamMode;
-constexpr unsigned kW = 1000, kH = 748, kStride = 1280;
+constexpr unsigned kW = 1000, kH = 748, kStride = 1280, kFrameBytes = 1u << 20;
+// Allocated in bsd_init (gts8_camera_preload), while physically contiguous memory below 4 GiB is still easy to find: 4 MiB failed at
+// the probe's time (v226). The write master's address register is 32 bits wide and the streams pass through the SMMU.
+IOBufferMemoryDescriptor *gCamFrame;
 void camCapture(vm_offset_t csid) {
   vm_offset_t ife = ml_io_map(kCsidLite0 + 0x1000, 0x1800);
   if (!ife) { IOLog("gts8-cam: no IFE-lite map\n"); return; }
-  IOBufferMemoryDescriptor *mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
-      kIODirectionInOut | kIOMemoryPhysicallyContiguous, 4u << 20, 0xfffff000ULL);
-  if (!mem || mem->prepare() != kIOReturnSuccess) { IOLog("gts8-cam: no frame buffer\n"); return; }
+  IOBufferMemoryDescriptor *mem = gCamFrame;
+  if (!mem) { IOLog("gts8-cam: no frame buffer\n"); return; }
   uint8_t *buf = static_cast<uint8_t *>(mem->getBytesNoCopy());
   uint64_t pa = mem->getPhysicalSegment(0, nullptr);
   for (unsigned i = 0; i < kStride * kH; i += 4) *reinterpret_cast<uint32_t *>(buf + i) = 0x5a5a5a5au;
@@ -453,7 +455,7 @@ void camCapture(vm_offset_t csid) {
     struct smmu_io io = {reinterpret_cast<void *>(smmu), smmuRd, smmuWr};
     static const uint16_t sids[8] = {0x800, 0x820, 0x840, 0x860, 0xc00, 0xc20, 0xc40, 0xc60};
     for (uint16_t sid : sids) {
-      struct smmu_plan plan = smmu_plan_bypass(&io, sid, pa, 4u << 20);
+      struct smmu_plan plan = smmu_plan_bypass(&io, sid, pa, kFrameBytes);
       const char *e = smmu_configure_bypass(&io, &plan, sid);
       if (e) lastErr = e; else ++mapped;
     }
@@ -512,8 +514,6 @@ void camCapture(vm_offset_t csid) {
       if (ty % 16 == 15) IOSleep(5);
     }
   }
-  mem->complete();
-  mem->release();
 }
 
 void camPipeline(vm_offset_t cc) {
@@ -978,6 +978,11 @@ extern "C" void gts8_camera_preload(void) {
   if (!PE_parse_boot_argn("gts8-cam", &cam, sizeof(cam)) || cam < 3) return;
   const uint8_t *a = nullptr;
   uint64_t n = 0;
+  if (cam >= 4) {
+    IOBufferMemoryDescriptor *mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+        kIODirectionInOut | kIOMemoryPhysicallyContiguous, kFrameBytes, 0xfffff000ULL);
+    if (mem && mem->prepare() == kIOReturnSuccess) gCamFrame = mem;
+  }
   if (!native_ram_block_gpu_addon(&a, &n) || !a || n < 24 || memcmp(a, "NGPUADD2", 8)) return;
   uint32_t count;
   memcpy(&count, a + 8, 4);
