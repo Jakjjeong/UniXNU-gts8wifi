@@ -1,0 +1,43 @@
+name: macOS camera tools
+
+# Builds tools/camera (gts8-camtest: one colour photo from the kernel's Gts8Camera service) as an arm64e macOS program, signed ad hoc.
+# The build host puts it into the runtime addon and adds its CDHash to the owner trust bundle, as for the Wi-Fi service.
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  tools:
+    runs-on: macos-26
+    timeout-minutes: 30
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: device
+          persist-credentials: false
+      - name: Build and sign
+        run: |
+          set -euo pipefail
+          [ -n "$ARTIFACT_KEY" ] || { echo "::error::ARTIFACT_KEY secret is not set"; exit 1; }
+          mkdir -p out/bin upload
+          xcrun clang -arch arm64e -O2 -Wall -mmacosx-version-min=26.0 -o out/bin/gts8-camtest device/tools/camera/gts8-camtest.c \
+            -framework IOKit -framework CoreFoundation -framework CoreGraphics -framework ImageIO
+          /usr/libexec/PlistBuddy -c 'Clear dict' entitlements.plist
+          codesign --force --sign - --pagesize 4096 --identifier org.unixnu.gts8.camtest --entitlements entitlements.plist out/bin/gts8-camtest
+          codesign --verify --strict out/bin/gts8-camtest
+          codesign --display --verbose=4 out/bin/gts8-camtest 2>&1 | tee out/signature.txt
+          tar -C out -czf - . | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:ARTIFACT_KEY -out upload/camera-tools.tgz.enc
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gts8wifi-macos-camera-tools
+          path: upload/
+          retention-days: 3
