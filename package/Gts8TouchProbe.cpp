@@ -537,7 +537,34 @@ void camCapture(vm_offset_t csid) {
   wr(csid, 0xf0, 0xffffffffu);
   wr(csid, 0x18, (1u << 4) | (1u << 20));
   wr(csid, 0x504, 1);
-  IOSleep(300);
+  // Auto exposure (gts8-cam=4): the write master keeps rewriting the buffer every frame. Hi-847-style registers (Linux hi847.c, same
+  // family): frame length 0x020e, exposure 0x020a (lines), analog gain 0x0212 (gain = 1 + value / 16, at most 240). The 1000x748 mode
+  // runs at about 120 fps (frame length 0x340); stretch it to 0xd00 (about 30 fps) so the exposure can grow, then aim the mean of the
+  // 8-bit samples at 110.
+  IOSleep(150);
+  {
+    auto reg16 = [](uint16_t r, uint16_t v) { uint8_t b[4] = {uint8_t(r >> 8), uint8_t(r), uint8_t(v >> 8), uint8_t(v)}; uint32_t st; return cciWrite(0x21, b, 4, &st); };
+    const unsigned fll = 0xd00, expMax = fll - 4;
+    reg16(0x020e, fll);
+    unsigned exp = 0x33c, gain = 0;
+    for (unsigned it = 0; it < 8; ++it) {
+      IOSleep(140);
+      cacheRange(buf, kStride * kH, true);
+      unsigned sum = 0, n = 0;
+      for (unsigned y = 0; y < kH; y += 8) for (unsigned x = 0; x < kW; x += 8) { sum += buf[y * kStride + (x / 4) * 5 + (x % 4)]; ++n; }
+      unsigned mean = sum / n;
+      // total exposure in 1/16 gain units
+      uint64_t total = uint64_t(exp) * (16 + gain), want = total * 110 / (mean ? mean : 1);
+      if (want > uint64_t(expMax) * (16 + 240)) want = uint64_t(expMax) * (16 + 240);
+      if (want < 4 * 16) want = 4 * 16;
+      if (want / 16 <= expMax) { exp = unsigned(want / 16); gain = 0; }
+      else { exp = expMax; gain = unsigned(want / expMax) - 16; if (gain > 240) gain = 240; }
+      bool ok = reg16(0x020a, uint16_t(exp)) && reg16(0x0212, uint16_t(gain));
+      IOLog("gts8-cam: ae %u: mean %u -> exposure %u lines, analog gain %u/16 + 1 (%s)\n", it, mean, exp, gain, ok ? "ok" : "write failed");
+      if (mean >= 95 && mean <= 125 && it) break;
+    }
+    IOSleep(150);
+  }
   IOLog("gts8-cam: rdi0 irq %08x cfg0 %08x | ife bus irq %08x %08x viol %08x ovf %08x img %08x addr %08x top %08x %08x\n",
         rd(csid, 0xec), rd(csid, 0x500), rd(ife, 0x228), rd(ife, 0x22c), rd(ife, 0x264), rd(ife, 0x268), rd(ife, 0x270),
         rd(ife, 0x470), rd(ife, 0x1c), rd(ife, 0x20));
@@ -554,17 +581,21 @@ void camCapture(vm_offset_t csid) {
   for (unsigned y = 0; y < kH; y += 8) for (unsigned x = 0; x < kW; x += 8) sum += px(x, y);
   IOLog("gts8-cam: frame words changed %u of %u (one frame %u), mean %u\n", changed, kFrameBytes / 4, kStride * kH / 4, sum / ((kH / 8 + 1) * (kW / 8)));
   if (changed) {
-    char line[2 * 125 + 1];
-    for (unsigned ty = 0; ty < 93; ++ty) {
-      for (unsigned tx = 0; tx < 125; ++tx) {
-        unsigned x = tx * 8, y = ty * 8;
-        unsigned v = (px(x, y) + px(x + 1, y) + px(x, y + 1) + px(x + 1, y + 1)) / 4;
-        static const char hx[] = "0123456789abcdef";
-        line[2 * tx] = hx[v >> 4]; line[2 * tx + 1] = hx[v & 15];
+    // Colour: every 4th 2x2 Bayer cell (250 x 187 cells), the four 8-bit samples of each (top-left, top-right, bottom-left,
+    // bottom-right) as hex, 50 cells per log line, 5 lines a row.
+    static const char hx[] = "0123456789abcdef";
+    char line[50 * 8 + 1];
+    for (unsigned cy = 0; cy < 187; ++cy) {
+      for (unsigned part = 0; part < 5; ++part) {
+        for (unsigned k = 0; k < 50; ++k) {
+          unsigned x = (part * 50 + k) * 4, y = cy * 4;
+          unsigned v[4] = {px(x, y), px(x + 1, y), px(x, y + 1), px(x + 1, y + 1)};
+          for (unsigned q = 0; q < 4; ++q) { line[k * 8 + 2 * q] = hx[v[q] >> 4]; line[k * 8 + 2 * q + 1] = hx[v[q] & 15]; }
+        }
+        line[400] = 0;
+        IOLog("gts8-cam: bayer %03u %u %s\n", cy, part, line);
+        IOSleep(3);
       }
-      line[250] = 0;
-      IOLog("gts8-cam: thumb %02u %s\n", ty, line);
-      if (ty % 16 == 15) IOSleep(5);
     }
   }
 }
