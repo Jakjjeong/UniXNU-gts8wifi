@@ -439,6 +439,66 @@ constexpr unsigned kW = 1000, kH = 748, kStride = 1280, kFrameBytes = 1u << 20;
 // Allocated in bsd_init (gts8_camera_preload), while physically contiguous memory below 4 GiB is still easy to find: 4 MiB failed at
 // the probe's time (v226). The write master's address register is 32 bits wide and the streams pass through the SMMU.
 IOBufferMemoryDescriptor *gCamFrame;
+
+// The macOS RAM run starts at 0x840000000, so nothing it allocates is below 4 GiB, and the write master's address register is 32 bits:
+// the IFE streams get a stage-1 translation context of their own in the apps SMMU (ARM SMMUv2 / MMU-500 programming, as Linux
+// arm-smmu does it): one free context bank, AArch64 4K tables with a 32-bit input (start level 1), IOVA kIova -> the frame buffer, 1 MiB.
+constexpr uint32_t kIova = 0x10000000;
+IOBufferMemoryDescriptor *gCamTables;   // three 4K pages: level 1, level 2, level 3
+const char *camSmmuMap(vm_offset_t smmu, uint64_t pa) {
+  if (!gCamTables) return "no table memory";
+  uint64_t *t = static_cast<uint64_t *>(gCamTables->getBytesNoCopy());
+  uint64_t tp = gCamTables->getPhysicalSegment(0, nullptr);
+  uint32_t idr0 = rd(smmu, 0x20), idr1 = rd(smmu, 0x24);
+  unsigned smrs = idr0 & 255, banks = idr1 & 255, pages = 1u << (((idr1 >> 28) & 7) + 1);
+  if (smrs > 128) smrs = 128;
+  if (banks < 3) return "too few context banks";
+  // A context bank nobody uses: translation off and no stream-match group pointing at it (the last bank is the shared bypass bank).
+  unsigned bank = 0xffffffffu;
+  for (unsigned c = banks - 2; c-- > 0 && bank == 0xffffffffu;) {
+    if (rd(smmu, (pages + c) * 4096u) & 1u) continue;
+    bool used = false;
+    for (unsigned i = 0; i < smrs && !used; ++i)
+      if ((rd(smmu, 0x800 + 4 * i) & 0x80000000u) && (rd(smmu, 0xc00 + 4 * i) & 255) == c && !((rd(smmu, 0xc00 + 4 * i) >> 16) & 3)) used = true;
+    if (!used) bank = c;
+  }
+  if (bank == 0xffffffffu) return "no free context bank";
+  // Tables: L1[0] -> L2, L2[kIova >> 21] -> L3, L3[0..255] -> the buffer's pages (AF, inner shareable, EL0/1 read-write, attr 0).
+  for (unsigned i = 0; i < 3 * 512; ++i) t[i] = 0;
+  t[(kIova >> 30) & 3] = (tp + 4096) | 3u;
+  t[512 + ((kIova >> 21) & 511)] = (tp + 8192) | 3u;
+  for (unsigned i = 0; i < 256; ++i) t[1024 + ((kIova >> 12) & 511) + i] = (pa + 4096ull * i) | (1u << 10) | (3u << 8) | (1u << 6) | 3u;
+  cacheRange(t, 3 * 4096, false);
+  vm_offset_t cb = smmu + (pages + bank) * 4096u;
+  wr(cb, 0x0, 0);                                    // SCTLR off while programming
+  wr(smmu, 0x1000 + 4 * bank, 0x10000);              // CBAR: stage 1 translate, stage 2 bypass
+  wr(smmu, 0x1800 + 4 * bank, 1);                    // CBA2R: AArch64
+  wr(cb, 0x10, 2);                                   // TCR2: 40-bit output
+  wr(cb, 0x30, 32u | (1u << 8) | (1u << 10) | (3u << 12) | (1u << 23));   // TCR: T0SZ 32, WB walks, inner shareable, 4K, EPD1
+  wr(cb, 0x20, uint32_t(tp)); wr(cb, 0x24, uint32_t(tp >> 32));            // TTBR0, ASID 0
+  wr(cb, 0x38, 0x44); wr(cb, 0x3c, 0);               // MAIR: attr 0 normal non-cacheable
+  wr(cb, 0x618, 0);                                  // TLBIALL
+  wr(cb, 0x7f0, 0);                                  // TLBSYNC
+  for (unsigned i = 0; i < 1000 && (rd(cb, 0x7f4) & 1u); ++i) IODelay(1);
+  wr(cb, 0x0, 1u | (1u << 1) | (1u << 2) | (1u << 5));   // SCTLR: M, TRE, AFE, CFRE
+  // The eight IFE streams (vendor msm_cam_smmu_ife) to the bank: S2CR first, then SMR, in free groups.
+  static const uint16_t sids[8] = {0x800, 0x820, 0x840, 0x860, 0xc00, 0xc20, 0xc40, 0xc60};
+  for (uint16_t sid : sids)
+    for (unsigned i = 0; i < smrs; ++i) {
+      uint32_t smr = rd(smmu, 0x800 + 4 * i);
+      if ((smr & 0x80000000u) && (((smr ^ sid) & 0xffff & ~((smr >> 16) & 0x7fff)) == 0)) return "IFE stream already mapped";
+    }
+  unsigned done = 0;
+  for (unsigned i = 0; i < smrs && done < 8; ++i) {
+    if (rd(smmu, 0x800 + 4 * i) & 0x80000000u) continue;
+    wr(smmu, 0xc00 + 4 * i, bank);
+    wr(smmu, 0x800 + 4 * i, 0x80000000u | sids[done]);
+    ++done;
+  }
+  IOLog("gts8-cam: smmu bank %u, tables %llx, %u streams\n", bank, (unsigned long long)tp, done);
+  return done == 8 ? nullptr : "not enough free stream groups";
+}
+
 void camCapture(vm_offset_t csid) {
   vm_offset_t ife = ml_io_map(kCsidLite0 + 0x1000, 0x1800);
   if (!ife) { IOLog("gts8-cam: no IFE-lite map\n"); return; }
@@ -449,19 +509,10 @@ void camCapture(vm_offset_t csid) {
   for (unsigned i = 0; i < kStride * kH; i += 4) *reinterpret_cast<uint32_t *>(buf + i) = 0x5a5a5a5au;
   cacheRange(buf, kStride * kH, false);
   vm_offset_t smmu = ml_io_map(kSmmu, 0xd0000);
-  unsigned mapped = 0;
-  const char *lastErr = nullptr;
-  if (smmu) {
-    struct smmu_io io = {reinterpret_cast<void *>(smmu), smmuRd, smmuWr};
-    static const uint16_t sids[8] = {0x800, 0x820, 0x840, 0x860, 0xc00, 0xc20, 0xc40, 0xc60};
-    for (uint16_t sid : sids) {
-      struct smmu_plan plan = smmu_plan_bypass(&io, sid, pa, kFrameBytes);
-      const char *e = smmu_configure_bypass(&io, &plan, sid);
-      if (e) lastErr = e; else ++mapped;
-    }
-  }
-  IOLog("gts8-cam: frame buffer pa %llx, ife-lite hw %08x %08x, smmu %u/8 mapped%s%s\n", (unsigned long long)pa, rd(ife, 0), rd(ife, 4),
-        mapped, lastErr ? ", last error: " : "", lastErr ? lastErr : "");
+  const char *mapErr = smmu ? camSmmuMap(smmu, pa) : "no SMMU map";
+  unsigned mapped = mapErr ? 0 : 1;
+  IOLog("gts8-cam: frame buffer pa %llx -> iova %x, ife-lite hw %08x %08x, smmu %s\n", (unsigned long long)pa, kIova, rd(ife, 0),
+        rd(ife, 4), mapErr ? mapErr : "translation context ready");
   if (!mapped) return;
   // Write master 0 (camss-vfe-680.c vfe_wm_start, lite offsets).
   wr(ife, 0x40c, (kH << 16) | (kStride >> 4));
@@ -471,7 +522,7 @@ void camCapture(vm_offset_t csid) {
   wr(ife, 0x408, 0);
   wr(ife, 0x460, 1); wr(ife, 0x464, 0xffffffffu);
   wr(ife, 0x43c, 1); wr(ife, 0x438, 0); wr(ife, 0x434, 1); wr(ife, 0x430, 0);
-  wr(ife, 0x404, uint32_t(pa));
+  wr(ife, 0x404, kIova);
   wr(ife, 0x24, 0); wr(ife, 0x28, 0); wr(ife, 0x218, 0); wr(ife, 0x21c, 0);
   wr(ife, 0x400, 1);
   // CSID-lite0 RDI0: payload only (0xf), RAW10 (data type 0x2b), VC 0, MIPI packing; resume at frame boundary; register update.
@@ -980,8 +1031,11 @@ extern "C" void gts8_camera_preload(void) {
   uint64_t n = 0;
   if (cam >= 4) {
     IOBufferMemoryDescriptor *mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
-        kIODirectionInOut | kIOMemoryPhysicallyContiguous, kFrameBytes, 0xfffff000ULL);
+        kIODirectionInOut | kIOMemoryPhysicallyContiguous, kFrameBytes, 0xfffffff000ULL);
     if (mem && mem->prepare() == kIOReturnSuccess) gCamFrame = mem;
+    IOBufferMemoryDescriptor *tab = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+        kIODirectionInOut | kIOMemoryPhysicallyContiguous, 3 * 4096, 0xfffffff000ULL);
+    if (tab && tab->prepare() == kIOReturnSuccess) gCamTables = tab;
   }
   if (!native_ram_block_gpu_addon(&a, &n) || !a || n < 24 || memcmp(a, "NGPUADD2", 8)) return;
   uint32_t count;
