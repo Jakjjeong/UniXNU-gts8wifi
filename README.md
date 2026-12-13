@@ -28,7 +28,8 @@ Tested on one SM-X700 only.
 | CPU | The four small cores (up to 1.57 GHz) and the three big A710 cores (up to ~2 GHz) run under a temperature cap: the big cores switch on below 50 °C and off at 52 °C. The X2 prime core stays off |
 | USB tethering from an Android phone | **Experimental**, and off while Wi-Fi is built in. It can stall after plugging in. Tested only with a Galaxy S25 (Android 17) |
 | Video | No hardware decoding: YouTube stutters even at 360p |
-| Cameras, microphones, sleep | Do not work |
+| Cameras | **New:** rear (with autofocus) and front work as normal macOS cameras, 960x720 at 30 fps, one at a time (tested in Firefox). Photo Booth does not open yet. See `docs/macos-camera.md` |
+| Microphones, sleep | Do not work |
 | Signing in to an Apple Account (App Store, iCloud) | Does not work. The network and clock are fine and Apple's servers are reached, but the sign-in needs device attestation from a Secure Enclave, which this tablet does not have |
 | Apps with Apple's DRM, such as Music | Do not work |
 
@@ -55,13 +56,15 @@ publish built boot images either, since they contain both.
 
 | Path | Contents |
 | --- | --- |
-| `package/` | The tablet's drivers: USB, battery and charging, speakers, backlight, buttons, touch, Wi-Fi, tethering |
+| `package/` | The tablet's drivers: USB, battery and charging, speakers, backlight, buttons, touch, Wi-Fi, tethering, cameras |
+| `tools/camera/` | The macOS camera extension and a camera test |
 | `drivers/Ath11kWifi/` | Builds Linux's ath11k driver for XNU from fetched sources |
 | `patches/` | Changes to XNU and UniXNU |
 | `scripts/` | Build, packaging and test scripts |
 | `board.toml`, `configs/`, `dts/` | The board's configuration |
 | `docs/macos-data-seed.md` | Making the macOS account and data volume |
 | `docs/macos-wifi.md` | How Wi-Fi works and how to build it in |
+| `docs/macos-camera.md` | How the cameras work and how to build them in |
 | `.github/workflows/` | The parts that must be built on a Mac runner |
 
 ## Building
