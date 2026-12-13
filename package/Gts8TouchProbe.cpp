@@ -10,6 +10,7 @@
 #include <IOKit/IOLib.h>
 #include <libkern/libkern.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IOUserClient.h>
 #include "SmmuBypass.h"
 #include <pexpert/pexpert.h>
 #include <kern/thread.h>
@@ -806,6 +807,222 @@ void camSensorProbe(vm_offset_t *pin) {
   IOLog("gts8-cam: sensor probe done, gdsc %08x\n", rd(cc, kGdscr));
 }
 
+
+// ---- Camera streaming (gts8-cam=5): the Gts8Camera service below switches the rear camera on when a client asks for frames ----
+// Everything the probes above found, in one sequence: LDOs and reset, the Titan power domain and the crystal clocks, CCI0 master 1,
+// MCLK3, the sensor out of reset; camera PLL0, CSIPHY1, CSID-lite0; the sensor's init and 1000x748 mode at about 30 fps; the IFE
+// streams' SMMU context; then one frame at a time into the DMA buffer (the write master is re-armed per frame), each finished frame
+// copied into the published buffer under a sequence counter (odd while it is being written), with auto exposure on every frame.
+struct CamHw {
+  vm_offset_t pin[kCamPinCount] = {};
+  uint32_t cfg0[kCamPinCount] = {}, io0[kCamPinCount] = {};
+  vm_offset_t cc = 0, phy = 0, csid = 0, ife = 0;
+  uint32_t gdsc0 = 0, br0[5] = {}, pb0[7] = {};
+  bool pllWasOn = false;
+} gCamHw;
+IOBufferMemoryDescriptor *gCamPub;          // the published frame: kStride x kH bytes of RAW10 (MIPI packed, GRBG)
+volatile uint32_t gCamSeq, gCamWant, gCamRunning, gCamFrames;
+volatile uint32_t gCamExposure = 0x33c, gCamGain;
+bool gCamSmmuReady;
+constexpr unsigned kPubBytes = kStride * kH;
+
+bool camReg16(uint16_t r, uint16_t v) {
+  uint8_t b[4] = {uint8_t(r >> 8), uint8_t(r), uint8_t(v >> 8), uint8_t(v)};
+  uint32_t st;
+  return cciWrite(0x21, b, 4, &st);
+}
+
+bool camOn() {
+  CamHw &h = gCamHw;
+  if (!gCamRegs || !gCamFrame || !gCamTables || !gcc) { IOLog("gts8-cam: stream: missing tables, buffers or GCC\n"); return false; }
+  for (unsigned i = 0; i < kCamPinCount; ++i) {
+    if (!h.pin[i]) h.pin[i] = ml_io_map(kTlmm + kCamPins[i] * 0x1000ull, 0x1000);
+    if (!h.pin[i]) return false;
+    h.cfg0[i] = rd(h.pin[i], 0); h.io0[i] = rd(h.pin[i], 4);
+  }
+  if (!h.cc) h.cc = ml_io_map(kCamcc, 0x20000);
+  if (!cci) cci = ml_io_map(kCci0, 0x1000);
+  if (!h.phy) h.phy = ml_io_map(kCsiphy1, 0x2000);
+  if (!h.csid) h.csid = ml_io_map(kCsidLite0, 0x1000);
+  if (!h.ife) h.ife = ml_io_map(kCsidLite0 + 0x1000, 0x1800);
+  if (!h.cc || !cci || !h.phy || !h.csid || !h.ife) return false;
+  vm_offset_t cc = h.cc, *pin = h.pin;
+  // Power: sensor in reset, I/O LDO, then the core LDO.
+  wr(pin[4], 4, 0); wr(pin[4], 0, 1u << 9);
+  wr(pin[3], 4, 2); wr(pin[3], 0, 1u << 9);
+  IOSleep(2);
+  wr(pin[2], 4, 2); wr(pin[2], 0, 1u << 9);
+  IOSleep(10);
+  // Titan domain and the crystal clocks (slow AHB, camnoc, CCI, MCLK3).
+  wr(gcc, 0x36010, rd(gcc, 0x36010) | 1u);
+  wr(cc, kGdscClk, rd(cc, kGdscClk) | 1u);
+  h.gdsc0 = rd(cc, kGdscr);
+  if (h.gdsc0 & 1u) wr(cc, kGdscr, h.gdsc0 & ~1u);
+  for (unsigned i = 0; i < 1000 && !(rd(cc, kGdscr) & 0x80000000u); ++i) IODelay(10);
+  if (!(rd(cc, kGdscr) & 0x80000000u)) { IOLog("gts8-cam: stream: titan domain did not come up\n"); return false; }
+  for (unsigned i = 0; i < 4; ++i) {
+    wr(cc, kCamRcgs[i] + 4, 0);
+    wr(cc, kCamRcgs[i], rd(cc, kCamRcgs[i]) | 1u);
+    for (unsigned k = 0; k < 1000 && (rd(cc, kCamRcgs[i]) & 1u); ++k) IODelay(1);
+  }
+  for (unsigned i = 0; i < 5; ++i) { h.br0[i] = rd(cc, kCamBranches[i]); wr(cc, kCamBranches[i], h.br0[i] | 1u); }
+  IODelay(100);
+  // CCI pins, MCLK3, reset released; CCI0 reset and master 1.
+  wr(pin[6], 0, (1u << 2) | 3u);
+  wr(pin[7], 0, (1u << 2) | 3u);
+  wr(pin[5], 0, (1u << 2) | (1u << 6));
+  IOSleep(2);
+  wr(pin[4], 4, 2);
+  IOSleep(10);
+  wr(cci, CCI_IRQ_MASK, 0x7fffffffu);
+  wr(cci, CCI_RESET, 0x0f73f3f7u);
+  cciWait(1u << 24);
+  kM = 1;
+  cciInitMaster();
+  // PLL0 (1200 MHz) and the pipeline clocks.
+  uint32_t mode0 = rd(cc, 0);
+  h.pllWasOn = (mode0 & 0x80000000u) && (mode0 & 1u);
+  if (!h.pllWasOn) {
+    wr(cc, 0x10, 0x3eu | (0x44u << 16)); wr(cc, 0x14, 0x8000);
+    wr(cc, 0x20, 0x20485699); wr(cc, 0x24, 0x00182261); wr(cc, 0x28, 0x32aa299c);
+    wr(cc, 0x18, 0x00008400); wr(cc, 0x1c, 0x00000805);
+    wr(cc, 0x2c, 0); wr(cc, 0x30, 0); wr(cc, 0x34, 0);
+    wr(cc, 0, rd(cc, 0) & ~1u); wr(cc, 0x04, 0); wr(cc, 0, rd(cc, 0) | (1u << 2)); wr(cc, 0x04, 1);
+    for (unsigned i = 0; i < 2000 && !(rd(cc, 0) & 0x80000000u); ++i) IODelay(1);
+    wr(cc, 0x18, rd(cc, 0x18) | 7u); wr(cc, 0, rd(cc, 0) | 1u);
+  }
+  if (!(rd(cc, 0) & 0x80000000u)) { IOLog("gts8-cam: stream: PLL0 did not lock\n"); return false; }
+  static const uint32_t rcg[4][2] = {{0x1104c, (1u << 8) | 5u}, {0x15104, (3u << 8) | 1u}, {0x13000, (3u << 8) | 1u}, {0x13024, (3u << 8) | 1u}};
+  for (auto &r : rcg) {
+    wr(cc, r[0] + 4, r[1]); wr(cc, r[0], rd(cc, r[0]) | 1u);
+    for (unsigned k = 0; k < 1000 && (rd(cc, r[0]) & 1u); ++k) IODelay(1);
+  }
+  for (unsigned i = 0; i < 7; ++i) { h.pb0[i] = rd(cc, kPipeBranches[i]); wr(cc, kPipeBranches[i], h.pb0[i] | 1u); }
+  IODelay(100);
+  // CSIPHY1 and CSID-lite0 RX.
+  vm_offset_t phy = h.phy, csid = h.csid, ife = h.ife;
+  wr(phy, 0x1000, 1); IODelay(5000); wr(phy, 0x1000, 0);
+  wr(phy, 0x1000 + 4 * 5, 0x80u | 0x01u | 0x04u | 0x10u | 0x40u);
+  wr(phy, 0x1000 + 4 * 6, 1); wr(phy, 0x1000 + 4 * 7, 2); wr(phy, 0x1000, 0);
+  for (const PhyReg &r : kPhyRegs) { wr(phy, r.addr, r.kind == 1 ? 30u : r.val); if (r.delay) IODelay(r.delay); }
+  for (unsigned i = 11; i < 22; ++i) wr(phy, 0x1000 + 4 * i, 0);
+  wr(csid, 0x0c, 1u | (1u << 4)); wr(csid, 0x80, 1); wr(csid, 0x10, 1u << 1);
+  for (unsigned i = 0; i < 1000 && !(rd(csid, 0x7c) & 1u); ++i) IODelay(10);
+  wr(csid, 0x84, 0xffffffffu); wr(csid, 0x14, 1);
+  wr(csid, 0x200, 3u | (0x3210u << 4) | (2u << 20)); wr(csid, 0x204, 1u);
+  // The sensor: init, 1000x748, 30 fps frame length, the current exposure, stream on.
+  unsigned n = 0, fails = camWriteSection(1, &n);
+  fails += camWriteSection(13, &n);
+  camReg16(0x020e, 0xd00); camReg16(0x020a, uint16_t(gCamExposure)); camReg16(0x0212, uint16_t(gCamGain));
+  fails += camWriteSection(20, &n);
+  if (fails) IOLog("gts8-cam: stream: %u sensor writes failed\n", fails);
+  // The IFE streams' SMMU context (once), the write master (frame-based) and CSID RDI0.
+  if (!gCamSmmuReady) {
+    vm_offset_t smmu = ml_io_map(kSmmu, 0xd0000);
+    const char *e = smmu ? camSmmuMap(smmu, gCamFrame->getPhysicalSegment(0, nullptr)) : "no SMMU map";
+    if (e) { IOLog("gts8-cam: stream: %s\n", e); return false; }
+    gCamSmmuReady = true;
+  }
+  wr(ife, 0x40c, 0xffff); wr(ife, 0x410, 0); wr(ife, 0x414, 0xffff); wr(ife, 0x418, 0); wr(ife, 0x408, 0);
+  wr(ife, 0x460, 1); wr(ife, 0x464, 0xffffffffu);
+  wr(ife, 0x43c, 1); wr(ife, 0x438, 0); wr(ife, 0x434, 1); wr(ife, 0x430, 0);
+  wr(ife, 0x24, 0); wr(ife, 0x28, 0); wr(ife, 0x218, 0); wr(ife, 0x21c, 0);
+  wr(ife, 0x404, kIova);
+  wr(ife, 0x400, 1u | (1u << 16));
+  wr(csid, 0x544, 0); wr(csid, 0x500, (0xfu << 12) | (0x2bu << 16)); wr(csid, 0x510, 1u << 15);
+  wr(csid, 0x54c, 0); wr(csid, 0x548, 1); wr(csid, 0x504, 0);
+  wr(csid, 0x500, rd(csid, 0x500) | 0x80000000u);
+  wr(csid, 0xf0, 0xffffffffu);
+  wr(csid, 0x18, (1u << 4) | (1u << 20));
+  wr(csid, 0x504, 1);
+  return true;
+}
+
+void camOff() {
+  CamHw &h = gCamHw;
+  if (!h.cc) return;
+  vm_offset_t cc = h.cc, *pin = h.pin;
+  unsigned n = 0;
+  if (cci) camWriteSection(21, &n);
+  if (h.csid) { wr(h.csid, 0x504, 0); IOSleep(40); wr(h.csid, 0x500, rd(h.csid, 0x500) & ~0x80000000u); }
+  if (h.ife) wr(h.ife, 0x400, 0);
+  if (h.phy) { wr(h.phy, 0x1000 + 4 * 5, 0); wr(h.phy, 0x1000 + 4 * 6, 0); }
+  if (h.csid) wr(h.csid, 0x10, 1u << 1);
+  for (unsigned i = 7; i-- > 0;) wr(cc, kPipeBranches[i], h.pb0[i]);
+  static const uint32_t rcgs[4] = {0x1104c, 0x15104, 0x13000, 0x13024};
+  for (uint32_t r : rcgs) { wr(cc, r + 4, 0); wr(cc, r, rd(cc, r) | 1u); }
+  if (!h.pllWasOn) { wr(cc, 0, rd(cc, 0) & ~1u); wr(cc, 0x04, 0); wr(cc, 0, rd(cc, 0) & ~(1u << 2)); }
+  wr(pin[4], 4, 0);
+  IOSleep(1);
+  for (unsigned i = 5; i-- > 0;) wr(cc, kCamBranches[i], h.br0[i]);
+  if (h.gdsc0 & 1u) wr(cc, kGdscr, h.gdsc0);
+  for (unsigned i = kCamPinCount; i-- > 0;) { wr(pin[i], 4, h.io0[i]); wr(pin[i], 0, h.cfg0[i]); }
+}
+
+void camStreamThread(void *, wait_result_t) {
+  thread_set_thread_name(current_thread(), "gts8-camera");
+  if (!camOn()) { IOLog("gts8-cam: stream: could not start\n"); camOff(); gCamRunning = 0; gCamWant = 0; thread_terminate(current_thread()); return; }
+  IOLog("gts8-cam: stream: running (1000x748 RAW10 GRBG, ~30 fps)\n");
+  uint8_t *buf = static_cast<uint8_t *>(gCamFrame->getBytesNoCopy());
+  uint8_t *pub = static_cast<uint8_t *>(gCamPub->getBytesNoCopy());
+  vm_offset_t ife = gCamHw.ife, csid = gCamHw.csid;
+  const unsigned lastLine = kStride * (kH - 1);
+  unsigned misses = 0;
+  while (gCamWant) {
+    // Re-arm for one frame: mark the start of the last line, give the address, register update.
+    *reinterpret_cast<volatile uint32_t *>(buf + lastLine) = 0x5a5a5a5au;
+    cacheRange(buf + lastLine, 64, false);
+    wr(ife, 0x404, kIova);
+    wr(csid, 0x18, (1u << 4) | (1u << 20));
+    bool done = false;
+    for (unsigned t = 0; t < 60 && !done; ++t) {
+      IOSleep(2);
+      cacheRange(buf + lastLine, 64, true);
+      done = *reinterpret_cast<volatile uint32_t *>(buf + lastLine) != 0x5a5a5a5au;
+    }
+    if (!done) { if (++misses % 30 == 1) IOLog("gts8-cam: stream: no frame (%u misses)\n", misses); continue; }
+    cacheRange(buf, kPubBytes, true);
+    gCamSeq = gCamSeq + 1;
+    __asm__ volatile("dmb ish" ::: "memory");
+    memcpy(pub, buf, kPubBytes);
+    __asm__ volatile("dmb ish" ::: "memory");
+    gCamSeq = gCamSeq + 1;
+    gCamFrames = gCamFrames + 1;
+    // Auto exposure: mean of the 8-bit samples towards 110, half a step per frame; exposure first (up to the frame), then gain.
+    unsigned sum = 0, cnt = 0;
+    for (unsigned y = 0; y < kH; y += 8) for (unsigned x = 0; x < kW; x += 8) { sum += buf[y * kStride + (x / 4) * 5 + (x % 4)]; ++cnt; }
+    unsigned mean = sum / cnt;
+    if (mean < 95 || mean > 125) {
+      const unsigned expMax = 0xd00 - 4;
+      uint64_t total = uint64_t(gCamExposure) * (16 + gCamGain);
+      uint64_t want = total * 110 / (mean ? mean : 1);
+      want = (total + want) / 2;
+      if (want > uint64_t(expMax) * 256) want = uint64_t(expMax) * 256;
+      if (want < 64) want = 64;
+      unsigned exp, gain;
+      if (want / 16 <= expMax) { exp = unsigned(want / 16); gain = 0; }
+      else { exp = expMax; gain = unsigned(want / expMax) - 16; if (gain > 240) gain = 240; }
+      if (exp != gCamExposure) camReg16(0x020a, uint16_t(exp));
+      if (gain != gCamGain) camReg16(0x0212, uint16_t(gain));
+      gCamExposure = exp; gCamGain = gain;
+    }
+    if (gCamFrames % 900 == 1) IOLog("gts8-cam: stream: frame %u, mean %u, exposure %u, gain %u\n", gCamFrames, mean, gCamExposure, gCamGain);
+  }
+  camOff();
+  IOLog("gts8-cam: stream: stopped after %u frames\n", gCamFrames);
+  gCamRunning = 0;
+  thread_terminate(current_thread());
+}
+
+void camStreamStart() {
+  gCamWant = 1;
+  if (gCamRunning) return;
+  gCamRunning = 1;
+  thread_t th;
+  if (kernel_thread_start(camStreamThread, nullptr, &th) == KERN_SUCCESS) thread_deallocate(th);
+  else gCamRunning = 0;
+}
+
 void camProbe() {
   vm_offset_t pin[kCamPinCount] = {};
   uint32_t cfg0[kCamPinCount] = {}, io0[kCamPinCount] = {};
@@ -894,6 +1111,74 @@ void camProbe() {
   IOLog("gts8-cam: done, pins restored\n");
 }
 }  // namespace
+
+// ---- Gts8Camera: the rear camera for user space ----
+// IOServiceOpen type 0 on the "Gts8Camera" service, then:
+//   method 0 (no arguments): start streaming;  method 1: stop;
+//   method 2: scalar outputs {sequence, width 1000, height 748, stride 1264, format 'grb0' (RAW10 MIPI packed, GRBG), frames}
+//   memory type 0 (IOConnectMapMemory): the published frame, read only. A frame is complete when the sequence is even and has not
+//   changed across the copy.
+// NativeSandboxGrantProcess "*": the camera extension runs sandboxed.
+class Gts8CameraUserClient : public IOUserClient {
+  OSDeclareDefaultStructors(Gts8CameraUserClient)
+  bool started = false;
+ public:
+  IOReturn clientClose() override {
+    if (started) { gCamWant = 0; started = false; }
+    terminate();
+    return kIOReturnSuccess;
+  }
+  IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *, OSObject *, void *) override {
+    switch (selector) {
+    case 0: started = true; camStreamStart(); return kIOReturnSuccess;
+    case 1: started = false; gCamWant = 0; return kIOReturnSuccess;
+    case 2: {
+      if (args->scalarOutputCount < 6) return kIOReturnBadArgument;
+      args->scalarOutput[0] = gCamSeq; args->scalarOutput[1] = kW; args->scalarOutput[2] = kH; args->scalarOutput[3] = kStride;
+      args->scalarOutput[4] = 0x67726230;   // 'grb0' args->scalarOutput[5] = gCamFrames;
+      args->scalarOutputCount = 6;
+      return kIOReturnSuccess;
+    }
+    default: return kIOReturnUnsupported;
+    }
+  }
+  IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) override {
+    if (type != 0 || !gCamPub) return kIOReturnBadArgument;
+    gCamPub->retain();
+    *memory = gCamPub;
+    *options = kIOMapReadOnly;
+    return kIOReturnSuccess;
+  }
+};
+OSDefineMetaClassAndStructors(Gts8CameraUserClient, IOUserClient)
+
+class Gts8Camera : public IOService {
+  OSDeclareDefaultStructors(Gts8Camera)
+ public:
+  IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler) override {
+    if (type != 0) return kIOReturnBadArgument;
+    Gts8CameraUserClient *client = OSTypeAlloc(Gts8CameraUserClient);
+    if (!client || !client->initWithTask(owningTask, securityID, type)) { OSSafeReleaseNULL(client); return kIOReturnNoMemory; }
+    if (!client->attach(this)) { client->release(); return kIOReturnError; }
+    if (!client->start(this)) { client->detach(this); client->release(); return kIOReturnError; }
+    *handler = client;
+    return kIOReturnSuccess;
+  }
+};
+OSDefineMetaClassAndStructors(Gts8Camera, IOService)
+
+static void gts8CameraPublish() {
+  gCamPub = IOBufferMemoryDescriptor::withOptions(kIODirectionInOut | kIOMemoryKernelUserShared, kPubBytes, 4096);
+  if (!gCamPub || !gCamRegs || !gCamFrame || !gCamTables) { IOLog("gts8-cam: no camera service (tables, buffers)\n"); return; }
+  Gts8Camera *service = OSTypeAlloc(Gts8Camera);
+  if (!service || !service->init()) { OSSafeReleaseNULL(service); return; }
+  service->setName("Gts8Camera");
+  service->setProperty("NativeSandboxGrantProcess", "*");
+  service->setProperty("Gts8CameraFormat", "1000x748 RAW10 GRBG");
+  if (!service->attach(IOService::getResourceService()) || !service->start(IOService::getResourceService())) { service->release(); return; }
+  service->registerService();
+  IOLog("gts8-cam: Gts8Camera service published\n");
+}
 
 bool touchProbeStart(void) {
   unsigned diag = 0;
@@ -1049,7 +1334,8 @@ bool touchProbeStart(void) {
     // Camera stage 1 (camProbe above): here, before the touch thread starts and before gts8_input_done, so its SMMU stream setup
     // does not race the Bluetooth, Wi-Fi and USB bring-ups.
     unsigned cam = 0;
-    if (PE_parse_boot_argn("gts8-cam", &cam, sizeof(cam)) && cam >= 1) camProbe();
+    if (PE_parse_boot_argn("gts8-cam", &cam, sizeof(cam)) && cam >= 1 && cam <= 4) camProbe();
+    if (cam == 5) gts8CameraPublish();
   }
   if (!smmuErr && dmaVirt && (rs & 1u) && r1[0] >= 0xa0 && r1[0] <= 0xa3) {
     thread_t th;
