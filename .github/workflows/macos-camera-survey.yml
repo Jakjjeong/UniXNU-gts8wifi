@@ -1,0 +1,95 @@
+name: macOS camera survey
+
+# Looks at how macOS 27.3 (26C5035r) registers cameras (CoreMediaIO extensions, assistants, legacy DAL plug-ins): file lists, launchd
+# jobs, Info.plist keys and code-signing entitlements of Apple's own camera components, as text. The report is encrypted with
+# ARTIFACT_KEY before upload (it describes Apple's files); no Apple file leaves the runner.
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  # The Data volume UUID the macOS kernel is built for (configs/gts8wifi_macos_defconfig).
+  DATA_VOLUME_UUID: 0EFFA492-888C-46B3-948D-B32709E450DE
+  DATA_GIB: "84"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  probe:
+    runs-on: macos-26
+    timeout-minutes: 120
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      UNIXNU_DEVICE: ${{ github.workspace }}/device
+      UNIXNU_UEFI: ${{ github.workspace }}/uefi-sheng
+      GITHUB_TOKEN: ${{ github.token }}
+      ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+    steps:
+      - name: Check out the device repository
+        uses: actions/checkout@v4
+        with:
+          path: device
+          persist-credentials: false
+
+      - name: Check out UniXNU and the firmware repository
+        run: |
+          set -euo pipefail
+          git clone -q --filter=blob:none https://github.com/UniXNU/UniXNU.git UniXNU
+          git -C UniXNU checkout -q 4765758
+          git -C UniXNU submodule update --init --recursive --depth 1 --jobs 8
+          git clone -q --depth 1 https://github.com/UniXNU/uefi-sheng.git uefi-sheng
+          for patch in device/patches/unixnu-gts8/*.patch; do git -C UniXNU apply "../$patch"; done
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install host tools
+        run: |
+          set -euo pipefail
+          brew install zstd mtools dtc blacktop/tap/ipsw
+          [ -n "$ARTIFACT_KEY" ] || { echo "::error::ARTIFACT_KEY secret is not set"; exit 1; }
+          df -h "$GITHUB_WORKSPACE"
+
+      - name: Resolve the configuration
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          ./unixnu defconfig gts8wifi_macos_defconfig -D ../device --os macos-27
+          ./unixnu fetch -D ../device --os macos-27
+
+      - name: Survey
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          os_image=$(python3 - <<'PY'
+          import sys
+          sys.path.insert(0, 'scripts')
+          from unixnu.cli import parser
+          from unixnu.config import Context
+          from unixnu.ipsw import Ipsw
+          ctx = Context(parser().parse_args(['build', 'kernel', '-D', '../device', '--os', 'macos-27']))
+          print('OS-IMAGE=' + str(Ipsw(ctx).disk_image('OS')))
+          PY
+          )
+          os_image=$(printf '%s\n' "$os_image" | sed -n 's/^OS-IMAGE=//p' | tail -1)
+          mnt="$RUNNER_TEMP/os"; mkdir -p "$mnt" "$RUNNER_TEMP/out"
+          hdiutil attach -readonly -nobrowse -noverify -mountpoint "$mnt" "$os_image" >/dev/null
+          r="$RUNNER_TEMP/out/report.txt"
+          bash ../device/tools/camera/survey.sh "$mnt" > "$r" 2>&1 || true
+          hdiutil detach "$mnt" >/dev/null || true
+          wc -l "$r"
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:ARTIFACT_KEY -in "$r" -out "$RUNNER_TEMP/out/report.txt.enc"
+          rm "$r"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gts8wifi-macos-camera-survey
+          path: ${{ runner.temp }}/out/
+          retention-days: 3
