@@ -427,7 +427,97 @@ const PhyReg kPhyRegs[] = {{0x0E90,0x0F,0x00,0},{0x0E98,0x08,0x00,0},{0x0E94,0x0
 constexpr uint32_t kPipeBranches[7] = {0x15120, 0x1511c, 0x13018, 0x1303c, 0x13044, 0x13048, 0x13020};
 constexpr uint64_t kCsiphy1 = 0x0ace6000, kCsidLite0 = 0x0acc6000;
 
+
+// ---- Camera stage 2b (gts8-cam=4): one raw frame through CSID-lite0 RDI0 into IFE-lite0 write master 0 ----
+// IFE-lite0 registers at CSID-lite0 + 0x1000 (SM8550 places vfe_lite0 at csid_lite0 + 0x1000; the vendor node spans both), bus layout
+// of camss-vfe-680.c (lite offsets). The write master reaches memory through the apps SMMU as one of the IFE streams
+// (vendor msm_cam_smmu_ife: 0x800 with mask 0x460); all eight are mapped pass-through. The frame (1000x748 RAW10, MIPI-packed, stride
+// 1280) lands in a 4 MiB buffer (FRAME_INCR 0, so every frame rewrites the start). A 2x2-averaged, 8x-subsampled thumbnail (125x93, 8 bit)
+// goes to the log as hex.
+unsigned gCamMode;
+constexpr unsigned kW = 1000, kH = 748, kStride = 1280;
+void camCapture(vm_offset_t csid) {
+  vm_offset_t ife = ml_io_map(kCsidLite0 + 0x1000, 0x1800);
+  if (!ife) { IOLog("gts8-cam: no IFE-lite map\n"); return; }
+  IOBufferMemoryDescriptor *mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+      kIODirectionInOut | kIOMemoryPhysicallyContiguous, 4u << 20, 0xfffff000ULL);
+  if (!mem || mem->prepare() != kIOReturnSuccess) { IOLog("gts8-cam: no frame buffer\n"); return; }
+  uint8_t *buf = static_cast<uint8_t *>(mem->getBytesNoCopy());
+  uint64_t pa = mem->getPhysicalSegment(0, nullptr);
+  for (unsigned i = 0; i < kStride * kH; i += 4) *reinterpret_cast<uint32_t *>(buf + i) = 0x5a5a5a5au;
+  cacheRange(buf, kStride * kH, false);
+  vm_offset_t smmu = ml_io_map(kSmmu, 0xd0000);
+  unsigned mapped = 0;
+  const char *lastErr = nullptr;
+  if (smmu) {
+    struct smmu_io io = {reinterpret_cast<void *>(smmu), smmuRd, smmuWr};
+    static const uint16_t sids[8] = {0x800, 0x820, 0x840, 0x860, 0xc00, 0xc20, 0xc40, 0xc60};
+    for (uint16_t sid : sids) {
+      struct smmu_plan plan = smmu_plan_bypass(&io, sid, pa, 4u << 20);
+      const char *e = smmu_configure_bypass(&io, &plan, sid);
+      if (e) lastErr = e; else ++mapped;
+    }
+  }
+  IOLog("gts8-cam: frame buffer pa %llx, ife-lite hw %08x %08x, smmu %u/8 mapped%s%s\n", (unsigned long long)pa, rd(ife, 0), rd(ife, 4),
+        mapped, lastErr ? ", last error: " : "", lastErr ? lastErr : "");
+  if (!mapped) return;
+  // Write master 0 (camss-vfe-680.c vfe_wm_start, lite offsets).
+  wr(ife, 0x40c, (kH << 16) | (kStride >> 4));
+  wr(ife, 0x410, 0);
+  wr(ife, 0x414, kStride);
+  wr(ife, 0x418, 0);
+  wr(ife, 0x408, 0);
+  wr(ife, 0x460, 1); wr(ife, 0x464, 0xffffffffu);
+  wr(ife, 0x43c, 1); wr(ife, 0x438, 0); wr(ife, 0x434, 1); wr(ife, 0x430, 0);
+  wr(ife, 0x404, uint32_t(pa));
+  wr(ife, 0x24, 0); wr(ife, 0x28, 0); wr(ife, 0x218, 0); wr(ife, 0x21c, 0);
+  wr(ife, 0x400, 1);
+  // CSID-lite0 RDI0: payload only (0xf), RAW10 (data type 0x2b), VC 0, MIPI packing; resume at frame boundary; register update.
+  wr(csid, 0x544, 0);
+  wr(csid, 0x500, (0xfu << 12) | (0x2bu << 16));
+  wr(csid, 0x510, 1u << 15);
+  wr(csid, 0x54c, 0); wr(csid, 0x548, 1);
+  wr(csid, 0x504, 0);
+  wr(csid, 0x500, rd(csid, 0x500) | 0x80000000u);
+  wr(csid, 0xf0, 0xffffffffu);
+  wr(csid, 0x18, (1u << 4) | (1u << 20));
+  wr(csid, 0x504, 1);
+  IOSleep(300);
+  IOLog("gts8-cam: rdi0 irq %08x cfg0 %08x | ife bus irq %08x %08x viol %08x ovf %08x img %08x addr %08x top %08x %08x\n",
+        rd(csid, 0xec), rd(csid, 0x500), rd(ife, 0x228), rd(ife, 0x22c), rd(ife, 0x264), rd(ife, 0x268), rd(ife, 0x270),
+        rd(ife, 0x470), rd(ife, 0x1c), rd(ife, 0x20));
+  // Stop: RDI halt at frame boundary, write master off.
+  wr(csid, 0x504, 0);
+  IOSleep(40);
+  wr(ife, 0x400, 0);
+  wr(csid, 0x500, rd(csid, 0x500) & ~0x80000000u);
+  cacheRange(buf, kStride * kH, true);
+  unsigned changed = 0, sum = 0;
+  for (unsigned i = 0; i < kStride * kH; i += 4) if (*reinterpret_cast<uint32_t *>(buf + i) != 0x5a5a5a5au) ++changed;
+  // 8-bit MSBs of RAW10 MIPI: pixel x of a row at byte (x / 4) * 5 + x % 4.
+  auto px = [&](unsigned x, unsigned y) -> unsigned { return buf[y * kStride + (x / 4) * 5 + (x % 4)]; };
+  for (unsigned y = 0; y < kH; y += 8) for (unsigned x = 0; x < kW; x += 8) sum += px(x, y);
+  IOLog("gts8-cam: frame words changed %u of %u, mean %u\n", changed, kStride * kH / 4, sum / ((kH / 8 + 1) * (kW / 8)));
+  if (changed) {
+    char line[2 * 125 + 1];
+    for (unsigned ty = 0; ty < 93; ++ty) {
+      for (unsigned tx = 0; tx < 125; ++tx) {
+        unsigned x = tx * 8, y = ty * 8;
+        unsigned v = (px(x, y) + px(x + 1, y) + px(x, y + 1) + px(x + 1, y + 1)) / 4;
+        static const char hx[] = "0123456789abcdef";
+        line[2 * tx] = hx[v >> 4]; line[2 * tx + 1] = hx[v & 15];
+      }
+      line[250] = 0;
+      IOLog("gts8-cam: thumb %02u %s\n", ty, line);
+      if (ty % 16 == 15) IOSleep(5);
+    }
+  }
+  mem->complete();
+  mem->release();
+}
+
 void camPipeline(vm_offset_t cc) {
+  PE_parse_boot_argn("gts8-cam", &gCamMode, sizeof(gCamMode));
   if (!gCamRegs) { IOLog("gts8-cam: no register tables in the addon\n"); return; }
   // PLL0: 19.2 MHz x 62.5 = 1200 MHz; outputs main 1200, even 600, odd 400 (cam_cc_pll0_config; clk-alpha-pll.c Lucid EVO).
   uint32_t mode0 = rd(cc, 0);
@@ -509,6 +599,7 @@ void camPipeline(vm_offset_t cc) {
             t + 1, rd(csid, 0x240), rd(csid, 0x244), rd(csid, 0x248), rd(csid, 0x9c), rd(csid, 0x7c), st[0], st[1], st[2], st[3], st[4],
             st[5], st[6], st[7], st[8], st[9], st[10]);
     }
+    if (gCamMode >= 4) camCapture(csid);
     unsigned nOff = 0;
     camWriteSection(21, &nOff);
     IOSleep(20);
