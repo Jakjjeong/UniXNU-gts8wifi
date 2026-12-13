@@ -548,8 +548,16 @@ void camCapture(vm_offset_t csid) {
     reg16(0x020e, fll);
     unsigned exp = 0x33c, gain = 0;
     for (unsigned it = 0; it < 8; ++it) {
-      IOSleep(140);
+      // Re-arm the write master for one more frame (v231: without a new address and register update it wrote only the first frame,
+      // so the mean never moved): mark the buffer, give the address again, register update through CSID-lite0.
+      IOSleep(70);
+      *reinterpret_cast<volatile uint32_t *>(buf) = 0x5a5a5a5au;
+      cacheRange(buf, 64, false);
+      wr(ife, 0x404, kIova);
+      wr(csid, 0x18, (1u << 4) | (1u << 20));
+      IOSleep(70);
       cacheRange(buf, kStride * kH, true);
+      const bool fresh = *reinterpret_cast<volatile uint32_t *>(buf) != 0x5a5a5a5au;
       unsigned sum = 0, n = 0;
       for (unsigned y = 0; y < kH; y += 8) for (unsigned x = 0; x < kW; x += 8) { sum += buf[y * kStride + (x / 4) * 5 + (x % 4)]; ++n; }
       unsigned mean = sum / n;
@@ -560,9 +568,12 @@ void camCapture(vm_offset_t csid) {
       if (want / 16 <= expMax) { exp = unsigned(want / 16); gain = 0; }
       else { exp = expMax; gain = unsigned(want / expMax) - 16; if (gain > 240) gain = 240; }
       bool ok = reg16(0x020a, uint16_t(exp)) && reg16(0x0212, uint16_t(gain));
-      IOLog("gts8-cam: ae %u: mean %u -> exposure %u lines, analog gain %u/16 + 1 (%s)\n", it, mean, exp, gain, ok ? "ok" : "write failed");
+      IOLog("gts8-cam: ae %u: %s frame, mean %u -> exposure %u lines, analog gain %u/16 + 1 (%s)\n", it, fresh ? "new" : "old", mean, exp, gain, ok ? "ok" : "write failed");
       if (mean >= 95 && mean <= 125 && it) break;
     }
+    // One last frame with the final settings.
+    wr(ife, 0x404, kIova);
+    wr(csid, 0x18, (1u << 4) | (1u << 20));
     IOSleep(150);
   }
   IOLog("gts8-cam: rdi0 irq %08x cfg0 %08x | ife bus irq %08x %08x viol %08x ovf %08x img %08x addr %08x top %08x %08x\n",
