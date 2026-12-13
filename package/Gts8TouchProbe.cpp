@@ -832,6 +832,67 @@ bool camReg16(uint16_t r, uint16_t v) {
   return cciWrite(0x21, b, 4, &st);
 }
 
+
+// ---- Focus: the DW9808 voice-coil driver at 0x0c on i2c@988000 (QUP wrapper 0 SE2, the rear module's EEPROM bus) ----
+// Its start-up comes from the same vendor file as the sensor tables: 0x02 = 1 then 0 (power-down off), 0x06 = 0x60, 0x07 = 0x05,
+// 0x02 = 2 (ring control); the lens position is 10 bits in 0x03 (high) / 0x04 (low).
+Bus gAfBus;
+bool gAfReady;
+IOBufferMemoryDescriptor *gAfDma;
+bool afWrite(uint8_t r, uint8_t v) {
+  const uint8_t b[2] = {r, v};
+  uint32_t ws = 0;
+  i2cXferOn(gAfBus, 0x0c, b, 2, nullptr, 0, &ws);
+  return camOk(ws);
+}
+void afMove(unsigned pos) { afWrite(0x03, uint8_t((pos >> 8) & 3)); afWrite(0x04, uint8_t(pos)); }
+bool afInit() {
+  vm_offset_t s2 = gAfBus.se ? gAfBus.se : ml_io_map(kCamSe, 0x4000);
+  if (!s2 || !gcc) return false;
+  wr(gcc, kVote, rd(gcc, kVote) | kCamVotes);
+  wr(gcc, kCamRcg + 4, 0);
+  wr(gcc, kCamRcg, rd(gcc, kCamRcg) | 1u);
+  for (unsigned i = 0; i < 1000 && (rd(gcc, kCamRcg) & 1u); ++i) IODelay(1);
+  IODelay(200);
+  if ((rd(gcc, kCamCbcr) & 0x80000000u) || ((rd(s2, FW_REV) >> 8) & 0xff) != 3) { IOLog("gts8-cam: focus: I2C bus not usable\n"); return false; }
+  vm_offset_t *pin = gCamHw.pin;
+  wr(pin[0], 0, (1u << 2) | (2u << 6));
+  wr(pin[1], 0, (1u << 2) | (2u << 6));
+  if (!gAfDma) {
+    gAfDma = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous, 4096, 0xfffffff000ULL);
+    if (!gAfDma || gAfDma->prepare() != kIOReturnSuccess) { gAfDma = nullptr; return false; }
+    gAfBus = {s2, static_cast<uint8_t *>(gAfDma->getBytesNoCopy()), gAfDma->getPhysicalSegment(0, nullptr)};
+    vm_offset_t smmu = ml_io_map(kSmmu, 0xd0000);
+    if (!smmu) return false;
+    struct smmu_io io = {reinterpret_cast<void *>(smmu), smmuRd, smmuWr};
+    struct smmu_plan plan = smmu_plan_bypass(&io, kCamSid, gAfBus.phys, 4096);
+    if (const char *e = smmu_configure_bypass(&io, &plan, kCamSid)) { IOLog("gts8-cam: focus: %s\n", e); return false; }
+  }
+  seGeniInitOn(s2);
+  bool ok = afWrite(0x02, 0x01);
+  IODelay(1000);
+  ok = ok && afWrite(0x02, 0x00);
+  IODelay(1000);
+  ok = ok && afWrite(0x06, 0x60) && afWrite(0x07, 0x05) && afWrite(0x02, 0x02);
+  IOLog("gts8-cam: focus: DW9808 %s\n", ok ? "ready" : "did not answer");
+  return ok;
+}
+// Contrast in the centre: the sum of |green(x + 2) - green(x)| over every 4th line of the middle half, relative to the brightness.
+unsigned afSharpness(const uint8_t *buf) {
+  uint64_t d = 0, sum = 0;
+  for (unsigned y = kH / 4; y < 3 * kH / 4; y += 4) {
+    const uint8_t *l = buf + y * kStride;
+    unsigned prev = l[((kW / 4) / 4) * 5 + (kW / 4) % 4];
+    for (unsigned x = kW / 4 + 2; x < 3 * kW / 4; x += 2) {
+      unsigned v = l[(x / 4) * 5 + (x % 4)];
+      d += v > prev ? v - prev : prev - v;
+      sum += v;
+      prev = v;
+    }
+  }
+  return unsigned(d * 10000 / (sum + 1));
+}
+
 bool camOn() {
   CamHw &h = gCamHw;
   if (!gCamRegs || !gCamFrame || !gCamTables || !gcc) { IOLog("gts8-cam: stream: missing tables, buffers or GCC\n"); return false; }
@@ -935,6 +996,7 @@ bool camOn() {
   wr(csid, 0xf0, 0xffffffffu);
   wr(csid, 0x18, (1u << 4) | (1u << 20));
   wr(csid, 0x504, 1);
+  gAfReady = afInit();
   return true;
 }
 
@@ -943,6 +1005,7 @@ void camOff() {
   if (!h.cc) return;
   vm_offset_t cc = h.cc, *pin = h.pin;
   unsigned n = 0;
+  if (gAfReady) { afMove(0x60); IOSleep(10); afWrite(0x02, 0x01); gAfReady = false; }
   if (cci) camWriteSection(21, &n);
   if (h.csid) { wr(h.csid, 0x504, 0); IOSleep(40); wr(h.csid, 0x500, rd(h.csid, 0x500) & ~0x80000000u); }
   if (h.ife) wr(h.ife, 0x400, 0);
@@ -968,6 +1031,7 @@ void camStreamThread(void *, wait_result_t) {
   vm_offset_t ife = gCamHw.ife, csid = gCamHw.csid;
   const unsigned lastLine = kStride * (kH - 1);
   unsigned misses = 0;
+  unsigned afState = 0, afPos = 0, afBest = 0, afBestPos = 0, afWait = 0, afFineEnd = 0, afLocked = 0, afLow = 0;
   while (gCamWant) {
     // Re-arm for one frame: mark the start of the last line, give the address, register update.
     *reinterpret_cast<volatile uint32_t *>(buf + lastLine) = 0x5a5a5a5au;
@@ -1005,6 +1069,28 @@ void camStreamThread(void *, wait_result_t) {
       if (exp != gCamExposure) camReg16(0x020a, uint16_t(exp));
       if (gain != gCamGain) camReg16(0x0212, uint16_t(gain));
       gCamExposure = exp; gCamGain = gain;
+    }
+    // Autofocus (contrast search): a coarse sweep of the lens range, a fine one around the best, then hold; search again when the
+    // contrast stays below 60 % of the locked value for 1.5 s. Each position gets two frames to settle and is measured on the third.
+    if (gAfReady) {
+      const unsigned sharp = afSharpness(buf);
+      if (afState == 0) { afPos = 0x60; afBest = 0; afBestPos = 0x60; afWait = 2; afState = 1; afMove(afPos); }
+      else if (afWait) --afWait;
+      else if (afState == 1 || afState == 2) {
+        if (sharp > afBest) { afBest = sharp; afBestPos = afPos; }
+        const unsigned step = afState == 1 ? 64 : 12, end = afState == 1 ? 0x3c0 : afFineEnd;
+        if (afPos + step <= end) { afPos += step; afMove(afPos); afWait = 2; }
+        else if (afState == 1) {
+          afState = 2; afFineEnd = afBestPos + 64 > 0x3ff ? 0x3ff : afBestPos + 64;
+          afPos = afBestPos > 64 ? afBestPos - 64 : 0; afBest = 0; afMove(afPos); afWait = 2;
+        } else {
+          afState = 3; afMove(afBestPos); afLocked = afBest; afLow = 0;
+          IOLog("gts8-cam: focus: locked at %u (contrast %u)\n", afBestPos, afBest);
+        }
+      } else if (afState == 3) {
+        afLow = sharp * 10 < afLocked * 6 ? afLow + 1 : 0;
+        if (afLow > 45) afState = 0;
+      }
     }
     if (gCamFrames % 900 == 1) IOLog("gts8-cam: stream: frame %u, mean %u, exposure %u, gain %u\n", gCamFrames, mean, gCamExposure, gCamGain);
   }
