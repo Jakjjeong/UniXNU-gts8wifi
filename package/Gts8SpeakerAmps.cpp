@@ -37,8 +37,10 @@ constexpr uint64_t kTlmm = 0x0f100000;
 constexpr uint32_t kAll = (1u << CS45_AMPS) - 1, kTimerCritical = 1;   // TIMER_CALL_SYS_CRITICAL
 constexpr uint32_t kWatchMs = 50, kPcmStallMs = 300, kAmpStallMs = 500, kTimerStallMs = 500, kPollMs = 50, kAgainMs = 2000, kStalls = 3;
 // The board sensor. Not the speakers' temperature, and the amplifiers add nothing to it at this level: a limit for a board that is in
-// trouble for another reason. Off above kHotX10 or when it cannot be read, on again at kCoolX10. Normal use reads 45 to 50 C, 52.7 C charging.
-constexpr int kHotX10 = 550, kCoolX10 = 530;
+// trouble for another reason. Off above kHotX10 or when it cannot be read, on again at kCoolX10. Normal use reads 45 to 50 C, 52.7 C charging,
+// and up to 53.5 C charging with the CPU busy (v237): at 55 / 53 the speakers stayed off while charging. The CPU governor already drops every
+// domain to its lowest clock at 55 C, so the speakers now go off only at 57 C and come back at 55 C.
+constexpr int kHotX10 = 570, kCoolX10 = 550;
 
 enum Cut {CutNone = 0, CutPcm = 1, CutAmps = 2, CutTimer = 3};
 const char *const kCutName[] = {"none", "no period came back from the DSP", "the amplifier thread or its I2C stopped", "the watchdog timer stopped"};

@@ -76,6 +76,8 @@ volatile int native_legacy_pm_status=-1;
 volatile uint32_t native_legacy_swap_validation_calls,native_legacy_swap_validation_result,native_legacy_swap_validation_reason;
 volatile uint64_t native_legacy_swap_request,native_legacy_swap_surface;
 volatile uint32_t native_legacy_transfer_calls;
+extern "C" volatile uint32_t native_gpu_dcvs[15] __attribute__((weak_import));   // Gts8GpuProbe.cpp: [1] the level voted per GPU job
+static uint32_t gGpuBusyLevel;   // the thermal governor's dynamic GPU clock (gpu-pin, gpu-dyn)
 volatile int native_legacy_transfer_status=-1;
 volatile uint64_t native_legacy_transfer_bytes,native_legacy_transfer_request;
 volatile uint32_t native_legacy_retirement_calls,native_legacy_retired_generation,native_legacy_presented_generation,native_legacy_retired_frames;
@@ -946,6 +948,12 @@ void thermThread(void *, wait_result_t)
     PE_parse_boot_argn("bigcap", &bigMHz, sizeof bigMHz);
     PE_parse_boot_argn("x2cap", &x2MHz, sizeof x2MHz);
     PE_parse_boot_argn("thermhot", &hot, sizeof hot);
+    {
+      unsigned pin = 0, dyn = 1;
+      PE_parse_boot_argn("gpu-pin", &pin, sizeof pin);
+      PE_parse_boot_argn("gpu-dyn", &dyn, sizeof dyn);
+      gGpuBusyLevel = dyn && pin >= 2 && pin <= 12 ? pin : 0;
+    }
     gHotX10 = (hot < 30 || hot > 70 ? 46 : hot) * 10;
     // v131: the first read of domain 1's window (0x17d92000) with its cores never started came back as an undefined-instruction
     // exception (the hypervisor's answer to the access) and panicked the boot. With log=1 a first access (now only TSENS0) waits
@@ -1047,6 +1055,25 @@ void thermThread(void *, wait_result_t)
             const int k = gThermState;
             const bool below = (ap == kNoTemp || ap < apAt[k] - 10) && (die == kNoTemp || die < dieAt[k] - 30);
             state = below ? k - 1 : k;
+        }
+        // GPU clock by display activity (gpu-pin=<level> is the busy level; gpu-dyn=0 keeps it pinned): the level each GPU job is voted at
+        // (native_gpu_dcvs[1], read per submission) goes to the busy level as soon as the window server sent a frame in the last tick and
+        // back to level 1 (220 MHz) after 2 s without one, so an idle desktop stops warming the board that the big cores' limit watches.
+        // Critical: 599 MHz at most.
+        if (&native_gpu_dcvs && gGpuBusyLevel) {
+            static uint32_t lastTransfer, idleTicks, busyTicks, ticks;
+            const uint32_t x = native_legacy_transfer_calls;
+            const bool active = x != lastTransfer;
+            lastTransfer = x;
+            idleTicks = active ? 0 : idleTicks + 1;
+            uint32_t want = idleTicks < 4 ? gGpuBusyLevel : 1;
+            if (state >= 2 && want > 8) want = 8;
+            if (native_gpu_dcvs[1] != want) native_gpu_dcvs[1] = want;
+            busyTicks += want > 1;
+            if (++ticks == 120) {
+                printf("gts8-gpu: dynamic clock: busy level %u for %u of the last 60 s\n", gGpuBusyLevel, busyTicks / 2);
+                ticks = busyTicks = 0;
+            }
         }
         const bool cool = state == 0 && ap != kNoTemp && ap < h - 20 && (die == kNoTemp || die < 700);
         if (state != gThermState) {
