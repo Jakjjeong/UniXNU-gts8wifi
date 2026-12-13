@@ -435,7 +435,7 @@ constexpr uint64_t kCsiphy1 = 0x0ace6000, kCsidLite0 = 0x0acc6000;
 // 1280) lands in a 4 MiB buffer (FRAME_INCR 0, so every frame rewrites the start). A 2x2-averaged, 8x-subsampled thumbnail (125x93, 8 bit)
 // goes to the log as hex.
 unsigned gCamMode;
-constexpr unsigned kW = 1000, kH = 748, kStride = 1250, kFrameBytes = 1u << 20;   // stride: packed lines, back to back
+constexpr unsigned kW = 1000, kH = 748, kStride = 1264, kFrameBytes = 1u << 20;   // 1250-byte packed lines padded to 16 (v229: exactly 1264 x 748 bytes written)
 // Allocated in bsd_init (gts8_camera_preload), while physically contiguous memory below 4 GiB is still easy to find: 4 MiB failed at
 // the probe's time (v226). The write master's address register is 32 bits wide and the streams pass through the SMMU.
 IOBufferMemoryDescriptor *gCamFrame;
