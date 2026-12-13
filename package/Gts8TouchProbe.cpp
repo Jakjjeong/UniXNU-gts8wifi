@@ -343,9 +343,11 @@ uint32_t cciRun(unsigned q, uint32_t want) {
 // Write `len` (<= 3) bytes to 7-bit `addr`. True on an acknowledged write.
 bool cciWrite(uint8_t addr, const uint8_t *b, unsigned len, uint32_t *stOut) {
   wr(cci, cciQ(0x310, 0), 1u | (uint32_t(addr & 0x7f) << 4));
-  uint32_t w = 9u | (len << 4);
-  for (unsigned i = 0; i < len; ++i) w |= uint32_t(b[i]) << (8 * (i + 1));
-  wr(cci, cciQ(0x310, 0), w);
+  // The WRITE command byte and the data bytes, packed four to a queue word (cci_i2c_write); at most 11 data bytes.
+  uint8_t load[12] = {uint8_t(9u | (len << 4))};
+  for (unsigned i = 0; i < len && i < 11; ++i) load[i + 1] = b[i];
+  for (unsigned j = 0; j < len + 1; j += 4)
+    wr(cci, cciQ(0x310, 0), uint32_t(load[j]) | uint32_t(load[j + 1]) << 8 | uint32_t(load[j + 2]) << 16 | uint32_t(load[j + 3]) << 24);
   wr(cci, cciQ(0x310, 0), 8u | (1u << 8));   // REPORT with its interrupt
   const uint32_t rep = kM ? 1u << 16 : 1u << 4, err = 0x80000000u | (kM ? 0x60ee6000u : 0x18000ee6u);
   uint32_t st = cciRun(0, rep);
@@ -376,6 +378,150 @@ bool cciReg16(uint8_t addr, uint16_t reg, uint8_t *b, unsigned len) {
   const uint8_t at[2] = {uint8_t(reg >> 8), uint8_t(reg)};
   uint32_t st;
   return cciWrite(addr, at, 2, &st) && cciRead(addr, b, len, &st);
+}
+
+
+// ---- Camera stage 2a (gts8-cam=3): stream the Hi-1337 into CSIPHY1 and count what CSID-lite0 receives ----
+// The sensor's register tables come from the boot payload's addon (gts8-firmware/camera/hi1337.regs, packed on the build host from
+// the tablet's own vendor files; never in this repository): "H1337RG1", a section count, then sections {id, count, count x {u16 addr,
+// u8 data width, u8 0, u32 data}}. Ids: 1 init, 10-13 modes (4128x3096, 4128x2320, 2000x1500, 1000x748), 20 stream on, 21 stream off.
+const uint8_t *gCamRegs;
+uint32_t gCamRegsSize;
+const uint8_t *camSection(uint32_t id, uint32_t *count) {
+  if (!gCamRegs || gCamRegsSize < 12 || memcmp(gCamRegs, "H1337RG1", 8)) return nullptr;
+  uint32_t n; memcpy(&n, gCamRegs + 8, 4);
+  uint32_t at = 12;
+  for (uint32_t i = 0; i < n && at + 8 <= gCamRegsSize; ++i) {
+    uint32_t sid, c; memcpy(&sid, gCamRegs + at, 4); memcpy(&c, gCamRegs + at + 4, 4);
+    if (at + 8 + 8ull * c > gCamRegsSize) return nullptr;
+    if (sid == id) { *count = c; return gCamRegs + at + 8; }
+    at += 8 + 8 * c;
+  }
+  return nullptr;
+}
+// Writes one section to the sensor (7-bit 0x21). Returns the number of failed writes.
+unsigned camWriteSection(uint32_t id, unsigned *total) {
+  uint32_t c = 0;
+  const uint8_t *e = camSection(id, &c);
+  *total = c;
+  if (!e) return 0xffffffffu;
+  unsigned fails = 0;
+  for (uint32_t i = 0; i < c; ++i, e += 8) {
+    uint16_t a; uint32_t v; memcpy(&a, e, 2); memcpy(&v, e + 4, 4);
+    uint8_t b[4] = {uint8_t(a >> 8), uint8_t(a), 0, 0};
+    unsigned len;
+    if (e[2] == 1) { b[2] = uint8_t(v); len = 3; }
+    else { b[2] = uint8_t(v >> 8); b[3] = uint8_t(v); len = 4; }
+    uint32_t st;
+    if (!cciWrite(0x21, b, len, &st)) ++fails;
+  }
+  return fails;
+}
+// CSIPHY v2.1 lane settings, Linux lane_regs_sm8550 (2PH DPHY; the board's PHYs are v2.1.0): {address, value, delay us, kind}, kind 1
+// is the settle count.
+struct PhyReg { uint16_t addr; uint8_t val, delay, kind; };
+const PhyReg kPhyRegs[] = {{0x0E90,0x0F,0x00,0},{0x0E98,0x08,0x00,0},{0x0E94,0x07,0x01,0},{0x00A0,0x00,0x00,0},{0x0090,0x0F,0x00,0},{0x0098,0x08,0x00,0},{0x0094,0x07,0x01,0},{0x0494,0x00,0x00,0},{0x04A0,0x00,0x00,0},{0x0490,0x0F,0x00,0},{0x0498,0x08,0x00,0},{0x0494,0x07,0x01,0},{0x0894,0x00,0x00,0},{0x08A0,0x00,0x00,0},{0x0890,0x0F,0x00,0},{0x0898,0x08,0x00,0},{0x0894,0x07,0x01,0},{0x0C94,0x00,0x00,0},{0x0CA0,0x00,0x00,0},{0x0C90,0x0F,0x00,0},{0x0C98,0x08,0x00,0},{0x0C94,0x07,0x01,0},{0x0E30,0x00,0x00,0},{0x0E28,0x04,0x00,0},{0x0E00,0x80,0x00,0},{0x0E0C,0xFF,0x00,0},{0x0E38,0x1F,0x00,0},{0x0E2C,0x01,0x00,0},{0x0E34,0x0F,0x00,0},{0x0E1C,0x0A,0x00,0},{0x0E14,0x60,0x00,0},{0x0E3C,0xB8,0x00,0},{0x0E04,0x0C,0x00,0},{0x0E20,0x00,0x00,0},{0x0E08,0x10,0x00,1},{0x0E10,0x52,0x00,0},{0x0030,0x00,0x00,0},{0x0000,0x8E,0x00,0},{0x0038,0xFE,0x00,0},{0x002C,0x01,0x00,0},{0x0034,0x0F,0x00,0},{0x001C,0x0A,0x00,0},{0x0014,0x60,0x00,0},{0x003C,0xB8,0x00,0},{0x0004,0x0C,0x00,0},{0x0020,0x00,0x00,0},{0x0008,0x10,0x00,1},{0x0010,0x52,0x00,0},{0x0430,0x00,0x00,0},{0x0400,0x8E,0x00,0},{0x0438,0xFE,0x00,0},{0x042C,0x01,0x00,0},{0x0434,0x0F,0x00,0},{0x041C,0x0A,0x00,0},{0x0414,0x60,0x00,0},{0x043C,0xB8,0x00,0},{0x0404,0x0C,0x00,0},{0x0420,0x00,0x00,0},{0x0408,0x10,0x00,1},{0x0410,0x52,0x00,0},{0x0830,0x00,0x00,0},{0x0800,0x8E,0x00,0},{0x0838,0xFE,0x00,0},{0x082C,0x01,0x00,0},{0x0834,0x0F,0x00,0},{0x081C,0x0A,0x00,0},{0x0814,0x60,0x00,0},{0x083C,0xB8,0x00,0},{0x0804,0x0C,0x00,0},{0x0820,0x00,0x00,0},{0x0808,0x10,0x00,1},{0x0810,0x52,0x00,0},{0x0C30,0x00,0x00,0},{0x0C00,0x8E,0x00,0},{0x0C38,0xFE,0x00,0},{0x0C2C,0x01,0x00,0},{0x0C34,0x0F,0x00,0},{0x0C1C,0x0A,0x00,0},{0x0C14,0x60,0x00,0},{0x0C3C,0xB8,0x00,0},{0x0C04,0x0C,0x00,0},{0x0C20,0x00,0x00,0},{0x0C08,0x10,0x00,1},{0x0C10,0x52,0x00,0},{0x0094,0xD7,0x00,0},{0x005C,0x04,0x00,0},{0x0060,0xBD,0x00,0},{0x0064,0x7F,0x00,0},{0x0494,0xD7,0x00,0},{0x045C,0x04,0x00,0},{0x0460,0xBD,0x00,0},{0x0464,0x7F,0x00,0},{0x0894,0xD7,0x00,0},{0x085C,0x04,0x00,0},{0x0860,0xBD,0x00,0},{0x0864,0x7F,0x00,0},{0x0C94,0xD7,0x00,0},{0x0C5C,0x04,0x00,0},{0x0C60,0xBD,0x00,0},{0x0C64,0x7F,0x00,0},};
+// camcc (camcc-sm8450.c): PLL0 (Lucid EVO at 0x0), RCGs cphy_rx 0x1104c, csi1phytimer 0x15104, ife_lite 0x13000, ife_lite_csid 0x13024;
+// branches csiphy1 0x15120, csi1phytimer 0x1511c, ife_lite 0x13018, ife_lite_csid 0x1303c, ife_lite_cphy_rx 0x13044, ife_lite_ahb
+// 0x13048, cpas_ife_lite 0x13020.
+constexpr uint32_t kPipeBranches[7] = {0x15120, 0x1511c, 0x13018, 0x1303c, 0x13044, 0x13048, 0x13020};
+constexpr uint64_t kCsiphy1 = 0x0ace6000, kCsidLite0 = 0x0acc6000;
+
+void camPipeline(vm_offset_t cc) {
+  if (!gCamRegs) { IOLog("gts8-cam: no register tables in the addon\n"); return; }
+  // PLL0: 19.2 MHz x 62.5 = 1200 MHz; outputs main 1200, even 600, odd 400 (cam_cc_pll0_config; clk-alpha-pll.c Lucid EVO).
+  uint32_t mode0 = rd(cc, 0);
+  bool pllWasOn = (mode0 & 0x80000000u) && (mode0 & 1u);
+  if (!pllWasOn) {
+    wr(cc, 0x10, 0x3eu | (0x44u << 16));
+    wr(cc, 0x14, 0x8000);
+    wr(cc, 0x20, 0x20485699); wr(cc, 0x24, 0x00182261); wr(cc, 0x28, 0x32aa299c);
+    wr(cc, 0x18, 0x00008400); wr(cc, 0x1c, 0x00000805);
+    wr(cc, 0x2c, 0); wr(cc, 0x30, 0); wr(cc, 0x34, 0);
+    wr(cc, 0, rd(cc, 0) & ~1u);            // outputs off
+    wr(cc, 0x04, 0);                        // standby
+    wr(cc, 0, rd(cc, 0) | (1u << 2));       // out of reset
+    wr(cc, 0x04, 1);                        // run
+    for (unsigned i = 0; i < 2000 && !(rd(cc, 0) & 0x80000000u); ++i) IODelay(1);
+    wr(cc, 0x18, rd(cc, 0x18) | 7u);        // main, even, odd outputs
+    wr(cc, 0, rd(cc, 0) | 1u);              // global output
+  }
+  uint32_t mode1 = rd(cc, 0);
+  IOLog("gts8-cam: pll0 mode %08x -> %08x (%s)\n", mode0, mode1, (mode1 & 0x80000000u) ? "locked" : "NOT locked");
+  if (!(mode1 & 0x80000000u)) return;
+  // RCGs: cphy_rx = main / 3 (400 MHz; source 1, divider field 2*3-1), csi1phytimer = odd (400 MHz; source 3, divider 1),
+  // ife_lite and ife_lite_csid = odd (400 MHz).
+  const uint32_t rcg[4][2] = {{0x1104c, (1u << 8) | 5u}, {0x15104, (3u << 8) | 1u}, {0x13000, (3u << 8) | 1u}, {0x13024, (3u << 8) | 1u}};
+  for (auto &r : rcg) {
+    wr(cc, r[0] + 4, r[1]);
+    wr(cc, r[0], rd(cc, r[0]) | 1u);
+    for (unsigned k = 0; k < 1000 && (rd(cc, r[0]) & 1u); ++k) IODelay(1);
+  }
+  uint32_t pb0[7];
+  for (unsigned i = 0; i < 7; ++i) { pb0[i] = rd(cc, kPipeBranches[i]); wr(cc, kPipeBranches[i], pb0[i] | 1u); }
+  IODelay(100);
+  IOLog("gts8-cam: rcg %08x %08x %08x %08x branches %08x %08x %08x %08x %08x %08x %08x\n", rd(cc, 0x1104c + 4), rd(cc, 0x15104 + 4),
+        rd(cc, 0x13000 + 4), rd(cc, 0x13024 + 4), rd(cc, kPipeBranches[0]), rd(cc, kPipeBranches[1]), rd(cc, kPipeBranches[2]),
+        rd(cc, kPipeBranches[3]), rd(cc, kPipeBranches[4]), rd(cc, kPipeBranches[5]), rd(cc, kPipeBranches[6]));
+  bool clkOk = true;
+  for (unsigned i = 0; i < 7; ++i) if (rd(cc, kPipeBranches[i]) & 0x80000000u) clkOk = false;
+  vm_offset_t phy = ml_io_map(kCsiphy1, 0x2000), csid = ml_io_map(kCsidLite0, 0x1000);
+  if (clkOk && phy && csid) {
+    // CSIPHY1 (camss-csiphy-3ph-1-0.c, common block at 0x1000, status at +0xb0): reset, revision, lanes on (clock + 4 data lanes),
+    // the lane table with settle count 30 (about 1 Gb/s with the 400 MHz timer), every PHY interrupt masked.
+    wr(phy, 0x1000, 1); IODelay(5000); wr(phy, 0x1000, 0);
+    wr(phy, 0x1000 + 4 * 6, 2);
+    uint32_t rev = rd(phy, 0x10b0 + 4 * 12) | rd(phy, 0x10b0 + 4 * 13) << 8 | rd(phy, 0x10b0 + 4 * 14) << 16 | rd(phy, 0x10b0 + 4 * 15) << 24;
+    wr(phy, 0x1000 + 4 * 5, 0x80u | 0x01u | 0x04u | 0x10u | 0x40u);
+    wr(phy, 0x1000 + 4 * 6, 1);
+    wr(phy, 0x1000 + 4 * 7, 2);
+    wr(phy, 0x1000, 0);
+    for (const PhyReg &r : kPhyRegs) { wr(phy, r.addr, r.kind == 1 ? 30u : r.val); if (r.delay) IODelay(r.delay); }
+    for (unsigned i = 11; i < 22; ++i) wr(phy, 0x1000 + 4 * i, 0);
+    // CSID-lite0 (camss-csid-680.c): reset, then RX from CSIPHY1 (PHY_NUM_SEL = 1 + 1), 4 lanes in order, ECC correction; every
+    // interrupt source unmasked so the status registers latch.
+    wr(csid, 0x0c, 1u | (1u << 4));
+    wr(csid, 0x80, 1);
+    wr(csid, 0x10, 1u << 1);
+    for (unsigned i = 0; i < 1000 && !(rd(csid, 0x7c) & 1u); ++i) IODelay(10);
+    uint32_t csidRst = rd(csid, 0x7c);
+    wr(csid, 0x84, 0xffffffffu); wr(csid, 0x14, 1);
+    wr(csid, 0x200, 3u | (0x3210u << 4) | (2u << 20));
+    wr(csid, 0x204, 1u);
+    wr(csid, 0xa0, 0xffffffffu); wr(csid, 0x80, 0xffffffffu);
+    wr(csid, 0xa4, 0xffffffffu); wr(csid, 0x14, 1);
+    IOLog("gts8-cam: csiphy1 rev %08x, csid-lite0 hw %08x reset %08x\n", rev, rd(csid, 0), csidRst);
+    // The sensor: init, the 1000x748 mode, stream on.
+    unsigned nInit = 0, nMode = 0, nOn = 0;
+    uint64_t t0 = mach_absolute_time();
+    unsigned fInit = camWriteSection(1, &nInit);
+    unsigned fMode = camWriteSection(13, &nMode);
+    unsigned fOn = camWriteSection(20, &nOn);
+    uint64_t t1 = mach_absolute_time(), ns = 0;
+    absolutetime_to_nanoseconds(t1 - t0, &ns);
+    IOLog("gts8-cam: sensor init %u/%u failed, mode %u/%u, stream on %u/%u (%llu ms)\n", fInit, nInit, fMode, nMode, fOn, nOn,
+          (unsigned long long)(ns / 1000000));
+    for (unsigned t = 0; t < 5; ++t) {
+      IOSleep(100);
+      uint32_t st[11];
+      for (unsigned i = 0; i < 11; ++i) st[i] = rd(phy, 0x10b0 + 4 * i) & 0xff;
+      IOLog("gts8-cam: t+%u00ms csid pkts %u ecc %08x crc %08x rx_irq %08x top %08x | phy st %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
+            t + 1, rd(csid, 0x240), rd(csid, 0x244), rd(csid, 0x248), rd(csid, 0x9c), rd(csid, 0x7c), st[0], st[1], st[2], st[3], st[4],
+            st[5], st[6], st[7], st[8], st[9], st[10]);
+    }
+    unsigned nOff = 0;
+    camWriteSection(21, &nOff);
+    IOSleep(20);
+    // PHY lanes off, CSID reset.
+    wr(phy, 0x1000 + 4 * 5, 0); wr(phy, 0x1000 + 4 * 6, 0);
+    wr(csid, 0x10, 1u << 1);
+  } else {
+    IOLog("gts8-cam: pipeline clocks not running or no map (phy %lx csid %lx)\n", (unsigned long)phy, (unsigned long)csid);
+  }
+  for (unsigned i = 7; i-- > 0;) wr(cc, kPipeBranches[i], pb0[i]);
+  for (auto &r : rcg) { wr(cc, r[0] + 4, 0); wr(cc, r[0], rd(cc, r[0]) | 1u); }
+  if (!pllWasOn) { wr(cc, 0, rd(cc, 0) & ~1u); wr(cc, 0x04, 0); wr(cc, 0, rd(cc, 0) & ~(1u << 2)); }
+  IOLog("gts8-cam: pipeline off, pll0 mode %08x\n", rd(cc, 0));
 }
 
 void camSensorProbe(vm_offset_t *pin) {
@@ -452,6 +598,18 @@ void camSensorProbe(vm_offset_t *pin) {
                 d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], asc);
         }
       }
+    }
+  }
+  {
+    unsigned camMode = 0;
+    PE_parse_boot_argn("gts8-cam", &camMode, sizeof(camMode));
+    if (camMode >= 3 && !(rd(cc, kCamBranches[3]) & 0x80000000u)) {
+      // The scan's last pass held the sensor in reset: release it again and give it time to boot.
+      wr(pin[4], 4, 2);
+      IOSleep(10);
+      kM = 1;
+      cciInitMaster();
+      camPipeline(cc);
     }
   }
   // Sensor back into reset, MCLK pin restored by the caller; clocks back as they were, power domain back as it was.
@@ -719,4 +877,49 @@ bool touchProbeStart(void) {
   }
   native_touch_fail_step = clocks ? 3 : 2;
   return false;
+}
+
+// Camera tables (camPipeline): copied from the boot payload's addon in bsd_init, before boot-payload-release frees it
+// (LegacyDisplayProbe27.cpp calls this next to the Wi-Fi preload). Stored zlib blocks, as Gts8WifiProbe.cpp reads them.
+extern "C" int native_ram_block_gpu_addon(const uint8_t **data, uint64_t *bytes);
+extern "C" void gts8_camera_preload(void) {
+  unsigned cam = 0;
+  if (!PE_parse_boot_argn("gts8-cam", &cam, sizeof(cam)) || cam < 3) return;
+  const uint8_t *a = nullptr;
+  uint64_t n = 0;
+  if (!native_ram_block_gpu_addon(&a, &n) || !a || n < 24 || memcmp(a, "NGPUADD2", 8)) return;
+  uint32_t count;
+  memcpy(&count, a + 8, 4);
+  uint64_t at = 24;
+  static const char kName[] = "gts8-firmware/camera/hi1337.regs";
+  for (uint32_t i = 0; i < count && at + 24 <= n; ++i) {
+    uint32_t plen; uint64_t bytes, packed;
+    memcpy(&plen, a + at, 4); memcpy(&bytes, a + at + 8, 8); memcpy(&packed, a + at + 16, 8);
+    at += 24;
+    if (!plen || plen > 160 || at + plen > n) return;
+    const char *path = reinterpret_cast<const char *>(a + at);
+    at += (plen + 7) & ~7u;
+    if (packed > n - at) return;
+    const uint8_t *z = a + at;
+    at += (packed + 7) & ~7ull;
+    if (plen != sizeof(kName) || memcmp(path, kName, sizeof(kName)) || !bytes || bytes > (1u << 20)) continue;
+    uint8_t *out = static_cast<uint8_t *>(IOMallocData(bytes));
+    if (!out) return;
+    uint64_t zAt = 2, done = 0;
+    bool last = false;
+    while (!last && zAt + 5 <= packed) {
+      const uint8_t h = z[zAt];
+      last = h & 1;
+      if (h & 6) break;
+      uint16_t len, nlen;
+      memcpy(&len, z + zAt + 1, 2); memcpy(&nlen, z + zAt + 3, 2);
+      zAt += 5;
+      if (uint16_t(~nlen) != len || zAt + len > packed || done + len > bytes) break;
+      memcpy(out + done, z + zAt, len);
+      zAt += len; done += len;
+    }
+    if (done != bytes) { IOFreeData(out, bytes); return; }
+    gCamRegs = out; gCamRegsSize = uint32_t(bytes);
+    return;
+  }
 }
