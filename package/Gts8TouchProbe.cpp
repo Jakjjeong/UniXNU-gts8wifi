@@ -438,9 +438,11 @@ void camSensorProbe(vm_offset_t *pin) {
       IOLog("gts8-cam: master %u%s: %u device(s):%s\n", kM, pass == 2 ? " (sensor in reset)" : "", found, found ? list : " none");
       if (pass == 2) break;
       // Each device: the first 64 bytes from register 0 (EEPROM text or sensor ID), then the usual ID registers.
-      static const uint16_t idRegs[4] = {0x0000, 0x0016, 0x0f16, 0x300a};
       for (unsigned h = 0; h < found && h < 8; ++h) {
-        for (unsigned off = 0; off < 64; off += 8) {
+        // Windows: 0x0000 (CCS / Samsung ID), 0x0700 and 0x0f00 (SK hynix ID at 0x0716 / 0x0f16), 0x3000 (OmniVision ID at 0x300a).
+        static const uint16_t wins[4] = {0x0000, 0x0700, 0x0f00, 0x3000};
+        for (unsigned wi = 0; wi < 4 * 8; ++wi) {
+          const unsigned off = wins[wi / 8] + (wi % 8) * 8;
           uint8_t d[8] = {};
           bool ok = cciReg16(hits[h], uint16_t(off), d, 8);
           char asc[9];
@@ -448,11 +450,6 @@ void camSensorProbe(vm_offset_t *pin) {
           asc[8] = 0;
           IOLog("gts8-cam: m%u %02x @%04x %s %02x %02x %02x %02x %02x %02x %02x %02x |%s\n", kM, hits[h], off, ok ? "ok" : "fail",
                 d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], asc);
-        }
-        for (unsigned r = 1; r < 4; ++r) {
-          uint8_t id[4] = {};
-          bool ok = cciReg16(hits[h], idRegs[r], id, 4);
-          IOLog("gts8-cam: m%u %02x reg %04x: %s %02x %02x %02x %02x\n", kM, hits[h], idRegs[r], ok ? "ok" : "fail", id[0], id[1], id[2], id[3]);
         }
       }
     }
