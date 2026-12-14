@@ -1138,14 +1138,6 @@ void camStreamStart(unsigned idx) {
   if (kernel_thread_start(camStreamThread, nullptr, &th) == KERN_SUCCESS) thread_deallocate(th);
   else gCamRunning = 0;
 }
-  gCamIdx = idx;
-  gCamWant = 1;
-  if (gCamRunning) return;
-  gCamRunning = 1;
-  thread_t th;
-  if (kernel_thread_start(camStreamThread, nullptr, &th) == KERN_SUCCESS) thread_deallocate(th);
-  else gCamRunning = 0;
-}
 
 void camProbe() {
   vm_offset_t pin[kCamPinCount] = {};
