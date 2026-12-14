@@ -829,6 +829,7 @@ const CamCfg kCamCfg[2] = {
   {{8, 9, 25, 117, 24, 104, 208, 209, 110, 111}, 0x0ac16000, 0x0acec000, 0x13148, 0x13160, 0x15070, 0x15088, 0x1516c, 0x15184, 0x15188, 4, true, false},
 };
 unsigned gCamIdx;   // the camera the stream thread runs
+volatile unsigned gCamWantIdx;   // the camera the last start asked for
 struct CamHw {
   vm_offset_t pin[kCamPinCount] = {};
   uint32_t cfg0[kCamPinCount] = {}, io0[kCamPinCount] = {};
@@ -1047,6 +1048,8 @@ void camOff() {
 
 void camStreamThread(void *, wait_result_t) {
   thread_set_thread_name(current_thread(), "gts8-camera");
+ restart:
+  gCamIdx = gCamWantIdx;
   if (!camOn()) { IOLog("gts8-cam: stream: could not start\n"); camOff(); gCamRunning = 0; gCamWant = 0; thread_terminate(current_thread()); return; }
   IOLog("gts8-cam: stream: %s camera running (1000x748 RAW10 GRBG, ~30 fps)\n", gCamIdx ? "front" : "rear");
   uint8_t *buf = static_cast<uint8_t *>(gCamFrame->getBytesNoCopy());
@@ -1055,7 +1058,7 @@ void camStreamThread(void *, wait_result_t) {
   const unsigned lastLine = kStride * (kH - 1);
   unsigned misses = 0;
   unsigned afState = 0, afPos = 0, afBest = 0, afBestPos = 0, afWait = 0, afFineEnd = 0, afLocked = 0, afLow = 0;
-  while (gCamWant) {
+  while (gCamWant && gCamWantIdx == gCamIdx) {
     // Re-arm for one frame: mark the start of the last line, give the address, register update.
     *reinterpret_cast<volatile uint32_t *>(buf + lastLine) = 0x5a5a5a5au;
     cacheRange(buf + lastLine, 64, false);
@@ -1118,18 +1121,23 @@ void camStreamThread(void *, wait_result_t) {
     if (gCamFrames % 900 == 1) IOLog("gts8-cam: stream: frame %u, mean %u, exposure %u, gain %u\n", gCamFrames, mean, gCamExposure, gCamGain);
   }
   camOff();
+  if (gCamWant && gCamWantIdx != gCamIdx) { IOLog("gts8-cam: stream: switching camera\n"); goto restart; }
   IOLog("gts8-cam: stream: stopped after %u frames\n", gCamFrames);
   gCamRunning = 0;
   thread_terminate(current_thread());
 }
 
 void camStreamStart(unsigned idx) {
-  if (idx > 1) idx = 0;
-  if (gCamRunning && gCamIdx != idx) {
-    // The other camera is running: stop it first (one camera at a time: one CSID-lite / IFE-lite path).
-    gCamWant = 0;
-    for (unsigned i = 0; i < 300 && gCamRunning; ++i) IOSleep(10);
-  }
+  // Never blocks the caller (v238: Logic Pro hung at start-up while the extension switched cameras): the wanted camera is recorded and
+  // the stream thread switches to it.
+  gCamWantIdx = idx > 1 ? 0 : idx;
+  gCamWant = 1;
+  if (gCamRunning) return;
+  gCamRunning = 1;
+  thread_t th;
+  if (kernel_thread_start(camStreamThread, nullptr, &th) == KERN_SUCCESS) thread_deallocate(th);
+  else gCamRunning = 0;
+}
   gCamIdx = idx;
   gCamWant = 1;
   if (gCamRunning) return;
@@ -1250,7 +1258,7 @@ class Gts8CameraUserClient : public IOUserClient {
     case 1:
       // Stop: only the camera named (when one is), so that a client still using the other camera keeps it.
       started = false;
-      if (!args->scalarInputCount || unsigned(args->scalarInput[0]) == gCamIdx) gCamWant = 0;
+      if (!args->scalarInputCount || unsigned(args->scalarInput[0]) == gCamWantIdx) gCamWant = 0;
       return kIOReturnSuccess;
     case 2: {
       if (args->scalarOutputCount < 6) return kIOReturnBadArgument;

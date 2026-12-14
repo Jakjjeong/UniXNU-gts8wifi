@@ -17,6 +17,7 @@ static os_log_t gLog;
 
 // ---- The kernel service ----
 @interface Gts8Kernel : NSObject
+- (BOOL)open;
 - (BOOL)start:(uint32_t)camera;
 - (void)stop:(uint32_t)camera;
 // Copies the newest complete frame into raw (stride * height bytes); returns NO when none is newer than *seq.
@@ -117,6 +118,8 @@ static os_log_t gLog;
   float _kr, _kb;
   uint8_t _lut[3][256];
   uint32_t _camera;
+  uint64_t _generation;   // bumped by every start and stop: a delayed kernel start or stop only runs if nothing came after it
+  BOOL _kernelOn;
 }
 - (instancetype)initWithCamera:(uint32_t)camera kernel:(Gts8Kernel *)kernel {
   if ((self = [super init])) {
@@ -161,21 +164,35 @@ static os_log_t gLog;
 }
 - (void)startStreaming {
   dispatch_async(_queue, ^{
-    if (self->_timer) return;
-    if (![self->_kernel start:self->_camera]) os_log_error(gLog, "camera %u did not start", self->_camera);
-    if (!self->_raw && self->_kernel.stride) self->_raw = malloc((size_t)self->_kernel.stride * self->_kernel.height);
+    const uint64_t gen = ++self->_generation;
+    if (!self->_raw && [self->_kernel open] && self->_kernel.stride) self->_raw = malloc((size_t)self->_kernel.stride * self->_kernel.height);
     [self buildLuts];
-    self->_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, self->_queue);
-    dispatch_source_set_timer(self->_timer, DISPATCH_TIME_NOW, NSEC_PER_SEC / kFps, NSEC_PER_MSEC);
-    __weak DeviceSource *weakSelf = self;
-    dispatch_source_set_event_handler(self->_timer, ^{ [weakSelf tick]; });
-    dispatch_resume(self->_timer);
+    if (!self->_timer) {
+      self->_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, self->_queue);
+      dispatch_source_set_timer(self->_timer, DISPATCH_TIME_NOW, NSEC_PER_SEC / kFps, NSEC_PER_MSEC);
+      __weak DeviceSource *weakSelf = self;
+      dispatch_source_set_event_handler(self->_timer, ^{ [weakSelf tick]; });
+      dispatch_resume(self->_timer);
+    }
+    // The camera itself only after the stream has stayed on for 0.4 s: apps that open every device to look at it (Logic Pro at
+    // start-up) start and stop streams quickly, and each power-up of the sensor takes over a second.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 400 * NSEC_PER_MSEC), self->_queue, ^{
+      if (self->_generation != gen || self->_kernelOn) return;
+      self->_kernelOn = [self->_kernel start:self->_camera];
+      if (!self->_kernelOn) os_log_error(gLog, "camera %u did not start", self->_camera);
+    });
   });
 }
 - (void)stopStreaming {
   dispatch_async(_queue, ^{
+    const uint64_t gen = ++self->_generation;
     if (self->_timer) { dispatch_source_cancel(self->_timer); self->_timer = nil; }
-    [self->_kernel stop:self->_camera];
+    // Power down a second later, unless the stream came back (an app switching formats or restarting its preview).
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), self->_queue, ^{
+      if (self->_generation != gen || !self->_kernelOn) return;
+      [self->_kernel stop:self->_camera];
+      self->_kernelOn = NO;
+    });
   });
 }
 - (void)tick {
